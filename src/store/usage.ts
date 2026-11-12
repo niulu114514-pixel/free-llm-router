@@ -55,6 +55,16 @@ export interface UsageRecord {
   errorKind?: string
   /** 耗时（毫秒）。 */
   ms: number
+  /**
+   * 本次**实际消耗的积分**（上游 `usage.credit` / `usage.points_consumed`）。
+   *
+   * ⚠️ `undefined` ≠ `0`：
+   * - `undefined` = 上游没给这个字段（**不知道**用了多少）；
+   * - `0` = 上游明确说这次免费。
+   *
+   * 统计时必须把两者分开，否则「不知道」会被当成「免费」，消耗永远显示 0。
+   */
+  credit?: number
 }
 
 /** 环形缓冲的最大长度（保留最近多少条明细）。 */
@@ -111,6 +121,14 @@ export interface UsageDay {
   output: number
   /** 耗时合计（用于算日均；**存合计而不是均值**，否则无法与别的天合并）。 */
   msSum: number
+  /**
+   * 当日消耗积分合计。
+   *
+   * ⚠️ 旧数据没有这个字段 ⇒ 读取时必须 `?? 0`。
+   * 另外它只统计**上游明确给出 `credit` 的请求**：上游不给就无从得知，
+   * 宁可少算也不编造（故可能小于真实消耗）。
+   */
+  credit: number
   /** 按模型 —— 键是模型 id。 */
   byModel: Record<string, UsageDim>
   /** 按账号 —— 键是 uid。 */
@@ -160,7 +178,7 @@ function dayOf(state: UsageState, day: string): UsageDay {
   const hit = state.days[day]
   if (hit !== undefined) return hit
   const fresh: UsageDay = {
-    count: 0, ok: 0, failed: 0, input: 0, output: 0, msSum: 0,
+    count: 0, ok: 0, failed: 0, input: 0, output: 0, msSum: 0, credit: 0,
     byModel: {}, byAccount: {}, byHour: {},
   }
   state.days[day] = fresh
@@ -216,6 +234,11 @@ export function recordUsageInto(state: UsageState, r: UsageRecord, now: number =
   day.input += r.input
   day.output += r.output
   day.msSum += r.ms
+  // ⚠️ `?? 0` 兜住两件事：旧数据没有该字段；以及「上游没给 credit」的请求。
+  //   前者必须不炸，后者按 0 计入是唯一合理选择（不知道就当没消耗，宁少不多）。
+  if (typeof r.credit === 'number' && Number.isFinite(r.credit) && r.credit > 0) {
+    day.credit = (day.credit ?? 0) + r.credit
+  }
   addDim(day.byModel, r.model, r)
   addDim(day.byAccount, r.uid, r)
   const hk = hourKeyUtc8(r.at)
@@ -257,6 +280,17 @@ export interface UsageSummary {
   outputTokens: number
   /** 平均耗时（毫秒）。 */
   avgMs: number
+  /** 窗口内**消耗积分**合计（只统计上游明确给出 credit 的请求）。 */
+  credits: number
+  /**
+   * 今日消耗积分（**与所选窗口无关**，恒为 UTC+8 当天）。
+   *
+   * 为什么单独给一项：用户最关心的就是「今天花了多少」，
+   * 而让前端为了它再发一次 `days=1` 请求纯属浪费一次 DO 往返。
+   */
+  todayCredits: number
+  /** 有记录以来的**总消耗积分**（同样与窗口无关）。 */
+  creditsTotal: number
   /** 按模型聚合（降序）。 */
   byModel: Array<{ model: string; count: number; input: number; output: number; failed: number }>
   /** 按账号聚合（降序）。 */
@@ -331,6 +365,9 @@ export function summarizeUsageState(
   let inputTokens = 0
   let outputTokens = 0
   let msSum = 0
+  let credits = 0
+  let todayCredits = 0
+  let creditsTotal = 0
 
   // 日键降序（新在前）——`YYYY-MM-DD` 字典序即时间序。
   const dayKeys = Object.keys(state.days)
@@ -351,6 +388,8 @@ export function summarizeUsageState(
     inputTokens += b.input
     outputTokens += b.output
     msSum += b.msSum
+    credits += b.credit ?? 0
+    if (day === todayKey) todayCredits += b.credit ?? 0
 
     for (const [k, v] of Object.entries(b.byModel)) {
       const cur = byModel[k] ?? { count: 0, input: 0, output: 0, failed: 0 }
@@ -393,6 +432,18 @@ export function summarizeUsageState(
     if (since === 0 || r.at < since) since = r.at
   }
 
+  /**
+   * **总消耗**（不受窗口限制）。
+   *
+   * ⚠️ 必须单独扫一遍全部日键：上面的循环只累计窗口内的天，
+   * 而「总消耗」这个数字的定义就是「从有这个库以来一共花了多少」——
+   * 用户在「近 7 天」视图下也要能看到总量，否则切窗口就变，不可信。
+   */
+  for (const [day, b] of Object.entries(state.days)) {
+    if (day > todayKey) continue
+    creditsTotal += b.credit ?? 0
+  }
+
   return {
     total,
     ok,
@@ -400,6 +451,9 @@ export function summarizeUsageState(
     inputTokens,
     outputTokens,
     avgMs: total === 0 ? 0 : Math.round(msSum / total),
+    credits,
+    todayCredits,
+    creditsTotal,
     byModel: descByCount(byModel, (m) => ({ model: m })) as UsageSummary['byModel'],
     byAccount: descByCount(byAccount, (u) => ({ uid: u })) as UsageSummary['byAccount'],
     byHour: Object.entries(byHour)

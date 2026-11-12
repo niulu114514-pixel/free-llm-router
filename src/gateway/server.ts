@@ -1957,6 +1957,8 @@ export async function handleChatCompletions(
             output: usage?.output ?? 0,
             ok: true,
             ms: Date.now() - startedAt,
+            // ⚠️ 消耗积分一并入库，否则面板只能算 token，答不出「今天花了多少」
+            ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
           }
           // 🔴 子密钥的 token 配额（2026-10-21 审查补）：主密钥路径无条目、零开销
           settleSubkeyUsage(ctx, env, record.input, record.output, record.model)
@@ -2150,7 +2152,7 @@ function streamResponse(
               if (mayHaveUsage(frame.data)) {
                 try {
                   const parsed = JSON.parse(frame.data) as {
-                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number }
+                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number; points_consumed?: number }
                   }
                   const u = parsed.usage
                   if (u !== undefined && typeof u.prompt_tokens === 'number') {
@@ -2168,6 +2170,11 @@ function streamResponse(
                      */
                     if (typeof u.credit === 'number' && Number.isFinite(u.credit)) {
                       usageCredit = u.credit
+                    } else {
+                      // ⚠️ 有的家（Loomy）不给 `credit`，只在 usage 里给 `points_consumed`。
+                      // 漏掉它会让「今日消耗」对这些模型恒为 0。
+                      const alt = pickCostCredit(u)
+                      if (alt !== undefined) usageCredit = alt
                     }
                   }
                 } catch {
@@ -2869,6 +2876,7 @@ export async function handleProviderChat(input: {
                       at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
                       input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
                       ms: Date.now() - startedAt2,
+                      ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
                     })
                     .catch(logPoolError('recordUsage'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -3189,6 +3197,7 @@ export async function handleProviderChat(input: {
                       at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
                       input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
                       ms: Date.now() - startedAt2,
+                      ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
                     })
                     .catch(logPoolError('recordUsage'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -3569,6 +3578,7 @@ export async function handleProviderChat(input: {
             output: usage?.output ?? 0,
             ok: true,
             ms: Date.now() - startedAt,
+            ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
           }
           // 🔴 子密钥的 token 配额（2026-10-21 审查补）：主密钥路径无条目、零开销
           settleSubkeyUsage(ctx, env, record.input, record.output, record.model)
@@ -3839,6 +3849,25 @@ export function isAuthLikeFailure(status: number, detail: string): boolean {
 }
 
 /**
+ * 从上游 usage 对象里取「本次消耗积分」。
+ *
+ * 各家字段名不统一，两个都认：
+ * - `credit`：Buddy / CodeBuddy（小数，实测 `0.11` 这类）
+ * - `points_consumed`：Loomy 等（整数，实测 `1`）
+ *
+ * ⚠️ 取不到返回 `undefined`，**绝不返回 0** —— `0` 在上游语义里是「免费」，
+ * 而「不知道」被当成 0 会让消耗统计永远偏小且无法察觉。
+ */
+function pickCostCredit(usage: unknown): number | undefined {
+  if (usage === null || typeof usage !== 'object') return undefined
+  const u = usage as { credit?: unknown; points_consumed?: unknown }
+  for (const candidate of [u.credit, u.points_consumed]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) return candidate
+  }
+  return undefined
+}
+
+/**
  * 非流式响应：把上游 SSE 读完、聚合成一个 `chat.completion`。
  *
  * ⚠️ 这里的 `await reader.read()` 会一直读到上游结束 —— 对长回答可能耗时较久。
@@ -3851,7 +3880,7 @@ async function nonStreamingResponse(
   hooks: {
     onFirstChunk: () => void
     onError: (message: string) => void
-    onFinish?: (usage: { input: number; output: number } | undefined) => void
+    onFinish?: (usage: { input: number; output: number } | undefined, credit?: number) => void
     /**
      * ⚠️ **诊断用**：客户端是否已断开（`request.signal.aborted`）。
      *
@@ -4077,11 +4106,27 @@ async function nonStreamingResponse(
   }
 
   hooks.onFirstChunk()
-  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
+  const usage = completion.usage as
+    | { prompt_tokens?: number; completion_tokens?: number; credit?: number; points_consumed?: number }
+    | undefined
+  /**
+   * 本次消耗的积分。
+   *
+   * ⚠️ 非流式路径此前**完全不取值**（只传了 token），于是非流式请求的消耗
+   * 既不会扣本地快照，也不进用量统计 —— 面板上「今日消耗」会凭空少一半。
+   *
+   * 两个字段名都要认：
+   * - `credit`：Buddy/CodeBuddy 的用法（小数，实测 `0.11` 这类）；
+   * - `points_consumed`：Loomy 等家的用法（整数，实测 `1`）。
+   *
+   * 都没有 ⇒ `undefined`（**不编造 0**：0 表示免费，语义不同）。
+   */
+  const costCredit = pickCostCredit(usage)
   hooks.onFinish?.(
     usage === undefined
       ? undefined
       : { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 },
+    costCredit,
   )
   return new Response(JSON.stringify(completion), {
     status: 200,

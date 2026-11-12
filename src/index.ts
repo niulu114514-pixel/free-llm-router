@@ -3605,10 +3605,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ── 请求日志 ──
   if (path === '/admin/logs' && request.method === 'GET') {
     const realm = url.searchParams.get('realm') ?? 'cn'
-    const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10)
+    // ⚠️ 上限从 200 提到 5000：日志现在**不截断**（SQLite 一行一条），
+    // 面板要能一次拉足够多的历史来翻查。分页靠 offset，不靠缩小 limit。
+    const rawLimit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10)
+    const rawOffset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10)
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 5000) : 100
+    const offset = Number.isFinite(rawOffset) ? Math.max(rawOffset, 0) : 0
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const logs = await pool.readLogs(Number.isFinite(limit) ? limit : 100)
-    return json({ realm, logs })
+    const [logs, total] = await Promise.all([pool.readLogs(limit, offset), pool.countLogs()])
+    return json({ realm, logs, total, limit, offset })
   }
   if (path === '/admin/logs/clear' && request.method === 'POST') {
     const body = await request.json().catch(() => ({})) as { realm?: string }

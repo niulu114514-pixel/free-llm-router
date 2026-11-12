@@ -62,6 +62,10 @@ import {
   writeSession,
   deleteCredential,
   deleteLoginSession,
+  deleteLogRows,
+  insertLogRow,
+  selectLogRows,
+  countLogRows,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
 import { cstDay } from '../upstream/travel.js'
@@ -583,6 +587,14 @@ export class AccountPoolDO extends DurableObject<Env> {
     const name = (this.ctx as { id?: { name?: string } }).id?.name
     return typeof name === 'string' && name !== '' ? name : 'cn'
   }
+
+  /**
+   * 旧日志是否已搬进 `request_logs`（进程内快速标记）。
+   *
+   * ⚠️ 只是**省一次 storage 读**的优化；真正的判据是 storage 里的 `logMigrated`，
+   * 因为 DO 实例随时可能被回收重建。
+   */
+  private logMigrated = false
 
   /** 写入 / 覆盖一个账号的完整状态。 */
   async upsertAccount(state: AccountState, now: number): Promise<void> {
@@ -2414,30 +2426,88 @@ export class AccountPoolDO extends DurableObject<Env> {
     return migrated
   }
 
-  // ─────────────────────── 请求日志（环形缓冲） ───────────────────────
+  // ─────────────────────── 请求日志（SQLite 表，不截断） ───────────────────────
 
   /**
    * 追加一条请求日志。
    *
    * ⚠️ 与用量分开存：日志条目更大（含 UA、IP 等），且只用于排查，
-   * 不应挤占用量统计的空间。上限更小（200 条）。
+   * 不应挤占用量统计的空间。
+   *
+   * ## 2026-11-12 起：**一条一行，永不截断**
+   *
+   * 旧实现是 `log:ring` 这个 JSON 数组 key + 硬上限 200 条，每次追加重写整数组。
+   * 现在改成 `request_logs` 表（见 `store/db.ts` 的建表注释）：INSERT 是 O(1)，
+   * 没有条数上限，读取走 LIMIT/OFFSET 分页。
    */
   async appendLog(entry: Record<string, unknown>): Promise<void> {
-    const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
-    ring.push(entry)
-    // 只保留最近 200 条（按插入顺序，日志天然有序）
-    await this.ctx.storage.put('log:ring', ring.slice(-200))
+    const at = typeof entry['time'] === 'number' ? (entry['time'] as number) : Date.now()
+    await this.migrateLegacyLogRing()
+    insertLogRow(this.ctx.storage.sql, at, JSON.stringify(entry))
   }
 
-  /** 读日志（最新的在前）。 */
-  async readLogs(limit = 100): Promise<Array<Record<string, unknown>>> {
-    const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
-    return ring.slice(-Math.max(1, Math.min(limit, 200))).reverse()
+  /**
+   * 读日志（最新的在前），支持分页。
+   *
+   * @param limit - 本页最多多少条（调用方负责钳制上限）。
+   * @param offset - 跳过多少条（分页用）。
+   */
+  async readLogs(limit = 100, offset = 0): Promise<Array<Record<string, unknown>>> {
+    await this.migrateLegacyLogRing()
+    const rows = selectLogRows(this.ctx.storage.sql, Math.max(1, limit), Math.max(0, offset))
+    const out: Array<Record<string, unknown>> = []
+    for (const row of rows) {
+      try {
+        out.push(JSON.parse(row.payload) as Record<string, unknown>)
+      } catch {
+        // ⚠️ 单条损坏不能拖垮整页：跳过并继续
+      }
+    }
+    return out
+  }
+
+  /** 日志总条数（面板分页用）。 */
+  async countLogs(): Promise<number> {
+    await this.migrateLegacyLogRing()
+    return countLogRows(this.ctx.storage.sql)
   }
 
   /** 清空日志。 */
   async clearLogs(): Promise<void> {
-    await this.ctx.storage.put('log:ring', [])
+    deleteLogRows(this.ctx.storage.sql)
+    // 旧 key 一并清掉：否则下次迁移会把它又搬回来，用户会看到「清空后又冒出来」
+    await this.ctx.storage.delete('log:ring')
+    await this.ctx.storage.put('logMigrated', true)
+  }
+
+  /**
+   * 把旧的 `log:ring` 数组**一次性**搬进新表。
+   *
+   * ⚠️ 用 storage 标志保证只跑一次：否则每次 append 都读一次旧 key，
+   * 且重复搬迁会让同一条日志出现多份（用户会看到重复行）。
+   * ⚠️ 搬迁失败**不影响新日志写入**：旧数据本来就只剩 200 条，丢了也只是少点历史。
+   */
+  private async migrateLegacyLogRing(): Promise<void> {
+    if (this.logMigrated) return
+    this.logMigrated = true
+    try {
+      const done = await this.ctx.storage.get<boolean>('logMigrated')
+      if (done === true) return
+      const legacy = await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')
+      if (Array.isArray(legacy) && legacy.length > 0) {
+        for (const item of legacy) {
+          const at = typeof item['time'] === 'number' ? (item['time'] as number) : Date.now()
+          insertLogRow(this.ctx.storage.sql, at, JSON.stringify(item))
+        }
+      }
+      await this.ctx.storage.put('logMigrated', true)
+      await this.ctx.storage.delete('log:ring')
+    } catch (error) {
+      console.warn(
+        '[log] 旧日志搬迁失败（不影响新日志）：',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
   }
 
     /**

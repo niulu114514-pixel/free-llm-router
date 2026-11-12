@@ -1,4 +1,4 @@
-import { Activity, ArrowDownToLine, ArrowUpFromLine, CircleAlert, Clock } from 'lucide-react'
+import { Activity, ArrowDownToLine, ArrowUpFromLine, CircleAlert, Clock, Coins } from 'lucide-react'
 import { useState } from 'react'
 import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { PageHeader } from '@/components/layout/PageHeader'
@@ -58,7 +58,22 @@ export function UsagePage() {
         }
       />
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-4">
+        <StatCard
+          label="今日消耗积分"
+          value={fmtInt(Math.round(u?.todayCredits ?? 0))}
+          icon={Coins}
+          tone="primary"
+          loading={!u}
+          sub="按上游回报的 credit 累计"
+        />
+        <StatCard
+          label="总消耗积分"
+          value={fmtInt(Math.round(u?.creditsTotal ?? 0))}
+          icon={Coins}
+          loading={!u}
+          sub={u ? `当前窗口 ${fmtInt(Math.round(u.credits))}` : ''}
+        />
         <StatCard
           label="请求数"
           value={fmtInt(u?.total ?? 0)}
@@ -89,7 +104,7 @@ export function UsagePage() {
           loading={!u}
           sub={u ? fmtInt(u.outputTokens) : ''}
         />
-        <StatCard className="col-span-2 md:col-span-1" label="平均耗时" value={fmtMs(u?.avgMs ?? 0)} icon={Clock} loading={!u} sub="首包到结束" />
+        <StatCard label="平均耗时" value={fmtMs(u?.avgMs ?? 0)} icon={Clock} loading={!u} sub="首包到结束" />
       </div>
 
       {/* `min-w-0`：Grid 子项默认 min-width:auto，内部宽内容（图表/表格）会把整页顶出视口。 */}
