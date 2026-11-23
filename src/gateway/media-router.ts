@@ -752,6 +752,8 @@ function recordMediaAudit(input: {
         ok,
         ...(ok ? {} : { errorKind: safeError ?? `http_${input.status}` }),
         ms: durationMs,
+        // ⚠️ 媒体/3D 的消耗同样要进用量统计，否则「今日消耗」会漏掉生图/生视频/3D
+        ...(typeof input.credit === 'number' && input.credit > 0 ? { credit: input.credit } : {}),
       })
       .catch((err: unknown) => {
         console.error('[media-router] 记录用量失败：', err instanceof Error ? err.message : String(err))

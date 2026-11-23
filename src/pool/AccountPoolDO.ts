@@ -74,6 +74,10 @@ import {
   writeSession,
   deleteCredential,
   deleteLoginSession,
+  deleteLogRows,
+  insertLogRow,
+  selectLogRows,
+  countLogRows,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
 import { cstDay } from '../upstream/travel.js'
@@ -616,6 +620,14 @@ export class AccountPoolDO extends DurableObject<Env> {
     const name = (this.ctx as { id?: { name?: string } }).id?.name
     return typeof name === 'string' && name !== '' ? name : 'cn'
   }
+
+  /**
+   * 旧日志是否已搬进 `request_logs`（进程内快速标记）。
+   *
+   * ⚠️ 只是**省一次 storage 读**的优化；真正的判据是 storage 里的 `logMigrated`，
+   * 因为 DO 实例随时可能被回收重建。
+   */
+  private logMigrated = false
 
   /** 写入 / 覆盖一个账号的完整状态。 */
   async upsertAccount(state: AccountState, now: number): Promise<void> {
@@ -2600,21 +2612,73 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 不应挤占用量统计的空间。上限更小（200 条）。
    */
   async appendLog(entry: Record<string, unknown>): Promise<void> {
-    const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
-    ring.push(entry)
-    // 只保留最近 200 条（按插入顺序，日志天然有序）
-    await this.ctx.storage.put('log:ring', ring.slice(-200))
+    const at = typeof entry['time'] === 'number' ? (entry['time'] as number) : Date.now()
+    await this.migrateLegacyLogRing()
+    insertLogRow(this.ctx.storage.sql, at, JSON.stringify(entry))
   }
 
-  /** 读日志（最新的在前）。 */
-  async readLogs(limit = 100): Promise<Array<Record<string, unknown>>> {
-    const ring = (await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')) ?? []
-    return ring.slice(-Math.max(1, Math.min(limit, 200))).reverse()
+  /**
+   * 读日志（最新的在前），支持分页。
+   *
+   * @param limit - 本页最多多少条（调用方负责钳制上限）。
+   * @param offset - 跳过多少条（分页用）。
+   */
+  async readLogs(limit = 100, offset = 0): Promise<Array<Record<string, unknown>>> {
+    await this.migrateLegacyLogRing()
+    const rows = selectLogRows(this.ctx.storage.sql, Math.max(1, limit), Math.max(0, offset))
+    const out: Array<Record<string, unknown>> = []
+    for (const row of rows) {
+      try {
+        out.push(JSON.parse(row.payload) as Record<string, unknown>)
+      } catch {
+        // ⚠️ 单条损坏不能拖垮整页：跳过并继续
+      }
+    }
+    return out
+  }
+
+  /** 日志总条数（面板分页用）。 */
+  async countLogs(): Promise<number> {
+    await this.migrateLegacyLogRing()
+    return countLogRows(this.ctx.storage.sql)
   }
 
   /** 清空日志。 */
   async clearLogs(): Promise<void> {
-    await this.ctx.storage.put('log:ring', [])
+    deleteLogRows(this.ctx.storage.sql)
+    // 旧 key 一并清掉：否则下次迁移会把它又搬回来，用户会看到「清空后又冒出来」
+    await this.ctx.storage.delete('log:ring')
+    await this.ctx.storage.put('logMigrated', true)
+  }
+
+  /**
+   * 把旧的 `log:ring` 数组**一次性**搬进新表。
+   *
+   * ⚠️ 用 storage 标志保证只跑一次：否则每次 append 都读一次旧 key，
+   * 且重复搬迁会让同一条日志出现多份（用户会看到重复行）。
+   * ⚠️ 搬迁失败**不影响新日志写入**。
+   */
+  private async migrateLegacyLogRing(): Promise<void> {
+    if (this.logMigrated) return
+    this.logMigrated = true
+    try {
+      const done = await this.ctx.storage.get<boolean>('logMigrated')
+      if (done === true) return
+      const legacy = await this.ctx.storage.get<Array<Record<string, unknown>>>('log:ring')
+      if (Array.isArray(legacy) && legacy.length > 0) {
+        for (const item of legacy) {
+          const at = typeof item['time'] === 'number' ? (item['time'] as number) : Date.now()
+          insertLogRow(this.ctx.storage.sql, at, JSON.stringify(item))
+        }
+      }
+      await this.ctx.storage.put('logMigrated', true)
+      await this.ctx.storage.delete('log:ring')
+    } catch (error) {
+      console.warn(
+        '[log] 旧日志搬迁失败（不影响新日志）：',
+        error instanceof Error ? error.message : String(error),
+      )
+    }
   }
 
     /**
@@ -3013,6 +3077,32 @@ export class AccountPoolDO extends DurableObject<Env> {
   /** 整体覆盖子密钥列表（调用方负责传完整值）。 */
   private async saveApiKeys(records: ApiKeyRecord[]): Promise<void> {
     await this.ctx.storage.put(API_KEYS_KEY, records)
+  }
+
+  /**
+   * 恢复子密钥列表（迁移用）。
+   *
+   * ## 为什么需要它（而不是让用户重新签发）
+   *
+   * 子密钥只存 **SHA-256 哈希**，明文不落库 ⇒ 迁移时**无法**用 `addApiKey`
+   * 重建（它要明文来算哈希）。而用户可能已经把 `sk-…` 发给外部客户端了 ——
+   * 让它们全部失效是不可接受的。
+   *
+   * 故这里**原样写入记录**（含 hash）：哈希是确定性的，同一明文在两台机器上
+   * 算出的 hash 相同 ⇒ 迁移后原来的 `sk-…` 继续可用。
+   *
+   * ⚠️ 只用于**导入自己导出的数据**：写进来的 hash 直接决定了谁能通过鉴权。
+   */
+  async restoreApiKeys(records: ApiKeyRecord[]): Promise<number> {
+    if (!Array.isArray(records) || records.length === 0) return 0
+    const normalized: ApiKeyRecord[] = []
+    for (const item of records) {
+      const rec = normalizeApiKeyRecord(item)
+      // ⚠️ 跳过损坏条目而不是整批失败：一条坏记录不该让其余密钥全部丢失
+      if (rec !== undefined) normalized.push(rec)
+    }
+    await this.saveApiKeys(normalized)
+    return normalized.length
   }
 
   /**

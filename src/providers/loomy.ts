@@ -1005,17 +1005,37 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
   const daily = readNumber(data?.dailyBalance) ?? 0
   const total = readNumber(data?.availableBalance) ?? permanent + daily
 
+  /**
+   * 每日池的作废时刻（**当天 24:00 UTC+8**）。
+   *
+   * 原实现返回 `0`（未知），理由是「服务端不返回 `dailyCycleDate`，
+   * 编造时刻会在跨时区时出错」。但 `0` 的代价被低估了：
+   * 聚合路由把「未知」当 `EXPIRY_UNUSABLE`，而它**恒为未知** ⇒
+   * **loomy 的账号永远进不了聚合候选**，即使它还有当天就会作废的额度。
+   *
+   * 判据修正：`dailyBalance` 的定义就是「今天能用、明天不累积」，
+   * 故它的作废时刻**就是**当天结束。Loomy 是境内产品，日切按 UTC+8。
+   * `daily === 0` 时仍返回 `0`：没有临期额度，「未知」是诚实的。
+   */
+  const endOfTodayUtc8 = ((): number => {
+    if (daily <= 0) return 0
+    const shifted = new Date(Date.now() + 8 * 3600_000)
+    const y = shifted.getUTCFullYear()
+    const m = shifted.getUTCMonth()
+    const d = shifted.getUTCDate()
+    // 次日 00:00 (UTC+8) = 当日 16:00 (UTC)
+    return Date.UTC(y, m, d + 1, 0, 0, 0) - 8 * 3600_000
+  })()
+
   return {
     total,
     // ⚠️ 每日赠送池**当天结束即作废**，故它整额都是「即将过期」。
     // 这不是估算：`dailyBalance` 的定义就是「今天还能用、明天不累积」。
     expiring: daily,
-    // 服务端不返回每日池的重置时刻（`dailyCycleDate` 只在写端点里给），
-    // 故给 0 = 未知。编造一个「今天 24:00」会在跨时区时给出错误的时刻。
-    earliestExpiry: 0,
+    earliestExpiry: endOfTodayUtc8,
     packages: [
       { name: '永久积分', amount: permanent, expiry: 0 },
-      { name: '每日赠送（当天有效，消耗后不回补）', amount: daily, expiry: 0 },
+      { name: '每日赠送（当天有效，消耗后不回补）', amount: daily, expiry: endOfTodayUtc8 },
     ],
   }
 }

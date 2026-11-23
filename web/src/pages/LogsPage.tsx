@@ -18,12 +18,22 @@ export function LogsPage() {
   const clear = useClearLogs()
   const [f, setF] = useState<F>('all')
   const [confirm, setConfirm] = useState(false)
-  const rows = (logs.data ?? []).filter((l) => f === 'all' || l.type === f)
+  /**
+   * 一页先渲染多少条。
+   *
+   * ⚠️ 后端现在**不截断**（一次能取到 2000 条），但一次性把几千行塞进 DOM
+   * 会让页面明显卡顿。故取回来全量、渲染分批：默认 500 行，
+   * 点「加载更多」每次 +500。数据没丢，只是不一次画完。
+   */
+  const [shown, setShown] = useState(500)
+  const all = logs.data ?? []
+  const filtered = all.filter((l) => f === 'all' || l.type === f)
+  const rows = filtered.slice(0, shown)
   return (
     <>
       <PageHeader
         title="日志"
-        description="最近的请求与任务记录，用来排查「为什么这次失败」。"
+        description={`全部请求与任务记录，不再截断（当前保留 ${fmtInt(all.length)} 条）。`}
         actions={
           <>
             <Button variant="ghost" size="icon" onClick={() => logs.refetch()} aria-label="刷新" disabled={logs.isFetching}>
@@ -34,7 +44,10 @@ export function LogsPage() {
             </Button>
             <Segmented<F>
               value={f}
-              onChange={setF}
+              onChange={(v) => {
+                setF(v)
+                setShown(500)
+              }}
               options={[
                 { value: 'all', label: '全部' },
                 { value: 'api', label: '请求' },
@@ -92,6 +105,13 @@ export function LogsPage() {
               ))}
             </tbody>
           </Table>
+        )}
+        {filtered.length > shown && (
+          <div className="border-t px-5 py-3 text-center">
+            <Button variant="outline" size="sm" onClick={() => setShown((v) => v + 500)}>
+              加载更多（已显示 {fmtInt(rows.length)} / {fmtInt(filtered.length)}）
+            </Button>
+          </div>
         )}
       </Card>
       <Dialog
