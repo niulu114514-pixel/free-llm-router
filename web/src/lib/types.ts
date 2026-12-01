@@ -72,6 +72,12 @@ export interface Usage {
   inputTokens: number
   outputTokens: number
   avgMs: number
+  /** 所选窗口内消耗的积分（只统计上游明确回报 credit 的请求）。 */
+  credits: number
+  /** 今日消耗积分（与所选窗口无关）。 */
+  todayCredits: number
+  /** 有记录以来的总消耗积分（与所选窗口无关）。 */
+  creditsTotal: number
   byHour: (UsageRow & { hour: string })[]
   byDay: (UsageRow & { day: string })[]
   byModel: (UsageRow & { model: string })[]

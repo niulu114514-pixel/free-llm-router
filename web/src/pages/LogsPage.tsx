@@ -84,6 +84,23 @@ export function LogsPage() {
     })
   }, [logs.data, f, query])
 
+  /**
+   * 一页先渲染多少条。
+   *
+   * ⚠️ 后端现在**不截断**（一次可取 2000 条），但把几千行一次性塞进 DOM
+   * 会让页面明显卡顿（尤其在 Live Tail 每 3 秒轮询时）。
+   * 故取回来全量、渲染分批：默认 500 行，点「加载更多」每次 +500。
+   */
+  const [shown, setShown] = useState(500)
+  // 换筛选条件/关键词时回到第一页，否则会出现「筛完只剩 3 条却还显示旧页码」
+  const filterSignature = `${f}\u0000${query}`
+  const [lastSignature, setLastSignature] = useState(filterSignature)
+  if (lastSignature !== filterSignature) {
+    setLastSignature(filterSignature)
+    setShown(500)
+  }
+  const visible = rows.slice(0, shown)
+
   return (
     <>
       <PageHeader
@@ -203,7 +220,7 @@ export function LogsPage() {
               </tr>
             </THead>
             <tbody>
-              {rows.map((l, i) => (
+              {visible.map((l, i) => (
                 <TR
                   key={`${l.id}-${i}`}
                   onClick={() => setSelected(l)}
@@ -250,9 +267,15 @@ export function LogsPage() {
         {!!logs.data?.length && (
           <div className="text-muted-foreground flex flex-wrap items-center justify-between gap-2 border-t px-5 py-2.5 text-xs">
             <span className="tabular font-sans tabular-nums">
-              显示 {fmtInt(rows.length)} / {fmtInt(logs.data.length)} 条记录
+              显示 {fmtInt(visible.length)} / {fmtInt(rows.length)} 条记录
             </span>
-            <span>点击任意日志行可展开完整诊断抽屉</span>
+            {rows.length > shown ? (
+              <Button variant="outline" size="sm" onClick={() => setShown((v) => v + 500)}>
+                加载更多（+500）
+              </Button>
+            ) : (
+              <span>点击任意日志行可展开完整诊断抽屉</span>
+            )}
           </div>
         )}
       </Card>

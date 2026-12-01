@@ -3928,10 +3928,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
   // ── 请求日志 ──
   if (path === '/admin/logs' && request.method === 'GET') {
     const realm = url.searchParams.get('realm') ?? 'cn'
-    const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10)
+    // ⚠️ 日志现在**不截断**（SQLite 一行一条），面板要能一次拉足够多的历史来翻查。
+    // 分页靠 offset，不靠缩小 limit。
+    const rawLimit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10)
+    const rawOffset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10)
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(rawLimit, 1), 5000) : 100
+    const offset = Number.isFinite(rawOffset) ? Math.max(rawOffset, 0) : 0
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const logs = await pool.readLogs(Number.isFinite(limit) ? limit : 100)
-    return json({ realm, logs })
+    const [logs, total] = await Promise.all([pool.readLogs(limit, offset), pool.countLogs()])
+    return json({ realm, logs, total, limit, offset })
   }
   if (path === '/admin/logs/clear' && request.method === 'POST') {
     const body = await request.json().catch(() => ({})) as { realm?: string }
@@ -4309,6 +4314,139 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       realm,
       note: '已解除账号级限制波次暂停（若账号确实被上游标记，它们各自的 restrictedUntil 仍然生效；传 uid 可解除单个账号）',
     })
+  }
+
+  // ── 全量导出（迁移用） ──
+  //
+  // 🔴 为什么需要它：账号凭据是 AES-GCM 加密存在各 realm 的 DO 里，
+  // **没有任何文件或 D1 可以搬**。没有这个接口，换部署形态就等于让用户把
+  // 所有账号重新登录一遍。
+  //
+  // ⚠️ 返回的是**明文凭据**（解密后）。这是刻意的：目标实例的
+  // `CREDENTIAL_KEY` 与原实例不同，只有明文才能在那边重新加密落盘。
+  // 故本接口**只允许主密钥**调用（`/admin/*` 的鉴权闸门已保证这一点）。
+  if (path === '/admin/export' && request.method === 'GET') {
+    const now = Date.now()
+    const realmsOut: Record<string, unknown> = {}
+    const uidsByRealm: Record<string, string[]> = {}
+    for (const realm of ['cn', 'global']) {
+      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+      const accounts = await pool.listAccounts(realm, now)
+      const credentials: Record<string, unknown> = {}
+      for (const account of accounts) {
+        // ⚠️ 解密失败**不该让整次导出失败**：其余账号的数据仍然要搬过去。
+        let credential: unknown
+        try {
+          credential = await pool.getCredential(account.uid)
+        } catch (error) {
+          console.warn(
+            `[export] ${account.uid} 凭据解密失败（该账号只导出状态）：`,
+            error instanceof Error ? error.message : String(error),
+          )
+          credential = undefined
+        }
+        if (credential !== undefined) credentials[account.uid] = credential
+      }
+      realmsOut[realm] = { accounts, credentials }
+      uidsByRealm[realm] = accounts.map((a) => a.uid)
+    }
+    // 子密钥只存在 cn 分片（面板的「API Key」页固定用它）
+    const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+    const apiKeys = await cnPool.listApiKeys().catch(() => [])
+    return json({
+      ok: true,
+      version: 1,
+      exportedAt: now,
+      realms: realmsOut,
+      apiKeys,
+      counts: Object.fromEntries(
+        Object.entries(uidsByRealm).map(([realm, uids]) => [realm, uids.length]),
+      ),
+      note: '含明文凭据。仅用于迁移到自己的实例，切勿分享或提交到仓库。',
+    })
+  }
+
+  // ── 全量恢复（迁移用，配合 /admin/export） ──
+  //
+  // ⚠️ 写的是**完整账号状态**（`upsertAccount`）而不是新建：后者遇到已存在的
+  // uid 会返回旧状态，冷却/签到日等字段不会更新。迁移要的就是「原样搬过来」。
+  //
+  // ⚠️ **恢复是整份重放，不做差集**：导出里有、本地没有的账号会被创建。
+  // 迁移完成后不要把它当日常同步工具使用（否则已删账号会被复活）。
+  if (path === '/admin/restore' && request.method === 'POST') {
+    let payload: unknown
+    try {
+      payload = await readJsonCapped(request, MAX_IMPORT_BYTES)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return json({ error: { message: error.message, type: 'payload_too_large' } }, 413)
+      }
+      return json(
+        { error: { message: error instanceof Error ? error.message : String(error), type: 'invalid_json' } },
+        400,
+      )
+    }
+    if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+      return json({ error: { message: '请求体必须是 /admin/export 的输出对象', type: 'invalid_payload' } }, 400)
+    }
+    const body = payload as { realms?: unknown; apiKeys?: unknown }
+    const realms = body.realms
+    if (realms === null || typeof realms !== 'object' || Array.isArray(realms)) {
+      return json({ error: { message: '缺少 realms 字段', type: 'invalid_payload' } }, 400)
+    }
+
+    const now = Date.now()
+    const report: Array<{ realm: string; accounts: number; credentials: number; failed: string[] }> = []
+    for (const [realm, value] of Object.entries(realms as Record<string, unknown>)) {
+      if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
+      const entry = value as { accounts?: unknown; credentials?: unknown }
+      const accounts = Array.isArray(entry.accounts) ? entry.accounts : []
+      const credentials =
+        entry.credentials !== null && typeof entry.credentials === 'object' && !Array.isArray(entry.credentials)
+          ? (entry.credentials as Record<string, unknown>)
+          : {}
+      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+      let written = 0
+      let creds = 0
+      const failed: string[] = []
+      for (const rawAccount of accounts) {
+        if (rawAccount === null || typeof rawAccount !== 'object' || Array.isArray(rawAccount)) continue
+        const state = rawAccount as Record<string, unknown>
+        const uid = typeof state['uid'] === 'string' ? state['uid'] : ''
+        if (uid === '' || !isValidUid(uid)) {
+          failed.push(`uid 非法：${uid.slice(0, 32)}`)
+          continue
+        }
+        try {
+          // ⚠️ realm 以**外层键**为准：账号自身的 realm 字段可能在历史数据里缺失
+          await pool.upsertAccount({ ...(state as unknown as AccountState), realm }, now)
+          written += 1
+        } catch (error) {
+          failed.push(`${uid}: ${error instanceof Error ? error.message : String(error)}`)
+          continue
+        }
+        const credential = credentials[uid]
+        if (credential !== undefined) {
+          try {
+            await pool.putCredential(uid, credential, now)
+            creds += 1
+          } catch (error) {
+            // 典型：本实例未配置 CREDENTIAL_KEY → 拒绝明文落盘
+            failed.push(`${uid} 凭据写入失败：${error instanceof Error ? error.message : String(error)}`)
+          }
+        }
+      }
+      report.push({ realm, accounts: written, credentials: creds, failed })
+    }
+
+    // 子密钥：只有显式给了才覆盖（`undefined` 表示「这次不迁移密钥」）
+    let restoredKeys = 0
+    if (Array.isArray(body.apiKeys)) {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      restoredKeys = await cnPool.restoreApiKeys(body.apiKeys as never).catch(() => 0)
+    }
+
+    return json({ ok: report.every((r) => r.failed.length === 0), report, apiKeys: restoredKeys })
   }
 
   // ── 账号导入（兼容 Go 的 auths/*.json 双形态） ──
@@ -6487,6 +6625,56 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
         })
         if (!decision.shouldRun) continue
         delayMs = decision.delayMs
+      }
+
+      /**
+       * 🔴 **非 Buddy 账号不能走 Buddy 的 daily 计划**（实测）。
+       *
+       * `daily` / `growth` 里的动作（`listTasks` / `checkin` / `balance`）
+       * 打的是**腾讯 Buddy 的 billing 端点**。把它跑在 loomy / qoder 上，
+       * 三步全部 `upstream 401` —— 任务面板显示「失败」，而账号其实完全健康。
+       *
+       * 处置：这类账号改用**供应商自己的** `checkin()`（与 `/admin/checkin/all`
+       * 同一条路径，逐家实现），成功后同样记签到日。没有该能力的直接跳过。
+       *
+       * ⚠️ 不写「伪成功」：拿不到结果就如实记日志。
+       * ⚠️ 同样遵守错峰：`delayMs` 到期后再发，避免整池同时打上游。
+       */
+      if (!isBuddy) {
+        const provider = findProvider(account.provider ?? '')
+        if (provider === undefined || !provider.capabilities.checkin || provider.checkin === undefined) {
+          continue
+        }
+        const runCheckin = async (): Promise<void> => {
+          try {
+            const credential = (await stub.getCredential(account.uid)) as ProviderCredential | undefined
+            if (credential === undefined) {
+              console.warn(`[cron] ${account.uid} 缺少凭据，跳过签到`)
+              return
+            }
+            const result = await provider.checkin!(credential, AbortSignal.timeout(30_000))
+            const at = Date.now()
+            await stub.noteCheckinDone(account.uid, at).catch(() => {})
+            await stub.noteSuccess(account.uid, at).catch(() => {})
+            console.log(`[cron] ${account.uid}（${provider.id}）签到：${result.detail}`)
+          } catch (error) {
+            // ⚠️ 签到失败**不罚号**：任务失败与「账号不可用」是两件事
+            console.warn(
+              `[cron] ${account.uid}（${provider.id}）签到失败：`,
+              error instanceof Error ? error.message : String(error),
+            )
+          }
+        }
+        if (delayMs > 0) {
+          const timer = setTimeout(() => void runCheckin(), delayMs)
+          // 计时器不应单独撑住进程：延迟到期前进程若已无其它任务，允许退出
+          if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+            ;(timer as { unref: () => void }).unref()
+          }
+        } else {
+          void runCheckin()
+        }
+        continue
       }
 
       try {

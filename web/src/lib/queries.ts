@@ -97,6 +97,11 @@ export function useUsage(days: number) {
         inputTokens: parts.reduce((s, p) => s + p.inputTokens, 0),
         outputTokens: parts.reduce((s, p) => s + p.outputTokens, 0),
         avgMs: total ? parts.reduce((s, p) => s + p.avgMs * p.total, 0) / total : 0,
+        // ⚠️ 消耗积分要按分片相加；`todayCredits` / `creditsTotal` 后端已按窗口无关
+        //    口径算好，这里同样跨分片求和即可。
+        credits: parts.reduce((s, p) => s + (p.credits ?? 0), 0),
+        todayCredits: parts.reduce((s, p) => s + (p.todayCredits ?? 0), 0),
+        creditsTotal: parts.reduce((s, p) => s + (p.creditsTotal ?? 0), 0),
         byHour: mergeRows(
           'hour',
           parts.map((p) => p.byHour ?? []),
@@ -134,7 +139,9 @@ export function useLogs(options?: { refetchInterval?: number | false }) {
     queryKey: ['logs'],
     queryFn: async () => {
       const all: LogEntry[] = []
-      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=200`)).logs)
+      // ⚠️ 后端已不再截断（每行一条 SQLite 记录），这里一次拉 2000 条；
+      // 旧实现写死 200 条，用户永远只能看到「最近一小段」。
+      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=2000`)).logs)
       return all.sort((x, y) => y.time - x.time).slice(0, 300)
     },
     refetchInterval: options?.refetchInterval ?? false,

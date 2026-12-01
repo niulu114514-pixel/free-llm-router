@@ -134,6 +134,26 @@ export function migrate(sql: SqlStorage): void {
     )
   `)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_login_expires ON login_sessions(expires_at)`)
+
+  // 请求日志：**一条一行**，不做任何截断。
+  //
+  // ## 🔴 为什么不再是「一个 key 装一个数组」
+  //
+  // 原实现把日志塞进 `log:ring` 这个 JSON 数组 key，上限写死 200 条，
+  // 且**每次追加都要重写整个数组**。后果有两个：
+  // 1. 用户只能看到最近 200 条，排查「昨天某个请求」永远无从查起；
+  // 2. 想放宽上限也不行 —— 数组越大，每笔请求的写放大越离谱。
+  //
+  // 改成独立表后：追加是 O(1) 的 INSERT，读取是 LIMIT/OFFSET 分页，
+  // 存储不设上限（一条日志约 1 KB）。
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS request_logs (
+      id      INTEGER PRIMARY KEY AUTOINCREMENT,
+      at      INTEGER NOT NULL,
+      payload TEXT NOT NULL
+    )
+  `)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_log_at ON request_logs(at DESC)`)
 }
 
 // ─────────────────────────── 凭据 ───────────────────────────
@@ -355,4 +375,45 @@ export function writeProgress(sql: SqlStorage, uid: string, payload: string, now
     payload,
     now,
   )
+}
+
+// ─────────────────────────── 请求日志 ───────────────────────────
+//
+// ⚠️ 这四条是**唯一**允许读写 `request_logs` 的地方：日志没有条数上限，
+// 任何「读出全表再筛选」的写法都会随运行时间变慢。分页必须下推到 SQL。
+
+/** 追加一条日志（O(1)，不重写历史）。 */
+export function insertLogRow(sql: SqlStorage, at: number, payload: string): void {
+  sql.exec('INSERT INTO request_logs (at, payload) VALUES (?, ?)', at, payload)
+}
+
+/**
+ * 按时间倒序取一页。
+ *
+ * ⚠️ 排序用 `at DESC, id DESC`：并发写入时 `id` 顺序未必等于 `at` 顺序，
+ * 只按 id 排会出现「时间乱跳」。加 `id` 作为次序键保证同一毫秒内顺序稳定。
+ */
+export function selectLogRows(
+  sql: SqlStorage,
+  limit: number,
+  offset: number,
+): Array<{ at: number; payload: string }> {
+  return sql
+    .exec<{ at: number; payload: string }>(
+      'SELECT at, payload FROM request_logs ORDER BY at DESC, id DESC LIMIT ? OFFSET ?',
+      limit,
+      offset,
+    )
+    .toArray()
+}
+
+/** 日志总条数。 */
+export function countLogRows(sql: SqlStorage): number {
+  const row = firstRow(sql.exec<{ c: number }>('SELECT COUNT(*) AS c FROM request_logs'))
+  return typeof row?.c === 'number' ? row.c : 0
+}
+
+/** 清空日志表。 */
+export function deleteLogRows(sql: SqlStorage): void {
+  sql.exec('DELETE FROM request_logs')
 }

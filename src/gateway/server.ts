@@ -2290,6 +2290,8 @@ export async function handleChatCompletions(
             output: usage?.output ?? 0,
             ok: true,
             ms: Date.now() - startedAt,
+            // ⚠️ 消耗积分一并入库，否则面板只能算 token，答不出「今天花了多少」
+            ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
           }
           // 🔴 子密钥的 token 配额（2026-10-21 审查补）：主密钥路径无条目、零开销
           settleSubkeyUsage(ctx, env, record.input, record.output, record.model)
@@ -2489,7 +2491,7 @@ function streamResponse(
               if (mayHaveUsage(frame.data)) {
                 try {
                   const parsed = JSON.parse(frame.data) as {
-                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number }
+                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number; points_consumed?: number }
                   }
                   const u = parsed.usage
                   if (u !== undefined && typeof u.prompt_tokens === 'number') {
@@ -2505,9 +2507,10 @@ function streamResponse(
                      * 上游在流末尾的 usage 帧里带 `credit`（实测 `0.11` 这类小数）。
                      * 无该字段就保持 `undefined`（**不编造 0** —— 0 表示免费，语义不同）。
                      */
-                    if (typeof u.credit === 'number' && Number.isFinite(u.credit)) {
-                      usageCredit = u.credit
-                    }
+                    // ⚠️ Loomy 等家不给 `credit`，只在 usage 里给 `points_consumed`。
+                    // 漏掉它会让「今日消耗」对这些模型恒为 0。
+                    const cost = pickCostCredit(u)
+                    if (cost !== undefined) usageCredit = cost
                   }
                 } catch {
                   // usage 解析失败不影响转发
@@ -3216,6 +3219,7 @@ export async function handleProviderChat(input: {
                       at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
                       input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
                       ms: Date.now() - startedAt2,
+                      ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
                     })
                     .catch(logPoolError('recordUsage'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -3539,6 +3543,7 @@ export async function handleProviderChat(input: {
                       at: Date.now(), uid: picked.uid, model: `${providerId}/${model}`,
                       input: usage?.input ?? 0, output: usage?.output ?? 0, ok: true,
                       ms: Date.now() - startedAt2,
+                      ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
                     })
                     .catch(logPoolError('recordUsage'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -3950,6 +3955,8 @@ export async function handleProviderChat(input: {
             output: usage?.output ?? 0,
             ok: true,
             ms: Date.now() - startedAt,
+            // ⚠️ 消耗积分一并入库，否则面板只能算 token，答不出「今天花了多少」
+            ...(typeof credit === 'number' && credit > 0 ? { credit } : {}),
           }
           // 🔴 子密钥的 token 配额（2026-10-21 审查补）：主密钥路径无条目、零开销
           settleSubkeyUsage(ctx, env, record.input, record.output, record.model)
@@ -4243,13 +4250,32 @@ export function isAuthLikeFailure(status: number, detail: string): boolean {
  * 这是**非流式的固有代价**（客户端要的就是「等完整结果」），
  * 且等待网络 I/O **不计入 CPU 预算**（AGENTS.md §8.2.2 第 2 条）。
  */
+/**
+ * 从上游 usage 对象里取「本次消耗积分」。
+ *
+ * 各家字段名不统一，两个都认：
+ * - `credit`：Buddy / CodeBuddy（小数，实测 `0.11` 这类）
+ * - `points_consumed`：Loomy 等（整数，实测 `1`）
+ *
+ * ⚠️ 取不到返回 `undefined`，**绝不返回 0** —— `0` 在上游语义里是「免费」，
+ * 而「不知道」被当成 0 会让消耗统计永远偏小且无法察觉。
+ */
+function pickCostCredit(usage: unknown): number | undefined {
+  if (usage === null || typeof usage !== 'object') return undefined
+  const u = usage as { credit?: unknown; points_consumed?: unknown }
+  for (const candidate of [u.credit, u.points_consumed]) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate) && candidate > 0) return candidate
+  }
+  return undefined
+}
+
 async function nonStreamingResponse(
   upstreamBody: ReadableStream<Uint8Array>,
   model: string,
   hooks: {
     onFirstChunk: () => void
     onError: (message: string) => void
-    onFinish?: (usage: { input: number; output: number } | undefined) => void
+    onFinish?: (usage: { input: number; output: number } | undefined, credit?: number) => void
     /**
      * ⚠️ **诊断用**：客户端是否已断开（`request.signal.aborted`）。
      *
@@ -4475,11 +4501,23 @@ async function nonStreamingResponse(
   }
 
   hooks.onFirstChunk()
-  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
+  const usage = completion.usage as
+    | { prompt_tokens?: number; completion_tokens?: number; credit?: number; points_consumed?: number }
+    | undefined
+  /**
+   * 本次消耗的积分。
+   *
+   * ⚠️ 非流式路径此前**完全不取值**（只传了 token），于是非流式请求的消耗
+   * 既不会扣本地快照，也不进用量统计 —— 面板上「今日消耗」会凭空少一半。
+   *
+   * 两个字段名都要认：`credit`（Buddy 小数）/ `points_consumed`（Loomy 整数）。
+   * 都没有 ⇒ `undefined`（**不编造 0**：0 表示免费，语义不同）。
+   */
   hooks.onFinish?.(
     usage === undefined
       ? undefined
       : { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 },
+    pickCostCredit(usage),
   )
   return new Response(JSON.stringify(completion), {
     status: 200,
@@ -4627,18 +4665,33 @@ async function handleAggregateChat(input: {
 
   // 探测到期时刻并做临期优先排序。
   const expiry = await probeExpiries(env, realm, routed, request.signal)
-  const ranked = rankCandidates(routed, (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+  const rankedRaw = rankCandidates(routed, (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+
+  /**
+   * 🔴 **全部「查不到」时不能直接 503**（线上稳定性修复）。
+   *
+   * 「查不到额度」≠「不能用」：它只说明**排序信息缺失**。
+   * 故：有可排序候选时按到期时刻排；**一个都排不出来时退回按价格序派发**，
+   * 让请求真的去打一次上游，由既有的轮转/记账逻辑给出真实结论。
+   */
+  const ranked = rankedRaw.length > 0 ? rankedRaw : [...routed].sort((a, b) => a.price - b.price)
 
   if (ranked.length === 0) {
-    // ⚠️ 如实区分「查不到额度」与「没有候选」—— 用户的下一步动作不同。
+    // ⚠️ 到这里只剩「真的没有候选」，与「查不到额度」是两件事，文案必须说准。
     return {
       response: jsonError(
         503,
-        `聚合模型「${model}」的 ${candidates.length} 个候选渠道都查不到可用额度`
-          + '（可能是凭据过期、或该家不支持查余额）。请到面板检查账号状态。',
+        `聚合模型「${model}」当前没有任何可用候选渠道`
+          + '（可能凭据过期、账号全部冷却、或该模型在全部渠道都不可用）。请到面板检查账号状态。',
         'no_available_account',
       ),
     }
+  }
+  if (rankedRaw.length === 0) {
+    console.warn(
+      `[aggregate] ${model} 的 ${routed.length} 个候选都查不到到期时刻（余额探测失败或上游不返回），`
+        + '已退回按价格序派发，避免无谓 503',
+    )
   }
 
   // 逐个候选试。**只在「还没输出内容就失败」时换下一个**。
@@ -4874,6 +4927,36 @@ async function filterDisabledCandidates(
 }
 
 /**
+ * 到期时刻探测的缓存有效期。
+ *
+ * 60 秒足够：`earliestExpiry` 描述的是**积分包的作废日**（通常以天计），
+ * 一分钟的滞后期对它毫无影响；而每次探测要付一次出站余额请求 + 两次 DO RPC
+ *（其中一次含 AES-GCM 解密）。
+ */
+const EXPIRY_CACHE_TTL_MS = 60_000
+
+/** 缓存条目上限（按 realm×provider，正常部署远小于此，纯粹防无界增长）。 */
+const EXPIRY_CACHE_MAX = 64
+
+/**
+ * `realm\0provider` → 最近一次探测成功的到期时刻。
+ *
+ * ⚠️ 模块级（per-isolate）缓存：Node 单进程部署命中率极高；
+ * 冷启动多探一次也无害（结果相同）。**刻意不用 DO 存**——
+ * 那会把省下的一次 RPC 又加回去。
+ */
+const expiryCache = new Map<string, { at: number; expiry: number }>()
+
+function rememberExpiry(key: string, expiry: number, now: number): void {
+  if (expiryCache.size >= EXPIRY_CACHE_MAX && !expiryCache.has(key)) {
+    // 简单淘汰：删最早插入的一条（Map 保序）
+    const oldest = expiryCache.keys().next()
+    if (!oldest.done) expiryCache.delete(oldest.value)
+  }
+  expiryCache.set(key, { at: now, expiry })
+}
+
+/**
  * 为每个候选探测「积分最早作废时刻」。
  *
  * ⚠️ 用我们既有的 `ProviderBalance.earliestExpiry` —— 它本来就存在
@@ -4903,6 +4986,23 @@ async function probeExpiries(
       continue
     }
     seenProviders.add(c.provider)
+
+    // ── 短 TTL 缓存 ──
+    //
+    // 本探测是**每个请求都做一次**的：一次 DO `listAccounts` + 一次
+    // `getCredential`（含 AES-GCM 解密）+ 一次出站余额请求（含 JSON 解析）。
+    // 而它换来的只是「排序用」的到期时刻 —— 60 秒内的 freshness 完全够用。
+    //
+    // ⚠️ 缓存键**只到 provider**（与上面的 dedup 口径一致）：同一家的多个模型
+    // 共享一份余额，按模型缓存等于什么也没省。
+    const cacheKey = `${realm}\u0000${c.provider}`
+    const cached = expiryCache.get(cacheKey)
+    const now = Date.now()
+    if (cached !== undefined && now - cached.at < EXPIRY_CACHE_TTL_MS) {
+      out.set(`${c.provider}\u0000*`, cached.expiry)
+      out.set(key, cached.expiry)
+      continue
+    }
 
     const provider = findProvider(c.provider)
     if (provider === undefined || provider.balance === undefined) {
@@ -4940,6 +5040,9 @@ async function probeExpiries(
       // 未知 ⇒ 用「长期」还是「查不到」？本项目取**查不到**（保守）：
       // 我们没能确定它的临期情况，就不该假装它长期有效而去优先烧别家。
       expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
+      // 只缓存**探测成功**的结果：失败（catch）不缓存，否则一次抖动会把
+      // 「查不到」钉住 60 秒，正好放大我们要避免的那类 503。
+      rememberExpiry(cacheKey, expiry, now)
     } catch (error) {
       // ⚠️ 客户端取消必须原样抛出（本项目既有纪律），不能吞成「查不到」
       if (signal.aborted) throw error
