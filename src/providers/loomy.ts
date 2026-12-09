@@ -1161,6 +1161,15 @@ export const loomyProvider: Provider = {
   shouldRotate(status, bodyText) {
     if (status === 429 || status === 402) return true
     if (status === 401 || status === 403) return true
+    /**
+     * 🔴 **HTTP 200 里的「繁忙」也必须换号**（2026-12-06 实测）。
+     *
+     * Loomy 的限流不走 429，而是 **200 + 业务 JSON**：
+     * `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error"}}`
+     * 只看状态码会判成「不换号」⇒ 客户端立刻收到 502，
+     * 而同一时刻池里其它账号往往完全可用（实测 5 个号：1 个 429、3 个 1–2s）。
+     */
+    if (/rate_limit_error|模型服务当前繁忙|too many requests/i.test(bodyText)) return true
     return bodyText.includes(LOOMY_AUTH_ERROR_CODE)
   },
 }

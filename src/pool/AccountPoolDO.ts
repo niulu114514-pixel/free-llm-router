@@ -1712,6 +1712,25 @@ export class AccountPoolDO extends DurableObject<Env> {
         // 若改成 `rate limited`，界面就会出现「余额耗尽（rate limited）」这种自相矛盾。
         // ⚠️ `softStreak` 也不推进：它不是 soft 冷却，不该累计退避档位。
         if (hardCooldownActive(state, now)) break
+        /**
+         * 🔴 **上游「繁忙」不等于账号故障**（2026-12-06 实测）。
+         *
+         * 旧逻辑把它当普通 soft：60s → 120s… 指数升级，5 个号连续命中后
+         * **整池冷却 6 分钟**、客户端 503；而同一时刻直连上游仍 1–2 秒可用。
+         *
+         * 处置：固定 5 秒退避、**不推进 `softStreak`**（永不升级）；
+         * 上游给了重置墙钟就对齐它（钳制在上限内）。
+         */
+        const busyLike = /rate_limit_error|模型服务当前繁忙|too many requests/i.test(input.reason ?? '')
+        if (busyLike) {
+          state.coolKind = 'soft'
+          state.reason = input.reason ?? 'rate limited'
+          state.until =
+            input.resetAt !== undefined && input.resetAt > now
+              ? Math.min(input.resetAt, now + MAX_RESET_AHEAD_MS)
+              : now + 5_000
+          break
+        }
         state.coolKind = 'soft'
         state.reason = input.reason ?? 'rate limited'
         // 有上游重置墙钟就对齐它，否则按连续次数指数退避（封顶 30 分钟）。
@@ -1953,6 +1972,20 @@ export class AccountPoolDO extends DurableObject<Env> {
       }
     }
 
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+  }
+
+  /**
+   * 标记「这个账号最近很慢」（**不罚号**，只影响选号偏好）。
+   *
+   * 与 `applyFailure` 的区别：慢不是失败，不进冷却、不计失败次数、不影响余额与熔断。
+   * 唯一作用是让 `pickAccount` 在有别的健康号时**先不用它**。
+   * 3 分钟有效期：覆盖一次拥塞，又不会把好号永久饿死。
+   */
+  async noteSlow(uid: string, now: number, holdMs = 3 * 60_000): Promise<void> {
+    const state = this.readState(uid)
+    if (state === undefined) return
+    state.slowUntil = now + holdMs
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
   }
 

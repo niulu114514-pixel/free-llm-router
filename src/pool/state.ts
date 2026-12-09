@@ -235,6 +235,13 @@ export interface AccountState {
   errTotal: number
   lastSuccess: number
   lastErr: number
+  /**
+   * 「最近很慢」的标记截止时刻（epoch ms，0 = 没标记）。
+   *
+   * ⚠️ 与冷却**严格分离**：慢不是失败，不进 `until`/`softStreak`/`fails` 任何账本，
+   * 只影响 {@link pickAccount} 的偏好顺序（有别的号时先不用它）。
+   */
+  slowUntil?: number
   /** 最近一次签到成功的 UTC+8 日期（`YYYY-MM-DD`）。 */
   lastCheckinDay: string
   tokenUsage: TokenUsage
@@ -373,6 +380,7 @@ export function createAccountState(input: {
     errTotal: 0,
     lastSuccess: 0,
     lastErr: 0,
+    slowUntil: 0,
     lastCheckinDay: '',
     tokenUsage: { input: 0, output: 0 },
     modelCosts: {},
@@ -473,6 +481,8 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     errTotal: num('errTotal', base.errTotal),
     lastSuccess: num('lastSuccess', base.lastSuccess),
     lastErr: num('lastErr', base.lastErr),
+    // ⚠️ 必须显式列出（本函数逐字段重建）：漏了它，`noteSlow` 写进去的标记读回来就没了
+    slowUntil: num('slowUntil', base.slowUntil ?? 0),
     lastCheckinDay: str('lastCheckinDay', base.lastCheckinDay),
     tokenUsage: obj('tokenUsage', base.tokenUsage),
     modelCosts: obj('modelCosts', base.modelCosts),
@@ -954,6 +964,16 @@ export function pickAccount(
       ? options.isFreeModel
       : isConfirmedZeroCostModel(wantProvider || 'buddy', model)
 
+  /**
+   * 🐌 **慢号降权（两趟筛选）**（2026-12-06 实测）。
+   *
+   * 同一池内各账号的上游延迟可能差一个数量级（实测 Loomy：1.2s vs 40s 首字）。
+   * 纯「第一个可用就用」会让慢号被均匀命中，用户体感是「时不时卡一分钟」。
+   *
+   * ⇒ 先挑**没有被标记为慢**的；一个都没有才退回慢号。
+   * ⚠️ 慢号只是**降权**，不是禁用 —— 慢不等于坏，饿死它反而浪费额度。
+   */
+  let slowFallback: AccountState | undefined
   for (const state of accounts) {
     const prov = state.provider ?? 'buddy'
     if (wantProvider !== '' && prov !== wantProvider) continue
@@ -970,9 +990,13 @@ export function pickAccount(
     if (!free && permLocks[prov] === true && state.credits > 0 && state.creditsExpiring === 0) {
       continue
     }
+    if (state.slowUntil !== undefined && state.slowUntil > now) {
+      if (slowFallback === undefined) slowFallback = state
+      continue
+    }
     return state
   }
-  return undefined
+  return slowFallback
 }
 
 // ═══════════════════════════════════════════════════════════════════════════

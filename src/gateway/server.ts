@@ -3005,6 +3005,11 @@ export async function handleProviderChat(input: {
     }
   }
 
+  /**
+   * 「整池短暂繁忙」的等待重选次数（上限 1）。
+   * ⚠️ 与 `attempt`（换号预算）分开计：它不该吃掉换号配额。
+   */
+  let busyWaits = 0
   for (let attempt = 0; attempt <= maxRotate; attempt += 1) {
     const now = Date.now()
     // ⚠️ 供应商过滤交给 `pick()` 做（`provider` 字段），
@@ -3052,7 +3057,23 @@ export async function handleProviderChat(input: {
       }
       break
     }
-    if (picked === undefined) break
+    if (picked === undefined) {
+      /**
+       * 🕒 **整池短暂不可用时等 1.2 秒重选一轮**（2026-12-06 实测）。
+       *
+       * 上游对单账号的「繁忙」只持续数秒（冷却 5s），旧行为是立刻 503。
+       * ⚠️ 只在**上一次失败确实是限流**时等；最多一次，不做重试风暴。
+       */
+      const retryBusy =
+        lastError?.kind === 'rate_limited' && busyWaits < 1 && !request.signal.aborted
+      if (retryBusy) {
+        busyWaits += 1
+        tried.length = 0
+        await new Promise((resolve) => setTimeout(resolve, 1_200))
+        continue
+      }
+      break
+    }
     tried.push(picked.uid)
     console.log(`[pick:${providerId}] 选中账号 uid=${picked.uid} realm=${activeRealm} tried=${tried.length}`)
     // ⚠️ 换号必须换会话 id（同一段会话发给两个账号就是跨账号关联键）
@@ -3223,6 +3244,13 @@ export async function handleProviderChat(input: {
                     })
                     .catch(logPoolError('recordUsage'))
                   if (ctx !== undefined) ctx.waitUntil(t)
+                  // 🐌 慢号降权：成功但耗时 > 45s ⇒ 记 3 分钟「慢」标记，
+                  //    选号时优先避开（阈值 45s：正常对话远低于它，超了基本是上游在排队）
+                  if (Date.now() - startedAt2 > 45_000) {
+                    const slow = pool.noteSlow(picked.uid, Date.now()).catch(logPoolError('noteSlow'))
+                    if (ctx !== undefined) ctx.waitUntil(slow)
+                    else void slow
+                  }
                   recordLog(
                     pool,
                     {
@@ -3547,6 +3575,13 @@ export async function handleProviderChat(input: {
                     })
                     .catch(logPoolError('recordUsage'))
                   if (ctx !== undefined) ctx.waitUntil(t)
+                  // 🐌 慢号降权：成功但耗时 > 45s ⇒ 记 3 分钟「慢」标记，
+                  //    选号时优先避开（阈值 45s：正常对话远低于它，超了基本是上游在排队）
+                  if (Date.now() - startedAt2 > 45_000) {
+                    const slow = pool.noteSlow(picked.uid, Date.now()).catch(logPoolError('noteSlow'))
+                    if (ctx !== undefined) ctx.waitUntil(slow)
+                    else void slow
+                  }
                   recordLog(
                     pool,
                     {
