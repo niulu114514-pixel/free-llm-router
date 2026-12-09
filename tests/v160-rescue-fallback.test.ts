@@ -136,3 +136,14 @@ test('invalid_grant / refresh_revoked 不可续期诊断识别与状态归一化
   assert.equal(st.nonRenewable, true)
   assert.equal(st.refreshRevoked, true)
 })
+
+test('CN_UPSTREAM_PROXY 分流域名判定与代理 URL 脱敏', async () => {
+  const { isCnUpstreamHost, redactProxyUrl } = await import('../src/server/cn-proxy.ts')
+  assert.equal(isCnUpstreamHost('www.workbuddy.cn'), true)
+  assert.equal(isCnUpstreamHost('copilot.tencent.com'), true)
+  assert.equal(isCnUpstreamHost('www.codebuddy.cn'), true)
+  assert.equal(isCnUpstreamHost('www.workbuddy.ai'), false, '国际版绝不走国内出口代理')
+  assert.equal(isCnUpstreamHost('127.0.0.1'), false, '本机回环绝不走代理')
+  assert.equal(redactProxyUrl('http://user:secret@127.0.0.1:18118'), 'http://user:***@127.0.0.1:18118')
+  assert.equal(redactProxyUrl('http://127.0.0.1:18118'), 'http://127.0.0.1:18118')
+})

@@ -27,6 +27,7 @@ import {
   type Env,
 } from '../env.js'
 import { createNodeRuntime } from './env.js'
+import { installCnUpstreamProxy, redactProxyUrl } from './cn-proxy.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
 export interface ServerOptions {
@@ -586,7 +587,20 @@ export function startServer(options: ServerOptions = {}) {
     }
   })
 
-  // 5. 启动监听
+  // 5. 启动监听（可选国内出口分流代理：仅对国内 WorkBuddy/CodeBuddy 域生效，国际版直连）
+  const cnProxyRaw = process.env.CN_UPSTREAM_PROXY?.trim() ?? ''
+  let uninstallCnProxy: (() => void) | undefined
+  if (cnProxyRaw !== '') {
+    try {
+      uninstallCnProxy = installCnUpstreamProxy(cnProxyRaw)
+    } catch (error) {
+      console.error(
+        `⚠️ [CN Proxy] CN_UPSTREAM_PROXY 配置无效，已回退直连：`,
+        error instanceof Error ? error.message : String(error),
+      )
+    }
+  }
+
   server.listen(port, host, () => {
     if (localMode) {
       // 本地版启动器 start-local.mjs 已输出完整面板地址与口令框体，此处仅输出单行就绪确认，避免「VPS」字样双横幅冲突
@@ -606,7 +620,7 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 运行平台: Node.js ${process.version} (${process.arch} - ${process.platform})
   ▸ 数据库  : ${process.env.DATABASE_PATH || './data/router.db'}
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
-  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}
+  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${uninstallCnProxy ? `\n  ▸ 国内出口: ${redactProxyUrl(cnProxyRaw)} (仅分流国内 Buddy 域)` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })
@@ -617,6 +631,10 @@ export function startServer(options: ServerOptions = {}) {
     shuttingDown = true
     console.log('\n🛑 正在停止 free-llm-router 服务...')
     stopWarmSweep()
+    if (uninstallCnProxy) {
+      uninstallCnProxy()
+      uninstallCnProxy = undefined
+    }
     if (cronInterval) clearInterval(cronInterval)
     clearInterval(pruneInterval)
     /**

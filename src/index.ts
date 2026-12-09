@@ -6347,12 +6347,21 @@ async function refreshAccountBalances(env: Env, now: number): Promise<void> {
   let refreshed = 0
   let failed = 0
   let skipped = 0
+  // 正常健康账号的整点余额刷新降频门槛：距上次采样不足 2 小时且非 hard 冷却时跳过，
+  // 避免多账号每小时整点机械齐刷暴露脚本指纹；hard 冷却号仍每小时探测以尽快解冻。
+  const HEALTHY_REFRESH_MIN_GAP_MS = 2 * 60 * 60 * 1000
 
   for (const realm of ['cn', 'global']) {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const accounts = await pool.listAccounts(realm, now)
     for (const account of accounts) {
-      if (account.needsRelogin === true) {
+      if (account.disabled || account.needsRelogin === true || account.nonRenewable === true) {
+        skipped += 1
+        continue
+      }
+      const isHardCooling = account.coolKind === 'hard' && account.until > now
+      const lastSampleAt = account.samples.length > 0 ? (account.samples[account.samples.length - 1]?.at ?? 0) : 0
+      if (!isHardCooling && lastSampleAt > 0 && now - lastSampleAt < HEALTHY_REFRESH_MIN_GAP_MS) {
         skipped += 1
         continue
       }
@@ -6461,7 +6470,13 @@ export async function executeAccountBalanceRefresh(
     console.warn(`[${tag}] ${providerId} ${account.uid} 余额刷新失败（保持原值）：`, message)
 
     if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
-      await pool.markNeedsRelogin(account.uid, message, now).catch(() => false)
+      await pool.markNeedsRelogin(account.uid, message, now, { nonRenewable: true }).catch(() => false)
+    } else if (isRefreshRevokedError(error)) {
+      // refresh token 明确被吊销（invalid_grant / revoked）：直接标记需重登 + 不可续期，
+      // 阻止后续整点 cron 继续无效撞墙刷 401/12153 风控日志。
+      await pool
+        .markNeedsRelogin(account.uid, message, now, { nonRenewable: true, refreshRevoked: true })
+        .catch(() => false)
     } else {
       const isAuth =
         providerId === 'codearts'
