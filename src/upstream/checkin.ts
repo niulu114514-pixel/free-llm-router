@@ -95,14 +95,30 @@ export function parseBalance(data: unknown, now: number): BalancePackage[] | nul
   return out
 }
 
-/** 把上游的时间字段（可能是 ISO 字符串、秒、毫秒）统一成 epoch ms。 */
-function parseTimeToMs(value: unknown): number {
+/** 不含时区后缀的本地日期时间格式（上游计费域固定输出北京时间 UTC+8）。 */
+const NAIVE_DATETIME_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?$/
+
+/**
+ * 把上游的时间字段（可能是 ISO 字符串、无时区北京时间串、秒、毫秒）统一成 epoch ms。
+ *
+ * ## 为什么必须为无时区字符串补 `+08:00`
+ * 上游计费接口的 `DeductionEndTime` / `ExpiredTime` 常为不含 `Z` 或 `±HH:MM` 后缀的
+ * `YYYY-MM-DD HH:MM:SS`（北京时间 UTC+8）。在 UTC 容器或 Cloudflare Workers 环境中，
+ * 直接 `Date.parse` 会按 UTC 解释，导致到期时间整体偏移 8 小时；补齐 `+08:00` 后，
+ * 无论运行在哪个时区都稳定得到准确的北京时刻。已带 `Z` 或 `±HH:MM` 后缀的时间按原时区解析。
+ */
+export function parseTimeToMs(value: unknown): number {
   if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
     // 秒级时间戳（< 1e12）→ 毫秒
     return value < 1e12 ? value * 1000 : value
   }
-  if (typeof value === 'string' && value !== '') {
-    const parsed = Date.parse(value)
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (trimmed === '') return 0
+    const normalized = NAIVE_DATETIME_RE.test(trimmed)
+      ? `${trimmed.replace(' ', 'T')}+08:00`
+      : trimmed
+    const parsed = Date.parse(normalized)
     return Number.isNaN(parsed) ? 0 : parsed
   }
   return 0
@@ -160,66 +176,158 @@ export async function checkinActivity(
   }
 }
 
+/** 国内版签到允许单次重试的瞬时错误匹配规则（排除 11140 账号封禁）。 */
+export const TRANSIENT_CHECKIN_ERROR_RE =
+  /请求处理中|稍后重试|Temporary failure|HTTP 429|\b429\b|timeout|超时/i
+
+/** 每日签到可选控制参数（`retryDelayMs` 与 `sleep` 主要用于单测注入 0ms 快速验证）。 */
+export interface DailyCheckinOptions {
+  /** 瞬时错误触发单次重试前的退避毫秒数（不传时随机 `5000 + floor(random * 5000)` ms）。 */
+  retryDelayMs?: number
+  /** 自定义等待函数（默认 `setTimeout`）。 */
+  sleep?: (ms: number) => Promise<void>
+}
+
+/**
+ * 判断签到错误是否为可安全单次重试的瞬时故障。
+ *
+ * ⚠️ 严格排除 `11140`（账号风控限制）：风控拒签时重试只会加深异常特征，必须立刻停手。
+ */
+export function isTransientCheckinError(input: {
+  httpStatus?: number
+  code?: number
+  kind?: string
+  text?: string
+}): boolean {
+  if (input.code === 11140 || input.kind === 'request_illegal') return false
+  if (input.httpStatus === 429) return true
+  return typeof input.text === 'string' && TRANSIENT_CHECKIN_ERROR_RE.test(input.text)
+}
+
 /**
  * 执行每日签到。
  *
- * 幂等：已签到时上游返回业务码 `10001`/`1001`，本函数把它映射为
- * `{claimed:false, alreadyDone:true}` —— **不算失败**。
+ * - 幂等：已签到时上游返回业务码 `10001`/`1001`/`14001` 或「已签到」文案，映射为
+ *   `{claimed:false, alreadyDone:true}` —— **不算失败**；
+ * - 瞬时重试：国内版签到在整点高峰常遇「请求处理中/稍后重试/429/超时」等短暂抖动，
+ *   对非 `11140` 封禁的瞬时错误随机退避 5–10 秒后自动单次重试，避免当天误漏签。
  */
 export async function dailyCheckin(
   ctx: { uid: string; accessToken: string },
   env: Env,
+  options?: DailyCheckinOptions,
 ): Promise<CheckinResult> {
   const bases = resolveUpstream(env)
-  const res = await callUpstream<{ credit?: unknown }>({
-    method: 'POST',
-    url: `${bases.billing}/v2/billing/meter/daily-checkin`,
-    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
-    body: '{}',
+  const waitBeforeRetry = async (): Promise<void> => {
+    const delayMs =
+      options?.retryDelayMs !== undefined
+        ? Math.max(0, options.retryDelayMs)
+        : 5000 + Math.floor(Math.random() * 5000)
+    if (options?.sleep !== undefined) {
+      await options.sleep(delayMs)
+    } else if (delayMs > 0) {
+      await new Promise<void>((resolve) => setTimeout(resolve, delayMs))
+    }
+  }
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let res
+    try {
+      res = await callUpstream<{ credit?: unknown }>({
+        method: 'POST',
+        url: `${bases.billing}/v2/billing/meter/daily-checkin`,
+        headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+        body: '{}',
+      })
+    } catch (error) {
+      const errCode = error instanceof UpstreamError ? error.code : undefined
+      const errKind = error instanceof UpstreamError ? error.kind : undefined
+      const errStatus = error instanceof UpstreamError ? error.httpStatus : undefined
+      const errText =
+        error instanceof UpstreamError
+          ? `${error.message}\n${error.detail}`
+          : error instanceof Error
+            ? `${error.name}: ${error.message}`
+            : String(error)
+      if (
+        attempt === 0 &&
+        isTransientCheckinError({
+          httpStatus: errStatus,
+          code: errCode,
+          kind: errKind,
+          text: errText,
+        })
+      ) {
+        await waitBeforeRetry()
+        continue
+      }
+      throw error
+    }
+
+    const code = res.envelope?.code
+
+    // 幂等命中：已签到。
+    //
+    // ⚠️ 判据比初版**多两路**，两条都来自协议权威（Go 侧），不是我方猜测：
+    // 1. **`14001` 也是「今日已签到」** —— Go 侧 `IsAlreadyCheckin` 把
+    //    `code=14001` + msg「今日已签到」当作幂等成功
+    //    （`internal/upstream/client.go:199-201`，用例
+    //    `internal/upstream/checkin_retry_test.go:67`）。初版只认 10001/1001，
+    //    于是上游若改用 14001，我们会对「其实已签」判**失败** ——
+    //    报错文案还会误导用户以为签到坏了。
+    // 2. **文案兜底**（`已签到` / `already checked in`）：Go 的
+    //    `alreadyCheckinMarkers`（`client.go:201,2071-2075`）就是按文案匹配的，
+    //    因为**码值由服务端下发**（`110` 那种「本地产物里没有硬编码」的情况已出现过），
+    //    上游改码是已知风险，只认码会在改码当天集体失灵。
+    //
+    //    ⚠️ 但英文侧**刻意收窄**成 `already checked/signed in`，不照抄 Go 的裸
+    //    `already`：裸词会命中 `activity already ended` 这类文案，而误报
+    //    「今天已签」的方向是**有害**的 —— 用户以为签过了、当天积分就真的错过
+    //    （与本项目 qoder 那条「把『服务端没下发数据』误报成『今天已领』」同因，
+    //    见 `upstream/checkin.ts` 头部第 2 条的同类教训）。
+    //    误报「未签」最多让用户多点一次（上游幂等，回业务码，无害）。
+    const msg = res.envelope?.msg ?? ''
+    const alreadyByCode = code === 10001 || code === 1001 || code === 14001
+    const alreadyByMsg = /已签到|already\s+(?:checked|signed)\s*in/i.test(msg)
+    if (alreadyByCode || alreadyByMsg) {
+      return { claimed: false, alreadyDone: true, credit: 0 }
+    }
+
+    if (!res.ok) {
+      const c = classify(res.httpStatus, res.raw)
+      const effectiveCode = c.code ?? code
+      if (
+        attempt === 0 &&
+        isTransientCheckinError({
+          httpStatus: res.httpStatus,
+          code: effectiveCode,
+          kind: c.kind,
+          text: `${c.msg}\n${res.raw}`,
+        })
+      ) {
+        await waitBeforeRetry()
+        continue
+      }
+      throw new UpstreamError({
+        kind: c.kind,
+        httpStatus: res.httpStatus,
+        code: effectiveCode,
+        message: `签到失败（${c.kind}）：${c.msg || res.raw.slice(0, 120)}`,
+        detail: res.raw.slice(0, 400),
+      })
+    }
+
+    const credit = typeof res.envelope?.data?.credit === 'number' ? res.envelope.data.credit : 0
+    return { claimed: true, alreadyDone: false, credit }
+  }
+
+  // 理论上循环两次必返回或抛错，此处仅满足类型收窄
+  throw new UpstreamError({
+    kind: 'unknown',
+    httpStatus: 0,
+    message: '签到失败：重试流程异常结束',
+    detail: '',
   })
-
-  const code = res.envelope?.code
-
-  // 幂等命中：已签到。
-  //
-  // ⚠️ 判据比初版**多两路**，两条都来自协议权威（Go 侧），不是我方猜测：
-  // 1. **`14001` 也是「今日已签到」** —— Go 侧 `IsAlreadyCheckin` 把
-  //    `code=14001` + msg「今日已签到」当作幂等成功
-  //    （`internal/upstream/client.go:199-201`，用例
-  //    `internal/upstream/checkin_retry_test.go:67`）。初版只认 10001/1001，
-  //    于是上游若改用 14001，我们会对「其实已签」判**失败** ——
-  //    报错文案还会误导用户以为签到坏了。
-  // 2. **文案兜底**（`已签到` / `already checked in`）：Go 的
-  //    `alreadyCheckinMarkers`（`client.go:201,2071-2075`）就是按文案匹配的，
-  //    因为**码值由服务端下发**（`110` 那种「本地产物里没有硬编码」的情况已出现过），
-  //    上游改码是已知风险，只认码会在改码当天集体失灵。
-  //
-  //    ⚠️ 但英文侧**刻意收窄**成 `already checked/signed in`，不照抄 Go 的裸
-  //    `already`：裸词会命中 `activity already ended` 这类文案，而误报
-  //    「今天已签」的方向是**有害**的 —— 用户以为签过了、当天积分就真的错过
-  //    （与本项目 qoder 那条「把『服务端没下发数据』误报成『今天已领』」同因，
-  //    见 `upstream/checkin.ts` 头部第 2 条的同类教训）。
-  //    误报「未签」最多让用户多点一次（上游幂等，回业务码，无害）。
-  const msg = res.envelope?.msg ?? ''
-  const alreadyByCode = code === 10001 || code === 1001 || code === 14001
-  const alreadyByMsg = /已签到|already\s+(?:checked|signed)\s*in/i.test(msg)
-  if (alreadyByCode || alreadyByMsg) {
-    return { claimed: false, alreadyDone: true, credit: 0 }
-  }
-
-  if (!res.ok) {
-    const c = classify(res.httpStatus, res.raw)
-    throw new UpstreamError({
-      kind: c.kind,
-      httpStatus: res.httpStatus,
-      code: c.code,
-      message: `签到失败（${c.kind}）：${c.msg || res.raw.slice(0, 120)}`,
-      detail: res.raw.slice(0, 400),
-    })
-  }
-
-  const credit = typeof res.envelope?.data?.credit === 'number' ? res.envelope.data.credit : 0
-  return { claimed: true, alreadyDone: false, credit }
 }
 
 /** 查余额（只读）。返回所有包 + 汇总。 */

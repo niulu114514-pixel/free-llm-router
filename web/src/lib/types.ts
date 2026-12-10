@@ -44,6 +44,8 @@ export interface Account {
   /** refresh token 明确被吊销/不可续期（后台保活跳过，需重新登录）。 */
   nonRenewable?: boolean
   refreshRevoked?: boolean
+  lastAuthError?: string
+  lastAuthErrorAt?: number
   /** accessToken 距离过期的剩余秒数（未提供过期时间时省略）。 */
   accessTokenLeftSeconds?: number
   isPaid?: boolean

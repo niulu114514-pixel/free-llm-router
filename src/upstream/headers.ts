@@ -29,11 +29,11 @@
  *   - 桌面三元组：`commit = ecace0f7028166695994300182295329b8b95449`，`releaseDate = 1794502169764`
  *   - 共享 HTTP 层（`proxy-env2` `registerOutboundHeaderProvider`）全链路追加
  *     `X-Client-Version: 5.11.3` / `X-Client-Platform: windows` / `X-Client-Product: WorkBuddy`
- * - **国际分发包 `5.9.4`**（2026-10-30 拆包 `5.9.4.42593613` + 真机复核）：
- *   - 客户端版本：`5.9.4`
- *   - 内置 CLI：`2.165.0`（随分发包走，**绝不能**与国内 `2.176.0` 混拼出官方不存在的 `5.9.4 + CLI/2.176.0`）
+ * - **国际分发包 `5.11.7`**（同步 WorkBuddy v2.5.2 国际桌面出站口径）：
+ *   - 客户端版本：`5.11.7`
+ *   - 内置 CLI：`2.176.0`
  *   - 桌面三元组：`commit = fa0a0901906addaa1a4259f6df347388a5563ded`，`releaseDate = 1793288804029`
- *   - 国际版 `app.asar` 无 `registerOutboundHeaderProvider`，**绝不发送** `X-Client-*` 三头。
+ *   - 共享 HTTP 层同样全链路追加 `X-Client-Version: 5.11.7` / `X-Client-Platform: windows` / `X-Client-Product: workbuddy-ai`
  */
 export type UpstreamRealm = 'cn' | 'global'
 
@@ -45,9 +45,10 @@ export const DESKTOP_CLI_VERSION = '2.176.0'
 export const DESKTOP_COMMIT_CN = 'ecace0f7028166695994300182295329b8b95449'
 export const DESKTOP_RELEASE_DATE_CN = 1794502169764
 
-/** 国内 5.11.3 桌面端 `X-Client-*` 身份三头的固定字段（2026-11-18 真机抓包 130/130 恒定）。 */
+/** 桌面端 `X-Client-*` 身份三头的固定字段（国内 `WorkBuddy` / 国际 `workbuddy-ai` 按 realm 区分）。 */
 export const CLIENT_IDENTITY_PLATFORM = 'windows'
 export const CLIENT_IDENTITY_PRODUCT = 'WorkBuddy'
+export const CLIENT_IDENTITY_PRODUCT_INTL = 'workbuddy-ai'
 
 /** 桌面端 `/v2/report` 版本三元组（按 realm 与 UA 同源对齐，消除版本自相矛盾）。 */
 export interface DesktopVersionTriple {
@@ -81,15 +82,24 @@ export function desktopVersionTriple(realm: UpstreamRealm = 'cn'): DesktopVersio
 }
 
 /**
- * 按 realm 隔离注入国内 `5.11.3` 新增的 `X-Client-*` 身份三头（`96265d7`，issue #257）。
+ * 按 realm 注入桌面端共享 HTTP 层的 `X-Client-*` 身份三头。
  *
- * ⚠️ **只对国内版（`cn`）注入，国际版（`global`）一律返回空对象**：
- * 国际分发包停在 `5.9.4`，客户端不存在该拦截器；向国际链路注入这三头会暴露非官方代理特征。
+ * - 国内版（`cn`）：`X-Client-Version: 5.11.3` / `X-Client-Platform: windows` / `X-Client-Product: WorkBuddy`；
+ * - 国际版（`global`）：`X-Client-Version: 5.11.7` / `X-Client-Platform: windows` / `X-Client-Product: workbuddy-ai`。
+ *
+ * 为什么不再对国际版短路返回 `{}`：国际桌面端升级至 `5.11.7` 后已与国内端统一挂载共享出站头提供器，
+ * 补齐国际版三头可与官方客户端保持一致，避免新版渠道校验识别为缺头代理。
  */
-export function clientIdentityHeaders(realm: UpstreamRealm = 'cn', clientVersion = CLIENT_VERSION): HeaderMap {
-  if (realm === 'global') return {}
+export function clientIdentityHeaders(realm: UpstreamRealm = 'cn', clientVersion?: string): HeaderMap {
+  if (realm === 'global') {
+    return {
+      'X-Client-Version': clientVersion ?? INTL_DESKTOP_VERSION,
+      'X-Client-Platform': CLIENT_IDENTITY_PLATFORM,
+      'X-Client-Product': CLIENT_IDENTITY_PRODUCT_INTL,
+    }
+  }
   return {
-    'X-Client-Version': clientVersion,
+    'X-Client-Version': clientVersion ?? CLIENT_VERSION,
     'X-Client-Platform': CLIENT_IDENTITY_PLATFORM,
     'X-Client-Product': CLIENT_IDENTITY_PRODUCT,
   }
@@ -103,8 +113,7 @@ export function cliUserAgent(): string {
 /**
  * **国际版**（workbuddy.ai）的三段式 UA。
  *
- * 对齐国际分发包 `5.9.4` + 内置 `CLI/2.165.0`（中段为小写 `workbuddy-ai`，与 `INTL_DESKTOP_UA` 同源）。
- * ⚠️ 绝不能把国内版的 `CLI/2.176.0` 混进国际版拼出 `5.9.4 + CLI/2.176.0`。
+ * 对齐国际分发包 `5.11.7` + 内置 `CLI/2.176.0`（中段为小写 `workbuddy-ai`，与 `INTL_DESKTOP_UA` 同源）。
  */
 export function cliUserAgentIntl(): string {
   return INTL_DESKTOP_UA
@@ -115,7 +124,7 @@ export function cliUserAgentIntl(): string {
  *
  * ⚠️ 与国际版 WorkBuddy 桌面形态是两套独立客户端身份：
  * - 国内 CodeBuddy IDE：`CodeBuddyIDE/1.106.1`，归属三头发 `CodeBuddy`；
- * - 国际 WorkBuddy 桌面：`WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0`。
+ * - 国际 WorkBuddy 桌面：`WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`。
  */
 export const CODEBUDDY_USER_AGENT = 'CodeBuddyIDE/1.106.1'
 
@@ -123,15 +132,15 @@ export const CODEBUDDY_USER_AGENT = 'CodeBuddyIDE/1.106.1'
 export const CODEBUDDY_CLIENT_VERSION = '1.106.1'
 
 /**
- * 国际服**桌面端** `5.9.4` 分发包版本、内置 CLI 与三元组（2026-10-30 拆包 + 真机抓包，`2fa6876`）。
+ * 国际服**桌面端** `5.11.7` 分发包版本、内置 CLI 与三元组。
  *
- * ## ⚠️ 中段必须是小写 `workbuddy-ai`，内置 CLI 随国际包固定为 `2.165.0`
+ * ## ⚠️ 中段必须是小写 `workbuddy-ai`，内置 CLI 随国际包同步为 `2.176.0`
  *
  * 旧的大写 `WorkBuddy AI` 已失效（回 `11-128 request illegal`）；
- * 且国际包停在 `5.9.4`（带 `CLI/2.165.0`），与 `X-IDE-Version: 5.9.4` 完全同源。
+ * 当前国际桌面端版本为 `5.11.7`（带 `CLI/2.176.0`），与 `X-IDE-Version: 5.11.7` / `X-Client-Version: 5.11.7` 完全同源。
  */
-export const INTL_DESKTOP_VERSION = '5.9.4'
-export const INTL_CLI_VERSION = '2.165.0'
+export const INTL_DESKTOP_VERSION = '5.11.7'
+export const INTL_CLI_VERSION = '2.176.0'
 export const CLIENT_VERSION_INTL = INTL_DESKTOP_VERSION
 export const DESKTOP_VERSION_GL = INTL_DESKTOP_VERSION
 export const DESKTOP_COMMIT_GL = 'fa0a0901906addaa1a4259f6df347388a5563ded'
@@ -381,7 +390,7 @@ export function deriveUuidLike(seed: string, salt = ''): string {
  * 桌面端 RPC/上报 UA（`desktop.go:80-89`，与 `desktopVersionTriple` 同源）。
  *
  * - `cn`：`WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0`
- * - `global`：`workbuddy-ai/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0`
+ * - `global`：`workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`
  */
 export function desktopUserAgent(realm: UpstreamRealm = 'cn'): string {
   const { version, cliVersion } = desktopVersionTriple(realm)
@@ -467,13 +476,13 @@ export function cliCommonHeaders(input: {
     'X-Requested-With': 'XMLHttpRequest',
     Origin: webOrigin,
     Referer: `${webOrigin}/`,
-    // ⚠️ UA 按变体切换（国际版用小写 `workbuddy-ai` + `5.9.4/2.165.0`，国内版用 `5.11.3/2.176.0`）
+    // ⚠️ UA 按变体切换（国际版用小写 `workbuddy-ai` + `5.11.7/2.176.0`，国内版用 `5.11.3/2.176.0`）
     'User-Agent': intl ? cliUserAgentIntl() : cliUserAgent(),
     'X-CodeBuddy-Request': '1',
     'Accept-Language': 'zh-CN',
     'X-Machine-ID': input.machineId,
     'X-Session-ID': input.sessionId,
-    // ⚠️ 以下头共同构成「渠道归属」指纹；国内 5.11.3 额外注入 X-Client-* 三头，国际版绝不注入。
+    // ⚠️ 以下头共同构成「渠道归属」指纹，按 realm 同步注入对应的 X-Client-* 三头。
     'X-Domain': domain,
     'X-Product-Code': intl ? 'workbuddy' : 'codebuddy',
     ...clientIdentityHeaders(intl ? 'global' : 'cn'),
@@ -601,6 +610,8 @@ function intlReferenceChatHeaders(input: {
     'X-Product': 'SaaS',
     'X-Domain': 'www.workbuddy.ai',
     'User-Agent': INTL_DESKTOP_UA,
+    // 国际版 5.11.7 对话出站同步携带 X-Client-* 身份三头（workbuddy-ai）
+    ...clientIdentityHeaders('global'),
     // ⚠️ 设备头（2026-10-20 二次实测：只补会话头族仍会被按设备维度 429 14003）
     ...intlDeviceHeaders({
       uid: input.uid,
@@ -722,7 +733,7 @@ export function cliChatHeaders(input: {
  * billing 域头（`headers.go:375-400`）—— 签到/余额/CLI 活跃上报用。
  *
  * ⚠️ 与 chat 头的差异：**没有 `X-IDE-*` 归因头**，UA 是单段式。
- * 国内 `5.11.3` 按 realm 注入 `X-Client-*` 身份三头（真机 3/3 命中），国际版绝不注入。
+ * 按 realm 注入 `X-Client-*` 身份三头（国内 `WorkBuddy/5.11.3`，国际 `workbuddy-ai/5.11.7`）。
  */
 export function billingHeaders(input: { uid: string; accessToken: string; realm?: UpstreamRealm }): HeaderMap {
   const realm: UpstreamRealm =
@@ -755,7 +766,7 @@ export function billingHeaders(input: { uid: string; accessToken: string; realm?
  * 桌面指纹头（`desktop.go`，用于 `RichMeow_Chat` / 模板 / 画布 / 专家类任务 / `/v2/report`）。
  *
  * ⚠️ 关键差异：`X-Product: SaaS`（**不是** WorkBuddy）。桌面端上报认这个值。
- * 国内版注入 `5.11.3` 的 `X-Client-*` 三头（真机 `/v2/report` 7/7 全带）；国际版严格隔离绝不注入。
+ * 按 realm 注入对应的 `X-Client-*` 三头（国内 `WorkBuddy/5.11.3`，国际 `workbuddy-ai/5.11.7`）。
  */
 export function desktopHeaders(input: { uid: string; accessToken: string; realm?: UpstreamRealm }): HeaderMap {
   const realm: UpstreamRealm =

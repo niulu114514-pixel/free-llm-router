@@ -1439,9 +1439,9 @@ test('🔴 国内版与国际版的 chat 头必须是**两套不同取值**（�
   //
   // | 项 | 国内版 CodeBuddy（`id:'buddy'`） | 国际版 WorkBuddy |
   // |---|---|---|
-  // | `userAgent` | **`CodeBuddyIDE/1.106.1`** | `WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0` |
+  // | `userAgent` | **`CodeBuddyIDE/1.106.1`** | `WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0` |
   // | `attributionName`（三个归属头共用） | **`CodeBuddy`** | `WorkBuddy` |
-  // | `clientVersion` | **`1.106.1`** | `5.9.4` |
+  // | `clientVersion` | **`1.106.1`** | `5.11.7` |
   // | `apiDomain` | `copilot.tencent.com` | `www.workbuddy.ai` |
   // | `productCode` | `codebuddy` | `SaaS`（改发 `X-Product`） |
   const dom = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'buddy' })
@@ -1449,16 +1449,16 @@ test('🔴 国内版与国际版的 chat 头必须是**两套不同取值**（�
 
   // ⚠️ UA 是完全不同的格式（国内版不含 `WorkBuddy`）
   assert.equal(dom['User-Agent'], 'CodeBuddyIDE/1.106.1', '国内版 UA 必须是 IDE 形态')
-  // 国际服对齐 5.9.4 国际分发包（CLI/2.165.0）+ 会话头族身份。
+  // 国际服对齐 5.11.7 国际分发包（CLI/2.176.0）+ 会话头族身份。
   // UA 中段是**小写** `workbuddy-ai`，不是旧的 `WorkBuddy AI` —— 旧值一律回 11-128。
   assert.equal(
-    intl['User-Agent'], 'WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0',
-    '国际版 UA 必须逐字对齐 5.9.4 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.165.0）',
+    intl['User-Agent'], 'WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0',
+    '国际版 UA 必须逐字对齐 5.11.7 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.176.0）',
   )
   // ⚠️ UA 里的版本号必须与 X-IDE-Version 一致 —— 同一请求里两个版本号
   // 正是「渠道指纹」最容易露馅的地方。
-  assert.equal(intl['X-IDE-Version'], '5.9.4')
-  assert.ok(intl['User-Agent']?.includes('5.9.4'), 'UA 与 X-IDE-Version 必须同版本')
+  assert.equal(intl['X-IDE-Version'], '5.11.7')
+  assert.ok(intl['User-Agent']?.includes('5.11.7'), 'UA 与 X-IDE-Version 必须同版本')
 
   // ⚠️ 归属三头在国内版是 `CodeBuddy`
   assert.equal(dom['X-IDE-Name'], 'CodeBuddy', '国内版归属名是 CodeBuddy')
@@ -1468,7 +1468,7 @@ test('🔴 国内版与国际版的 chat 头必须是**两套不同取值**（�
 
   // ⚠️ 版本号不同
   assert.equal(dom['X-IDE-Version'], '1.106.1', '国内版版本是 1.106.1')
-  assert.equal(intl['X-IDE-Version'], '5.9.4', '国际版版本是 5.9.4')
+  assert.equal(intl['X-IDE-Version'], '5.11.7', '国际版版本是 5.11.7')
 
   // X-Domain 必须与端点一致
   assert.equal(dom['X-Domain'], 'copilot.tencent.com')

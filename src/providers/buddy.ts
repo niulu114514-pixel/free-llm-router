@@ -51,6 +51,102 @@ import {
 /** 变体标识。 */
 export type BuddyVariant = 'buddy' | 'workbuddy'
 
+/** 国际版自适应映射的基准与 `-sg` 模型 ID。 */
+const INTL_ADAPTIVE_FLASH_BASE = 'deepseek-v4.1-flash'
+const INTL_ADAPTIVE_FLASH_SG = 'deepseek-v4.1-flash-sg'
+
+/**
+ * 最近一次从 `/v3/config` 拉取的实时目录模型 ID 与 `x0.00` 免费模型缓存（按变体隔离）。
+ *
+ * 为什么需要按变体缓存：
+ * 1. 国际版上游会在 `deepseek-v4.1-flash` 与 `deepseek-v4.1-flash-sg` 之间切换下发，
+ *    依赖静态写死会在切换期触发 `11102` 模型不存在；
+ * 2. 上游以 `credits: "x0.00"` 标明当前免费模型，缓存确认免费集合供上层只读查询。
+ */
+const catalogModelIdsByProvider = new Map<BuddyVariant, ReadonlySet<string>>()
+const confirmedFreeModelsByProvider = new Map<BuddyVariant, ReadonlySet<string>>()
+
+/** 更新指定变体的实时目录 ID 集合与 `x0.00` 免费模型集合缓存。 */
+export function updateCatalogSnapshot(
+  provider: BuddyVariant,
+  models: readonly { id: string; isFree?: boolean; credits?: string }[],
+): void {
+  const ids = new Set<string>()
+  const freeIds = new Set<string>()
+  for (const m of models) {
+    const id = m.id.trim().toLowerCase()
+    if (id === '') continue
+    ids.add(id)
+    if (m.isFree === true || m.credits === 'x0.00' || m.credits === 'x0') {
+      freeIds.add(id)
+    }
+  }
+  catalogModelIdsByProvider.set(provider, ids)
+  confirmedFreeModelsByProvider.set(provider, freeIds)
+}
+
+/** 清空实时目录缓存（传 `provider` 清单个，不传清全部；供单测隔离状态用）。 */
+export function resetCatalogSnapshot(provider?: BuddyVariant): void {
+  if (provider === undefined) {
+    catalogModelIdsByProvider.clear()
+    confirmedFreeModelsByProvider.clear()
+    return
+  }
+  catalogModelIdsByProvider.delete(provider)
+  confirmedFreeModelsByProvider.delete(provider)
+}
+
+/**
+ * 只读查询最近一次从 `/v3/config` 确认的 `x0.00` 免费模型 ID 集合（小写）。
+ * 每次返回新集合副本，避免外部修改污染内部缓存。
+ */
+export function getConfirmedCatalogFreeModels(provider: string): ReadonlySet<string> {
+  const key = provider.trim().toLowerCase()
+  if (key !== 'buddy' && key !== 'workbuddy') return new Set<string>()
+  const cached = confirmedFreeModelsByProvider.get(key)
+  return cached === undefined ? new Set<string>() : new Set<string>(cached)
+}
+
+/** 只读查询最近一次从 `/v3/config` 缓存的全部模型 ID 集合（小写）。 */
+export function getCachedCatalogModels(provider: string): ReadonlySet<string> {
+  const key = provider.trim().toLowerCase()
+  if (key !== 'buddy' && key !== 'workbuddy') return new Set<string>()
+  const cached = catalogModelIdsByProvider.get(key)
+  return cached === undefined ? new Set<string>() : new Set<string>(cached)
+}
+
+/**
+ * 国际版 `deepseek-v4.1-flash` ↔ `deepseek-v4.1-flash-sg` 实时目录自适应映射。
+ *
+ * - 国际版实时目录不含 `deepseek-v4.1-flash` 但含 `deepseek-v4.1-flash-sg` ⇒ 自动映射为 `-sg`；
+ * - 国际版实时目录包含原版 `deepseek-v4.1-flash` ⇒ 原版请求直发原版；
+ * - 反向对称：请求 `-sg` 且实时目录不含 `-sg` 但含原版 ⇒ 自动回落为原版；
+ * - 目录尚未拉取或非目标模型时原样返回（支持可选 `workbuddy/` 前缀透传）。
+ */
+export function resolveIntlAdaptiveModel(model: string): string {
+  const trimmed = model.trim()
+  if (trimmed === '') return model
+  const slashIdx = trimmed.indexOf('/')
+  const hasIntlPrefix = slashIdx > 0 && trimmed.slice(0, slashIdx).toLowerCase() === 'workbuddy'
+  const prefix = hasIntlPrefix ? trimmed.slice(0, slashIdx + 1) : ''
+  const bare = hasIntlPrefix ? trimmed.slice(slashIdx + 1) : trimmed
+  const lower = bare.toLowerCase()
+  if (lower !== INTL_ADAPTIVE_FLASH_BASE && lower !== INTL_ADAPTIVE_FLASH_SG) return model
+
+  const intlCatalog = catalogModelIdsByProvider.get('workbuddy')
+  if (intlCatalog === undefined || intlCatalog.size === 0) return model
+
+  if (lower === INTL_ADAPTIVE_FLASH_BASE) {
+    if (intlCatalog.has(INTL_ADAPTIVE_FLASH_BASE)) return model
+    if (intlCatalog.has(INTL_ADAPTIVE_FLASH_SG)) return `${prefix}${INTL_ADAPTIVE_FLASH_SG}`
+    return model
+  }
+
+  if (intlCatalog.has(INTL_ADAPTIVE_FLASH_SG)) return model
+  if (intlCatalog.has(INTL_ADAPTIVE_FLASH_BASE)) return `${prefix}${INTL_ADAPTIVE_FLASH_BASE}`
+  return model
+}
+
 /**
  * 一个变体的全部差异（**单一真相源**）。
  *
@@ -303,7 +399,11 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
       })
     }
     const payload = (await res.json()) as unknown
-    return toProviderModels(extractModels(payload))
+    const models = toProviderModels(extractModels(payload))
+    if (models.length > 0) {
+      updateCatalogSnapshot(config.id, models)
+    }
+    return models
   }
 
   /** 「发出请求 → 收到响应头」的预算。超时即中止并交给网关换号（见 `chat()` 的说明）。 */
@@ -321,7 +421,21 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
       // 用户不会知道这个要求，故在这里**自动补一条**。必须在
       // `prepareChatBody` **之前**改（它返回的是已序列化的字符串）。
       // 已有 system 首条则原样保留，不覆盖用户自己的系统提示词。
-      const input = withSystemFirst(request.body, config.requiresSystemFirst === true)
+      let input = withSystemFirst(request.body, config.requiresSystemFirst === true)
+      if (
+        config.id === WORKBUDDY_INTL.id &&
+        input !== null &&
+        typeof input === 'object' &&
+        !Array.isArray(input)
+      ) {
+        const record = input as Record<string, unknown>
+        if (typeof record.model === 'string' && record.model.trim() !== '') {
+          const adapted = resolveIntlAdaptiveModel(record.model)
+          if (adapted !== record.model) {
+            input = { ...record, model: adapted }
+          }
+        }
+      }
       body = sanitizeChatBody(prepareChatBody(input).body)
     } catch (error) {
       throw new ProviderError({

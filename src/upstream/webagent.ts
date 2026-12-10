@@ -38,6 +38,22 @@ export const WEB_USER_AGENT =
   + '(KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 Edg/140.0.0.0'
 /** 打卡用的免费模型（参考项目默认值；可用 env `WORKBUDDY_DAILY_CHAT_MODEL` 覆盖）。 */
 export const DEFAULT_DAILY_CHAT_MODEL = 'deepseek-v4.1-flash'
+/**
+ * 国际版网页端每日活跃打卡的默认候选免费模型回退链。
+ *
+ * 为什么需要回退链：国际版上游会不定期下架/限流单个免费模型或调整免费目录，
+ * 钉死单一模型会导致全池每日活跃打卡连续失败；按序回退到其他免费模型可保证打卡成功率。
+ */
+export const DEFAULT_DAILY_CHAT_FALLBACK_MODELS: readonly string[] = [
+  'deepseek-v4.1-flash',
+  'hy4-preview-f',
+  'hy4-preview',
+  'hy4flash-free',
+]
+/** 触发候选模型切换的上游业务码集合（11102 模型不存在 / 14018 额度耗尽 / 6004、6005 限流拥塞）。 */
+export const DAILY_CHAT_MODEL_FALLBACK_CODES: ReadonlySet<number> = new Set([11102, 14018, 6004, 6005])
+/** 触发候选模型切换的错误文本特征（不区分大小写）。 */
+export const DAILY_CHAT_MODEL_FALLBACK_RE = /service info not found|model not found|credits exhausted/i
 export const DAILY_CHAT_PROMPT = 'Hi'
 /**
  * 国际版活跃对话默认 `system` 提示词（同步自 `L0NE-6/WorkBuddy-Daily` `22c50c3`，issue #63）：
@@ -69,6 +85,11 @@ export interface WebDailyChatInput {
 
 export interface WebDailyChatOptions {
   model?: string
+  /**
+   * 候选免费模型回退列表（主模型不可用/限流/额度耗尽时依次尝试）。
+   * 缺省为 `DEFAULT_DAILY_CHAT_FALLBACK_MODELS`，与 `model` 合并并按首次出现顺序去重。
+   */
+  fallbackModels?: readonly string[]
   prompt?: string
   /** 首条 `system` 提示词（缺省为 `DAILY_CHAT_SYSTEM_PROMPT`，`22c50c3`）。 */
   systemPrompt?: string
@@ -87,6 +108,10 @@ export interface WebDailyChatResult {
   ok: boolean
   conversationId: string
   status: string
+  /** 最终使用（或最后尝试）的模型 ID。 */
+  model?: string
+  /** 本次打卡已尝试过的模型链（含自动回退记录）。 */
+  triedModels?: string[]
   /** SSE 收到的 `session/update` 条数。 */
   updates: number
   /** 其中 `agent_message_chunk` 的条数（agent 真的说话了）。 */
@@ -111,7 +136,74 @@ type Obj = Record<string, unknown>
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null && !Array.isArray(v)
 const str = (v: unknown): string => (typeof v === 'string' ? v : typeof v === 'number' ? String(v) : '')
 
-class WebAgentError extends Error {}
+/** 构造去重后的每日活跃打卡候选模型序列（主模型排首位，其余按候选顺序追加）。 */
+export function buildDailyChatModelCandidates(
+  primaryModel?: string,
+  fallbackModels?: readonly string[],
+): string[] {
+  const primary = (primaryModel ?? '').trim() || DEFAULT_DAILY_CHAT_MODEL
+  const rawList = [primary, ...(fallbackModels ?? DEFAULT_DAILY_CHAT_FALLBACK_MODELS)]
+  const seen = new Set<string>()
+  const out: string[] = []
+  for (const item of rawList) {
+    const trimmed = item.trim()
+    if (trimmed === '' || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    out.push(trimmed)
+  }
+  return out.length > 0 ? out : [DEFAULT_DAILY_CHAT_MODEL]
+}
+
+/** 从结构化 code 与原始文本中提取所有整数业务码，供回退与禁回退判定复用。 */
+function extractNumericCodes(code: unknown, text?: string): number[] {
+  const out: number[] = []
+  const push = (v: unknown): void => {
+    if (typeof v === 'number' && Number.isFinite(v)) {
+      out.push(v)
+    } else if (typeof v === 'string' && /^-?\d+$/.test(v.trim())) {
+      out.push(Number(v.trim()))
+    }
+  }
+  push(code)
+  if (typeof text === 'string' && text !== '') {
+    for (const match of text.matchAll(/(?:"code"\s*:\s*|\bcode=)(-?\d+)/gi)) {
+      if (match[1] !== undefined) push(match[1])
+    }
+  }
+  return out
+}
+
+/**
+ * 判定创建会话或 `session/set_model` 的错误是否允许切换到下一个候选模型重试。
+ *
+ * ⚠️ 严格排除 `11140`（账号风控限制）与 HTTP `401`（鉴权失效）：
+ * 这两类属于账号/凭据级硬拒绝，继续换模型重试不仅无效还会放大风控特征。
+ */
+export function shouldFallbackDailyChatModel(input: {
+  httpStatus?: number
+  code?: unknown
+  text?: string
+}): boolean {
+  if (input.httpStatus === 401) return false
+  const codes = extractNumericCodes(input.code, input.text)
+  if (codes.includes(11140)) return false
+  if (typeof input.text === 'string' && /\bHTTP\s+401\b/i.test(input.text)) return false
+  if (codes.some((c) => DAILY_CHAT_MODEL_FALLBACK_CODES.has(c))) return true
+  return typeof input.text === 'string' && DAILY_CHAT_MODEL_FALLBACK_RE.test(input.text)
+}
+
+class WebAgentError extends Error {
+  readonly httpStatus?: number
+  readonly code?: unknown
+  readonly rawText?: string
+
+  constructor(message: string, extra?: { httpStatus?: number; code?: unknown; rawText?: string }) {
+    super(message)
+    this.httpStatus = extra?.httpStatus
+    this.code = extra?.code
+    this.rawText = extra?.rawText
+  }
+}
 
 /** 网页版 app 的出站头：只有 bearer 与 X-User-Id，没有桌面端指纹。 */
 export function webAgentHeaders(input: WebDailyChatInput): Record<string, string> {
@@ -157,7 +249,10 @@ export async function runWebDailyChat(
   const doFetch = options.fetchImpl ?? fetch
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)))
   const now = options.now ?? Date.now
-  const model = (options.model ?? '').trim() || DEFAULT_DAILY_CHAT_MODEL
+  const candidates = buildDailyChatModelCandidates(options.model, options.fallbackModels)
+  const triedModels: string[] = []
+  let activeCandidateIdx = 0
+  let activeModel = candidates[0] ?? DEFAULT_DAILY_CHAT_MODEL
   const prompt = options.prompt ?? DAILY_CHAT_PROMPT
   const systemPrompt = (options.systemPrompt ?? '').trim() || DAILY_CHAT_SYSTEM_PROMPT
   const messages = buildWebDailyMessages(prompt, systemPrompt)
@@ -168,11 +263,14 @@ export async function runWebDailyChat(
   const started = now()
 
   const result: WebDailyChatResult = {
-    ok: false, conversationId: '', status: '', updates: 0, chunks: 0, modelPinned: false,
+    ok: false, conversationId: '', status: '', model: activeModel, triedModels,
+    updates: 0, chunks: 0, modelPinned: false,
     released: false, releaseNote: '未执行', elapsedMs: 0, detail: '',
   }
   const finish = (ok: boolean, detail: string): WebDailyChatResult => {
     result.ok = ok
+    result.model = activeModel
+    result.triedModels = [...triedModels]
     result.detail = detail
     result.elapsedMs = now() - started
     return result
@@ -181,14 +279,19 @@ export async function runWebDailyChat(
   const getJson = async (url: string, init: RequestInit): Promise<Obj> => {
     const res = await doFetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) })
     const text = await res.text()
-    if (!res.ok) throw new WebAgentError(`HTTP ${res.status}${text === '' ? '' : `: ${text.slice(0, 120)}`}`)
+    if (!res.ok) {
+      throw new WebAgentError(
+        `HTTP ${res.status}${text === '' ? '' : `: ${text.slice(0, 120)}`}`,
+        { httpStatus: res.status, rawText: text },
+      )
+    }
     try {
       const parsed = JSON.parse(text === '' ? '{}' : text) as unknown
-      if (!isObj(parsed)) throw new WebAgentError('响应不是 JSON 对象')
+      if (!isObj(parsed)) throw new WebAgentError('响应不是 JSON 对象', { httpStatus: res.status, rawText: text })
       return parsed
     } catch (error) {
       if (error instanceof WebAgentError) throw error
-      throw new WebAgentError(`响应不是 JSON：${text.slice(0, 120)}`)
+      throw new WebAgentError(`响应不是 JSON：${text.slice(0, 120)}`, { httpStatus: res.status, rawText: text })
     }
   }
   const conversationStatus = async (id: string): Promise<string> => {
@@ -251,29 +354,57 @@ export async function runWebDailyChat(
     return { released: false, note: notes.join('；') || '未知原因' }
   }
 
-  // 1. 建会话（只是排队）
+  // 1. 建会话（支持候选免费模型自动回退：遇到模型不可用/额度耗尽/限流时切下一个候选重试）
   let conversation = ''
-  try {
-    const payload = await getJson(WEB_CONVERSATIONS_URL, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        prompt,
-        systemPrompt,
-        messages,
-        model,
-        // 网页端建会话时固定带上这两项（抓包所得），保持请求形态一致
-        conversationOrigin: 'workbuddy-app',
-        plugins: [{ name: 'weixinpay', marketplace: 'codebuddy-builtin' }],
-      }),
-    })
-    conversation = str(isObj(payload.data) ? payload.data.id : '')
-    const code = payload.code
-    if ((code !== undefined && code !== null && code !== 0) || conversation === '') {
-      return finish(false, `建会话失败：code=${str(code) || '?'} msg=${str(payload.msg) || str(payload.message) || '无'}`)
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const candidate = candidates[idx]!
+    activeCandidateIdx = idx
+    activeModel = candidate
+    if (!triedModels.includes(candidate)) triedModels.push(candidate)
+    try {
+      const payload = await getJson(WEB_CONVERSATIONS_URL, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          prompt,
+          systemPrompt,
+          messages,
+          model: candidate,
+          // 网页端建会话时固定带上这两项（抓包所得），保持请求形态一致
+          conversationOrigin: 'workbuddy-app',
+          plugins: [{ name: 'weixinpay', marketplace: 'codebuddy-builtin' }],
+        }),
+      })
+      conversation = str(isObj(payload.data) ? payload.data.id : '')
+      const code = payload.code
+      if ((code !== undefined && code !== null && code !== 0) || conversation === '') {
+        const rawPayload = JSON.stringify(payload)
+        if (
+          idx + 1 < candidates.length &&
+          shouldFallbackDailyChatModel({ httpStatus: 200, code, text: rawPayload })
+        ) {
+          continue
+        }
+        return finish(false, `建会话失败：code=${str(code) || '?'} msg=${str(payload.msg) || str(payload.message) || '无'}`)
+      }
+      break
+    } catch (error) {
+      const httpStatus = error instanceof WebAgentError ? error.httpStatus : undefined
+      const errCode = error instanceof WebAgentError ? error.code : undefined
+      const errText =
+        error instanceof WebAgentError
+          ? (error.rawText ?? error.message)
+          : error instanceof Error
+            ? error.message
+            : String(error)
+      if (
+        idx + 1 < candidates.length &&
+        shouldFallbackDailyChatModel({ httpStatus, code: errCode, text: errText })
+      ) {
+        continue
+      }
+      return finish(false, `建会话失败：${error instanceof Error ? error.message : String(error)}`)
     }
-  } catch (error) {
-    return finish(false, `建会话失败：${error instanceof Error ? error.message : String(error)}`)
   }
   result.conversationId = conversation
 
@@ -382,7 +513,12 @@ export async function runWebDailyChat(
         signal: AbortSignal.timeout(timeoutMs),
       })
       const text = await res.text().catch(() => '')
-      if (res.status !== 200 && res.status !== 202) throw new WebAgentError(`${method} 返回 HTTP ${res.status}`)
+      if (res.status !== 200 && res.status !== 202) {
+        throw new WebAgentError(`${method} 返回 HTTP ${res.status}`, {
+          httpStatus: res.status,
+          rawText: text,
+        })
+      }
       // ⚠️ ACP 可能用 SSE 包一层（`data: {...}`），也可能直接回 JSON —— 两种都认。
       if (text.trim() === '') return {}
       const direct = (() => {
@@ -420,11 +556,72 @@ export async function runWebDailyChat(
       // initialize 失败会让后面全部失败 —— 由下面的 rpc 调用如实报错
     }
     await rpc(2, 'session/load', { sessionId: acpSessionId, cwd, mcpServers: [] })
-    try {
-      await rpc(3, 'session/set_model', { sessionId: acpSessionId, modelId: model })
-      result.modelPinned = true
-    } catch {
+    // 钉选免费模型：若上游报告模型不存在/限流/额度耗尽（11102/14018/6004/6005 等），
+    // 在同一沙箱内依次切换剩余候选免费模型重试；遇 401/11140 立即中止，遇非模型类杂错保留原有非致命警示。
+    let setModelFallbackRetry = 0
+    for (let idx = activeCandidateIdx; idx < candidates.length; idx += 1) {
+      const candidate = candidates[idx]!
+      if (!triedModels.includes(candidate)) triedModels.push(candidate)
+      // 首次固定 id=3，后续回退从 id=10 起递增，避开 id=4（session/prompt）与 id=99（session/stop）
+      const rpcId = idx === activeCandidateIdx ? 3 : 10 + setModelFallbackRetry++
+      let errHttpStatus: number | undefined
+      let errCode: unknown
+      let errRaw = ''
+      let errReason = ''
+      let failed = false
+      try {
+        const setRes = await rpcRaw(rpcId, 'session/set_model', { sessionId: acpSessionId, modelId: candidate })
+        const rpcErr = isObj(setRes.error) ? setRes.error : undefined
+        const bizCode = rpcErr?.code ?? setRes.code
+        if (rpcErr !== undefined || (typeof setRes.code === 'number' && setRes.code !== 0)) {
+          failed = true
+          errCode = bizCode
+          errRaw = JSON.stringify(setRes)
+          errReason = str(rpcErr?.message) || str(setRes.msg) || str(setRes.message) || errRaw.slice(0, 120)
+        }
+      } catch (error) {
+        failed = true
+        errHttpStatus = error instanceof WebAgentError ? error.httpStatus : undefined
+        errCode = error instanceof WebAgentError ? error.code : undefined
+        errRaw =
+          error instanceof WebAgentError
+            ? (error.rawText ?? error.message)
+            : error instanceof Error
+              ? error.message
+              : String(error)
+        errReason = error instanceof Error ? error.message : String(error)
+      }
+
+      if (!failed) {
+        activeModel = candidate
+        result.modelPinned = true
+        break
+      }
+
+      const codes = extractNumericCodes(errCode, errRaw)
+      if (errHttpStatus === 401 || codes.includes(11140)) {
+        result.modelPinned = false
+        throw new WebAgentError(`session/set_model 被拒绝（不回退）：${errReason}`, {
+          httpStatus: errHttpStatus,
+          code: errCode,
+          rawText: errRaw,
+        })
+      }
+
+      if (shouldFallbackDailyChatModel({ httpStatus: errHttpStatus, code: errCode, text: errRaw })) {
+        result.modelPinned = false
+        if (idx + 1 < candidates.length) {
+          continue
+        }
+        throw new WebAgentError(
+          `session/set_model 所有候选模型均不可用（已尝试 ${triedModels.join(', ')}）：${errReason}`,
+          { httpStatus: errHttpStatus, code: errCode, rawText: errRaw },
+        )
+      }
+
+      // 非模型回退类的普通错误：保持既有语义，标记未钉选但继续跑完本轮
       result.modelPinned = false
+      break
     }
     await rpc(4, 'session/prompt', { sessionId: acpSessionId, prompt: [{ type: 'text', text: prompt }] })
 
@@ -483,7 +680,7 @@ export async function runWebDailyChat(
   return finish(
     true,
     `网页端会话跑完：${result.chunks} 段输出`
-      + (result.modelPinned ? `（模型 ${model}）` : `（⚠️ session/set_model 失败，可能按默认模型计费）`)
+      + (result.modelPinned ? `（模型 ${activeModel}）` : `（⚠️ session/set_model 失败，可能按默认模型计费）`)
       + `；收尾：${result.released ? result.releaseNote : `⚠️ 未释放（${result.releaseNote}）`}`,
   )
 }

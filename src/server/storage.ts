@@ -13,6 +13,51 @@
 
 import { DatabaseSync } from 'node:sqlite'
 
+/** 已执行过生产 PRAGMA 调优的数据库连接集合（避免每个 DO 实例重复执行 PRAGMA）。 */
+const tunedDatabases = new WeakSet<DatabaseSync>()
+
+/**
+ * 生产环境 SQLite 性能与并发安全 PRAGMA 列表。
+ *
+ * - `journal_mode = WAL`：读写并发不互斥；
+ * - `synchronous = NORMAL`：WAL 下推荐值，兼顾吞吐与崩溃安全；
+ * - `busy_timeout = 5000`：高并发写入争用时最多重试 5s，避免直接 `SQLITE_BUSY`；
+ * - `cache_size = -16000`：约 16 MiB 页缓存，显著降低日志分页与账本聚合的磁盘读；
+ * - `temp_store = MEMORY`：排序/聚合临时表常驻内存。
+ */
+const PRODUCTION_PRAGMAS = [
+  'PRAGMA journal_mode = WAL',
+  'PRAGMA synchronous = NORMAL',
+  'PRAGMA busy_timeout = 5000',
+  'PRAGMA cache_size = -16000',
+  'PRAGMA temp_store = MEMORY',
+] as const
+
+/**
+ * 为已打开的 `DatabaseSync` 实例幂等应用生产 PRAGMA 调优。
+ * 逐条 `try/catch` 兜底，确保 `:memory:` 库或受限只读环境也能安全运行。
+ */
+export function applySqliteProductionPragmas(db: DatabaseSync): void {
+  if (tunedDatabases.has(db)) return
+  for (const pragma of PRODUCTION_PRAGMAS) {
+    try {
+      db.exec(pragma)
+    } catch {
+      // `:memory:` 或部分受限环境可能不支持个别 PRAGMA（如 WAL），静默跳过保证可用。
+    }
+  }
+  tunedDatabases.add(db)
+}
+
+/**
+ * 打开 SQLite 数据库并立即应用生产 PRAGMA 调优。
+ */
+export function openSqliteDatabase(location: string): DatabaseSync {
+  const db = new DatabaseSync(location)
+  applySqliteProductionPragmas(db)
+  return db
+}
+
 /**
  * 适配 Cloudflare SqlStorage 接口的 SQLite 封装。
  */
@@ -21,6 +66,7 @@ export class NodeSqlStorage {
 
   constructor(db: DatabaseSync) {
     this.db = db
+    applySqliteProductionPragmas(db)
   }
 
   exec<T extends Record<string, any> = Record<string, any>>(

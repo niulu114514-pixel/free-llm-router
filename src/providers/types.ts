@@ -351,4 +351,15 @@ export function splitModelName(
  * 上面的 `refresh()` 契约已经保证「返回新凭据、由调用方落盘」，
  * 手工验证时也必须遵守这条 —— 拿到返回值就写回，而不是只看它成不成功。
  */
+/**
+ * 对 `credential.extras` 做轻量快照，用于监测 provider 在运行时（如 Croli 设备自注册
+ * 与 `csk_` 换取）就地补充了 `extras` 后，触发调用方将变更加密落盘到 AccountPoolDO，
+ * 避免服务重启或 Worker 冷启动后丢弃已注册设备私钥、反复消耗上游设备名额。
+ */
+export function snapshotCredentialExtras(credential: ProviderCredential): string {
+  const extras = credential.extras
+  if (extras === undefined || extras === null) return ''
+  return JSON.stringify(extras)
+}
+
 export type RefreshRotationDiscipline = never

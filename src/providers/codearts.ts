@@ -93,6 +93,21 @@ export const CODEARTS_OPS_CONFIRM_PATH = '/v1/ops/confirm'
 /** 渠道标识（`codearts-credits.ts:91`）。 */
 export const CODEARTS_OPS_CHANNEL = 'IDE'
 
+/** 官方码道桌面客户端 User-Agent（规避华为 WAF `403 TM.00000001`）。 */
+export const CODEARTS_USER_AGENT = 'codearts/1.0.0-1147257973136832'
+
+/** DPoP `iat` 回退秒数（防止主机时钟偏快触发华为 STS `STS5.1804`）。 */
+export const CODEARTS_DPOP_IAT_SKEW_SECONDS = 60
+
+/** 单请求 base64 图片总载荷护栏上限（9.5 MiB = 9,961,472 字节）。 */
+export const CODEARTS_MAX_IMAGE_BASE64_BYTES = 9_961_472
+
+/** 上下文窗口输出预留最低下限（可用输出低于 1024 tokens 时直接提前返回 400）。 */
+export const CODEARTS_MIN_OUTPUT_RESERVE_TOKENS = 1024
+
+/** `chat()` 遇到 HTTP >= 500 时的默认原地重试退避时长（毫秒）。 */
+export const CODEARTS_SERVER_ERROR_RETRY_DELAY_MS = 2_000
+
 /**
  * benefit（免费额度）模型目录端点（`models.ts:9`）。
  * 响应路径 `result.models[]`。
@@ -110,6 +125,9 @@ export const CODEARTS_BUILTIN_MODELS_URL = `${CODEARTS_SNAP_ENGINE_BASE}/v1/mode
  * 其余三类（邀请 / 新人 / 学生认证）**不属于**每日签到，不能混领。
  */
 export const CODEARTS_DAILY_LOGIN_TYPE = 'USER_LOGIN'
+
+/** 每日签到活动的兼容活动 ID（实测活动列表中存在以 `campaignId = 34` 标识的每日签到活动）。 */
+export const CODEARTS_DAILY_LOGIN_CAMPAIGN_ID = '34'
 
 /**
  * 已领取状态的取值集合（`codearts-credits.ts:108` 的 `CLAIMED_STATUSES`）。
@@ -171,39 +189,75 @@ const SNAP_UNSIGNED_HEADERS: Readonly<Record<string, string>> = {
 /**
  * 远端目录不可用时的兜底模型表。
  *
- * 出处：`llm-adapter.ts:47-53` 的 `DEFAULT_MODELS`，**顺序照抄**。
+ * 保留 `deepseek-v4.1-flash-1017` 完整日期后缀，移除已无权的老后缀兜底，补入 `openpangu-2.1-pro`。
  */
-const FALLBACK_MODELS: readonly string[] = [
+export const FALLBACK_MODELS: readonly string[] = [
   'GLM-5.2', 'GLM-5.1', 'GLM-5',
   'glm-5.3-flash',
-  'openpangu-2.0-flash', 'openpangu-2.0-pro',
+  'openpangu-2.1-pro', 'openpangu-2.0-flash', 'openpangu-2.0-pro',
   'deepseek-v4-flash', 'deepseek-v4-pro',
-  'deepseek-v4.1-flash',
+  'deepseek-v4.1-flash-1017',
 ]
 
 /**
  * 已知上下文窗口（`llm-adapter.ts:64-70` 的 `CONTEXT_WINDOWS`）。
  *
- * ⚠️ 表里没有的模型给 0（未知），**不编造数值** —— 编造会让客户端算出错误的
- * 上下文预算并提前/过晚触发压缩。
+ * 补充 `deepseek-v4.1-flash-1017: 1_048_576`，并通过 {@link resolveCodeArtsContextWindow}
+ * 支持先查精确 id、未命中时剥离日期后缀回查基名。
  */
 const CONTEXT_WINDOWS: ReadonlyMap<string, number> = new Map([
   ['GLM-5.2', 202_752],
   ['glm-5.3-flash', 1_048_576],
   ['deepseek-v4-flash', 1_048_576],
   ['deepseek-v4-pro', 1_048_576],
-  ['deepseek-v4.1-flash', 1_000_000],
+  ['deepseek-v4.1-flash-1017', 1_048_576],
+  ['deepseek-v4.1-flash', 1_048_576],
+])
+
+/** 必须完整保留日期后缀的模型 id（不可剥离 `-1017`）。 */
+const PRESERVED_DATED_MODEL_IDS: ReadonlySet<string> = new Set([
+  'deepseek-v4.1-flash-1017',
 ])
 
 /**
  * benefit（免费额度）模型兜底集合（`models.ts:52` 的 `CODEARTS_BENEFIT_FALLBACK`）。
  *
- * ⚠️ **判定不能靠「名字里带 flash」这类猜测**：`deepseek-v4-flash`（无后缀）
- * 与 `glm-5.3-flash` 名字形态相同，benefit 属性却相反 —— 前者带上
- * `maas_type` 会 `unsupported model`。唯一权威来源是 gateway/config 的模型
- * 清单 ∪ 本兜底表（`models.ts:351-365`）。
+ * 同步保留 `deepseek-v4.1-flash-1017` 完整日期后缀。
  */
-const BENEFIT_FALLBACK: readonly string[] = ['glm-5.3-flash', 'deepseek-v4.1-flash']
+const BENEFIT_FALLBACK: readonly string[] = ['glm-5.3-flash', 'deepseek-v4.1-flash-1017']
+
+/** 剥离末尾 `-MMDD` 日期后缀以获取基名（供上下文窗口回查使用）。 */
+function stripTrailingDateSuffix(id: string): string {
+  if (id.length > 5) {
+    const suffix = id.slice(-5)
+    if (suffix.startsWith('-') && /^\d{4}$/.test(suffix.slice(1))) {
+      return id.slice(0, -5)
+    }
+  }
+  return id
+}
+
+/**
+ * 查询 CodeArts 模型的上下文窗口（先按完整 id 查，未命中再剥离 `-MMDD` 日期后缀回查基名）。
+ */
+export function resolveCodeArtsContextWindow(model: string): number {
+  const exact = CONTEXT_WINDOWS.get(model)
+  if (exact !== undefined) return exact
+  const lower = model.toLowerCase()
+  for (const [k, v] of CONTEXT_WINDOWS) {
+    if (k.toLowerCase() === lower) return v
+  }
+  const base = stripTrailingDateSuffix(model)
+  if (base !== model) {
+    const baseExact = CONTEXT_WINDOWS.get(base)
+    if (baseExact !== undefined) return baseExact
+    const baseLower = base.toLowerCase()
+    for (const [k, v] of CONTEXT_WINDOWS) {
+      if (k.toLowerCase() === baseLower) return v
+    }
+  }
+  return 0
+}
 
 // ── 签名（华为 SDK-HMAC-SHA256） ──
 
@@ -403,15 +457,12 @@ export function isCodeArtsBenefitModel(model: string): boolean {
   return BENEFIT_FALLBACK.includes(model)
 }
 
-/** 去掉模型 id 末尾的日期版本后缀（`models.ts:77-85` 的 `normalizeModelId`）。 */
+/** 去掉模型 id 末尾的日期版本后缀，但保留 `deepseek-v4.1-flash-1017` 等必须保真的日期后缀模型。 */
 export function normalizeModelId(id: string): string {
-  if (id.length > 5) {
-    const suffix = id.slice(-5)
-    if (suffix.startsWith('-') && /^\d{4}$/.test(suffix.slice(1))) {
-      return id.slice(0, -5)
-    }
+  if (PRESERVED_DATED_MODEL_IDS.has(id.toLowerCase())) {
+    return id
   }
-  return id
+  return stripTrailingDateSuffix(id)
 }
 
 /**
@@ -458,6 +509,7 @@ async function signedGet(
     new Uint8Array(),
   )
   const headers = signedHeadersToHeaders(signed)
+  headers.set('User-Agent', CODEARTS_USER_AGENT)
   if (unsignedHeaders !== undefined) {
     for (const [key, value] of Object.entries(unsignedHeaders)) headers.set(key, value)
   }
@@ -1170,7 +1222,7 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
   const models: ProviderModel[] = source.map((entry) => ({
     id: entry.id,
     name: entry.name,
-    contextWindow: CONTEXT_WINDOWS.get(entry.id) ?? 0,
+    contextWindow: resolveCodeArtsContextWindow(entry.id),
     // CodeArts 的目录响应里有 `max_tokens` 之类的字段，但源实现并不消费它
     // （`llm-adapter.ts` 目录只取 id/name）。这里给 0 = 未知，不编造。
     maxOutput: 0,
@@ -1185,54 +1237,268 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
   return models
 }
 
-// ── 对话 ──
+// ── 对话：护栏、退避重试与 benefit 404 摘头降级 ──
+
+/** 单测可覆盖的 5xx 重试延时（默认 2000ms）。 */
+let codeArtsServerRetryDelayMs = CODEARTS_SERVER_ERROR_RETRY_DELAY_MS
+
+/** 单测辅助：注入短退避延时，避免等待真实 2 秒。 */
+export function setCodeArtsRetryDelayMsForTest(ms: number): void {
+  codeArtsServerRetryDelayMs = Math.max(0, Math.trunc(ms))
+}
+
+/** 单测辅助：恢复默认 2 秒退避延时与模型缓存。 */
+export function resetCodeArtsRetryDelayMsForTest(): void {
+  codeArtsServerRetryDelayMs = CODEARTS_SERVER_ERROR_RETRY_DELAY_MS
+}
+
+/** 单测辅助：清空模型目录缓存。 */
+export function resetCodeArtsModelCacheForTest(): void {
+  cachedModels = undefined
+  cachedModelsAt = 0
+  remoteBenefitIds = undefined
+}
+
+/** 统计请求 `messages` 中所有 base64 图片载荷的总字节数（含 OpenAI `image_url` 与 Anthropic `image`）。 */
+export function measureCodeArtsImageBase64Bytes(messages: unknown): number {
+  if (!Array.isArray(messages)) return 0
+  let total = 0
+  const countBase64 = (data: string): void => {
+    const cleaned = data.replace(/\s+/g, '')
+    total += cleaned.length
+  }
+  const inspectDataUri = (url: string): void => {
+    const match = /^data:image\/[^;,\s]+;base64,(.+)$/i.exec(url.trim())
+    if (match !== null && match[1] !== undefined) {
+      countBase64(match[1])
+    }
+  }
+  for (const rawMsg of messages) {
+    if (typeof rawMsg !== 'object' || rawMsg === null) continue
+    const content = (rawMsg as Record<string, unknown>).content
+    if (!Array.isArray(content)) continue
+    for (const part of content) {
+      if (typeof part !== 'object' || part === null) continue
+      const block = part as Record<string, unknown>
+      if (block.type === 'image_url') {
+        const imageUrl = block.image_url
+        if (typeof imageUrl === 'string') {
+          inspectDataUri(imageUrl)
+        } else if (typeof imageUrl === 'object' && imageUrl !== null) {
+          const url = (imageUrl as Record<string, unknown>).url
+          if (typeof url === 'string') inspectDataUri(url)
+        }
+      } else if (block.type === 'image') {
+        const source = block.source
+        if (typeof source === 'object' && source !== null) {
+          const srcRec = source as Record<string, unknown>
+          if (srcRec.type === 'base64' && typeof srcRec.data === 'string') {
+            countBase64(srcRec.data)
+          }
+        }
+      }
+    }
+  }
+  return total
+}
+
+/** 估算文本 token 数（非 ASCII 按 1 token/字，ASCII 按 4 字符/token 保守估算）。 */
+function estimateTextTokens(text: string): number {
+  if (text.length === 0) return 0
+  let nonAscii = 0
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) > 0x7f) nonAscii += 1
+  }
+  const ascii = text.length - nonAscii
+  return nonAscii + Math.ceil(ascii / 4)
+}
+
+/** 估算单次推理请求输入端消耗的 token 数（覆盖 `messages` 与 `tools`）。 */
+export function estimateCodeArtsInputTokens(body: Record<string, unknown>): number {
+  let tokens = 0
+  if (Array.isArray(body.messages)) {
+    for (const rawMsg of body.messages) {
+      if (typeof rawMsg !== 'object' || rawMsg === null) continue
+      const msg = rawMsg as Record<string, unknown>
+      tokens += 4 // 每条消息固定结构开销
+      if (typeof msg.content === 'string') {
+        tokens += estimateTextTokens(msg.content)
+      } else if (Array.isArray(msg.content)) {
+        for (const part of msg.content) {
+          if (typeof part !== 'object' || part === null) continue
+          const block = part as Record<string, unknown>
+          if (block.type === 'text' && typeof block.text === 'string') {
+            tokens += estimateTextTokens(block.text)
+          } else if (block.type === 'image_url' || block.type === 'image') {
+            tokens += 1024
+          }
+        }
+      }
+      if (Array.isArray(msg.tool_calls)) {
+        tokens += Math.ceil(JSON.stringify(msg.tool_calls).length / 4)
+      }
+    }
+  }
+  if (Array.isArray(body.tools) && body.tools.length > 0) {
+    tokens += Math.ceil(JSON.stringify(body.tools).length / 4)
+  }
+  return tokens
+}
+
+/**
+ * 出站前护栏检查与请求体归一化：
+ * 1. 单请求 base64 图片总量超 9.5 MiB (`9_961_472`) ⇒ 立即抛 400 `image_payload_too_large`；
+ * 2. 上下文输出预留检查：`available = contextWindow - estimatedInput < 1024` ⇒ 提前抛 400 `context_window_exceeded`；
+ * 3. 若用户请求的 `max_tokens` / `max_completion_tokens` 超过 `available`，自动收缩至 `available`。
+ */
+export function prepareCodeArtsChatBody(
+  model: string,
+  rawBody: Record<string, unknown>,
+): Record<string, unknown> {
+  const imageBytes = measureCodeArtsImageBase64Bytes(rawBody.messages)
+  if (imageBytes > CODEARTS_MAX_IMAGE_BASE64_BYTES) {
+    throw new ProviderError({
+      provider: 'codearts',
+      httpStatus: 400,
+      retryable: false,
+      message:
+        `CodeArts 图片载荷超限（image_payload_too_large）：单请求 base64 图片总量 ${imageBytes} 字节`
+        + ` 超过 9.5 MiB（${CODEARTS_MAX_IMAGE_BASE64_BYTES} 字节）护栏上限，请压缩或减少图片数量。`,
+    })
+  }
+
+  const out: Record<string, unknown> = { ...rawBody, stream: true, tool_stream: true }
+  const contextWindow = resolveCodeArtsContextWindow(model)
+  if (contextWindow > 0) {
+    const estimatedInput = estimateCodeArtsInputTokens(rawBody)
+    const available = contextWindow - estimatedInput
+    if (available < CODEARTS_MIN_OUTPUT_RESERVE_TOKENS) {
+      throw new ProviderError({
+        provider: 'codearts',
+        httpStatus: 400,
+        retryable: false,
+        message:
+          `CodeArts 请求超出模型上下文窗口（context_window_exceeded）：估算输入约 ${estimatedInput} tokens，`
+          + `窗口上限 ${contextWindow}，剩余输出空间 ${available} < ${CODEARTS_MIN_OUTPUT_RESERVE_TOKENS} tokens。`,
+      })
+    }
+    const clampedCap = Math.floor(available)
+    if (typeof out.max_tokens === 'number' && Number.isFinite(out.max_tokens) && out.max_tokens > clampedCap) {
+      out.max_tokens = clampedCap
+    }
+    if (
+      typeof out.max_completion_tokens === 'number'
+      && Number.isFinite(out.max_completion_tokens)
+      && out.max_completion_tokens > clampedCap
+    ) {
+      out.max_completion_tokens = clampedCap
+    }
+  }
+  return out
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve()
+  return new Promise<void>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+      return
+    }
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
 
 /**
  * 发起流式对话，返回**上游原始响应**（由共享网关逐帧透传）。
  *
- * 移植要点（`llm-adapter.ts:1082-1171`）：
- * - 请求体是 **OpenAI 兼容形状**，故直接透传网关清洗过的 body；只强制
- *   `stream: true`（网关已做）并补 `tool_stream: true`，后者让后端把超大工具
- *   调用参数分段流式下发，避免单次 SSE 事件过大导致连接被掐断
- *   （`llm-adapter.ts:1099-1104`）。
- * - benefit 模型必须带 `maas_type: benefit`，且**该头参与签名**
- *   （`llm-adapter.ts:1147-1160`）。
- * - 若该账号没有 benefit 包，服务端会以 HTTP 200 + SSE
- *   `InferHub.4004.200 benefit not found` 拒绝。源实现在流里检测该码后
- *   去掉头重试一次。本层**不做**流内重试（那要求把响应体读进内存，破坏流式），
- *   改为如实透传错误帧给客户端 —— 由调用方换号或换模型。
+ * - 出站前执行图片 9.5 MiB 护栏与上下文窗口输出预留自动收缩；
+ * - 显式携带官方 UA `codearts/1.0.0-1147257973136832` 规避华为 WAF `403 TM.00000001`；
+ * - 携带 `maas_type: benefit` 撞 `InferHub.APIG.0101.404` 时摘头重签原地重发；
+ * - 遇 HTTP >= 500 退避 2s（测试可注入短延时）原地重试最多 1 次。
  */
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
-  const body: Record<string, unknown> = { ...request.body, stream: true, tool_stream: true }
+  const body = prepareCodeArtsChatBody(request.model, request.body)
   const payload = new TextEncoder().encode(JSON.stringify(body))
   const url = `${CODEARTS_CHAT_BASE}/chat/completions`
 
-  const extraSignedHeaders = isCodeArtsBenefitModel(request.model) ? { maas_type: 'benefit' } : undefined
-  const signed = await signRequestHuawei(
-    credential.extras.ak ?? '',
-    credential.extras.sk ?? '',
-    credential.accessToken,
-    'POST',
-    url,
-    payload,
-    extraSignedHeaders,
-  )
-  const headers = signedHeadersToHeaders(signed)
-  headers.set('Content-Type', 'application/json')
-  // Chat-Id / Session-Id 参与服务端的前缀缓存与并发会话计数
-  // （`llm-adapter.ts:1162-1164`）；每次请求新生成即可。
-  headers.set('Chat-Id', crypto.randomUUID().replaceAll('-', ''))
-  headers.set('Session-Id', crypto.randomUUID().replaceAll('-', ''))
-  headers.set('lang', 'en')
+  const sendSigned = async (useBenefitHeader: boolean): Promise<Response> => {
+    const extraSignedHeaders = useBenefitHeader ? { maas_type: 'benefit' } : undefined
+    const signed = await signRequestHuawei(
+      credential.extras.ak ?? '',
+      credential.extras.sk ?? '',
+      credential.accessToken,
+      'POST',
+      url,
+      payload,
+      extraSignedHeaders,
+    )
+    const headers = signedHeadersToHeaders(signed)
+    headers.set('Content-Type', 'application/json')
+    // 显式携带官方客户端 UA 规避华为 WAF 403 TM.00000001
+    headers.set('User-Agent', CODEARTS_USER_AGENT)
+    // Chat-Id / Session-Id 参与服务端的前缀缓存与并发会话计数；每次请求新生成即可。
+    headers.set('Chat-Id', crypto.randomUUID().replaceAll('-', ''))
+    headers.set('Session-Id', crypto.randomUUID().replaceAll('-', ''))
+    headers.set('lang', 'en')
 
-  try {
-    return await fetch(url, { method: 'POST', headers, body: payload, signal: request.signal })
-  } catch (error) {
-    throw new ProviderError({
-      provider: 'codearts',
-      message: `CodeArts 请求失败（网络层）：${error instanceof Error ? error.message : String(error)}`,
-      retryable: true,
-    })
+    try {
+      return await fetch(url, { method: 'POST', headers, body: payload, signal: request.signal })
+    } catch (error) {
+      throw new ProviderError({
+        provider: 'codearts',
+        message: `CodeArts 请求失败（网络层）：${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+      })
+    }
+  }
+
+  let useBenefit = isCodeArtsBenefitModel(request.model)
+  let retried5xx = false
+  let droppedBenefit = false
+
+  for (;;) {
+    const res = await sendSigned(useBenefit)
+
+    // ① benefit 模型撞上 InferHub.APIG.0101.404 时，摘掉 maas_type 头重签并原地重发一次
+    if (useBenefit && !droppedBenefit && !res.ok && res.status === 404) {
+      const errText = await res.text().catch(() => '')
+      if (errText.includes('InferHub.APIG.0101.404')) {
+        droppedBenefit = true
+        useBenefit = false
+        continue
+      }
+      return new Response(errText, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: res.headers,
+      })
+    }
+
+    // ② HTTP >= 500 退避 2s 原地重试最多 1 次
+    if (res.status >= 500 && !retried5xx) {
+      retried5xx = true
+      await res.body?.cancel().catch(() => {})
+      try {
+        await sleepAbortable(codeArtsServerRetryDelayMs, request.signal)
+      } catch {
+        throw new ProviderError({
+          provider: 'codearts',
+          message: 'CodeArts 请求已被客户端取消',
+          retryable: false,
+        })
+      }
+      continue
+    }
+
+    return res
   }
 }
 
@@ -1314,6 +1580,7 @@ async function signedSnapRequest(
       payload,
     )
     const headers = signedHeadersToHeaders(signed)
+    headers.set('User-Agent', CODEARTS_USER_AGENT)
     for (const [key, value] of Object.entries(SNAP_UNSIGNED_HEADERS)) headers.set(key, value)
 
     const res = await fetch(url, {
@@ -1645,11 +1912,16 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
 
   const activities = items
     .filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null && !Array.isArray(item))
-  const activity = activities.find((item) => readString(item, 'type') === CODEARTS_DAILY_LOGIN_TYPE)
+  // 兼容按 `type === 'USER_LOGIN'` 或按活动 ID `34` 匹配每日签到活动
+  const activity = activities.find((item) => {
+    const type = readString(item, 'type')
+    const cid = readString(item, 'campaignId') || readString(item, 'campaign_id')
+    return type === CODEARTS_DAILY_LOGIN_TYPE || cid === CODEARTS_DAILY_LOGIN_CAMPAIGN_ID
+  })
   if (activity === undefined) {
     throw new ProviderError({
       provider: 'codearts',
-      message: 'CodeArts 签到不可用：活动列表里没有「每日登录领取」（USER_LOGIN）活动，该账号当前不在活动范围内。',
+      message: 'CodeArts 签到不可用：活动列表里没有「每日登录领取」（USER_LOGIN / 活动 34），该账号当前不在活动范围内。',
     })
   }
 
@@ -1665,9 +1937,9 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
     })
   }
 
-  // ⚠️ campaignId 服务端下发的是**数字**（实测 `1`），故用 readString 的
+  // ⚠️ campaignId 服务端下发的是**数字**（实测 `1` 或 `34`），故用 readString 的
   // 数字兼容分支读取，再以字符串回传（`codearts-credits.ts:274-291`）。
-  const campaignId = readString(activity, 'campaignId')
+  const campaignId = readString(activity, 'campaignId') || readString(activity, 'campaign_id')
   if (campaignId === '') {
     throw new ProviderError({ provider: 'codearts', message: 'CodeArts 签到失败：活动缺少 campaignId，无法领取' })
   }
@@ -1736,11 +2008,14 @@ function base64UrlFromText(text: string): string {
 /**
  * 用持久化的 DPoP 私钥签一个 `dpop+jwt`（`src/oauth.ts:74-85` 的 `signDpopJws`）。
  *
- * 载荷字段与参考**逐字一致**：`htm`（HTTP 方法）、`htu`（完整 URL，**不含 query**）、
- * `iat`（秒）、`jti`（32 字节 hex）。头部必须带 `jwk` —— 服务端要用公钥验签，
- * 并把它与 refresh_token 里的 `cnf.jkt` 比对。
+ * `iat` 回退 60 秒（`Math.floor(nowMs / 1000) - 60`），防止宿主时钟偏快触发华为 STS `STS5.1804`。
  */
-async function signDpopJws(jwk: DpopPrivateJwk, htm: string, htu: string): Promise<string> {
+export async function signDpopJws(
+  jwk: DpopPrivateJwk,
+  htm: string,
+  htu: string,
+  nowMs = Date.now(),
+): Promise<string> {
   const key = await crypto.subtle.importKey(
     'jwk',
     jwk as unknown as JsonWebKey,
@@ -1758,7 +2033,7 @@ async function signDpopJws(jwk: DpopPrivateJwk, htm: string, htu: string): Promi
   const payload = base64UrlFromText(JSON.stringify({
     htm,
     htu,
-    iat: Math.floor(Date.now() / 1000),
+    iat: Math.floor(nowMs / 1000) - CODEARTS_DPOP_IAT_SKEW_SECONDS,
     jti: toHex(jtiBytes),
   }))
   const signingInput = `${header}.${payload}`
@@ -1772,12 +2047,14 @@ async function signDpopJws(jwk: DpopPrivateJwk, htm: string, htu: string): Promi
   return `${signingInput}.${base64UrlEncode(new Uint8Array(signature))}`
 }
 
-// ── 错误分类与单飞续期自愈（对标 `v2.2.4` PR #34 / #36） ──
+// ── 错误分类与单飞续期自愈（对标 `v2.2.4` PR #34 / #36 + v2.4.5 华为业务码细分） ──
 
 export type CodeArtsErrorCategory =
   | 'relogin_required'
   | 'auth_expired'
+  | 'waf_blocked'
   | 'rate_limited'
+  | 'model_permission_denied'
   | 'credit_exhausted'
   | 'gateway_transient'
   | 'bad_request'
@@ -1878,6 +2155,17 @@ export function classifyCodeArtsError(input: unknown, explicitStatus?: number): 
     return { category: 'relogin_required', isAuthError: true, needsRelogin: true, retryable: false }
   }
 
+  // ③-a 优先拦截四大华为业务码：绝不归为 auth_expired 白耗一次性 STS refresh_token！
+  if (lower.includes('tm.00000001')) {
+    return { category: 'waf_blocked', isAuthError: false, needsRelogin: false, retryable: true }
+  }
+  if (lower.includes('tm.000010051')) {
+    return { category: 'model_permission_denied', isAuthError: false, needsRelogin: false, retryable: false }
+  }
+  if (lower.includes('tm.00001050')) {
+    return { category: 'credit_exhausted', isAuthError: false, needsRelogin: false, retryable: true }
+  }
+
   // ③ HTML 网关错误页（502/504/WAF 静态页）不是 token 失效
   if (lower.includes('<html') || lower.includes('<!doctype html')) {
     return { category: 'gateway_transient', isAuthError: false, needsRelogin: false, retryable: true }
@@ -1895,7 +2183,7 @@ export function classifyCodeArtsError(input: unknown, explicitStatus?: number): 
     return { category: 'credit_exhausted', isAuthError: false, needsRelogin: false, retryable: true }
   }
 
-  // ⑤ 明确的限流 / 并发会话满（即使 requestId 里碰巧含 "401" 也绝不当鉴权错误！）
+  // ⑤ 明确的限流 / 并发会话满（TM.00001041 等，即使 requestId 里碰巧含 "401" 也绝不当鉴权错误！）
   if (
     status === 429 ||
     lower.includes('tm.00001041') ||
@@ -2303,6 +2591,10 @@ export const codeartsProvider: Provider = {
    * 改为**换号**（其它账号可能还有余量）+ 如实把原因告诉调用方。
    */
   shouldRotate(status: number, detail?: string): boolean {
+    if (detail !== undefined) {
+      if (/TM\.000010051/i.test(detail)) return false
+      if (/TM\.00001050|TM\.00000001/i.test(detail)) return true
+    }
     if (status === 429 || status === 402 || status === 401 || status === 403) return true
     if (status === 400 && detail !== undefined) {
       return /TM\.00001041|并发会话|peak\s+usage|try\s+again\s+after|high\s+demand|too\s+many\s+requests/i.test(

@@ -72,7 +72,7 @@ import {
   type RescueStage,
 } from './rescue.js'
 import { DEFAULT_PROVIDER, findProvider, providerIds } from '../providers/index.js'
-import { bindBuddy } from '../providers/buddy.js'
+import { bindBuddy, getConfirmedCatalogFreeModels } from '../providers/buddy.js'
 // ⚠️ 裸名别名（官方拼写 → 聚合规范名）—— 与 canonical-models 共用同一张表，
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
 import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
@@ -85,8 +85,9 @@ import {
   type AggregateCandidate,
   type ProviderCatalog,
 } from './aggregate.js'
-import { splitModelName, type ProviderCredential } from '../providers/types.js'
+import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
+import { hasCroliClerkJwt, probeCroliFreeTrial } from '../providers/croli.js'
 import type { LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
 import {
@@ -445,6 +446,50 @@ const CHANNEL_BLOCK_RE = new RegExp(
  *
  * 这类拦截判的是**请求内容/指纹**，同一账号在官方客户端里照常可用。
  */
+/** 无业务码 HTTP 500 延迟后台 OAuth 刷新的 5 分钟按 uid 去重表（PR #94）。 */
+const delayed500RefreshDedup = new Map<string, number>()
+const DELAYED_500_REFRESH_DEDUP_MS = 5 * 60 * 1000
+const DELAYED_500_REFRESH_WAIT_MS = 60 * 1000
+
+function scheduleDelayed500Refresh(params: {
+  uid: string
+  realm: string
+  providerId: string
+  pool: DurableObjectStub<AccountPoolDO>
+  env: Env
+  credential: { refreshToken?: string; extras?: Record<string, unknown> }
+}): void {
+  const { uid, providerId, pool, env, credential } = params
+  if (
+    credential.extras?.['authMode'] === 'api_key' ||
+    typeof credential.refreshToken !== 'string' ||
+    credential.refreshToken.trim() === ''
+  ) {
+    return
+  }
+  const now = Date.now()
+  const prev = delayed500RefreshDedup.get(uid) ?? 0
+  if (now - prev < DELAYED_500_REFRESH_DEDUP_MS) return
+  delayed500RefreshDedup.set(uid, now)
+
+  const timer = setTimeout(() => {
+    void (async () => {
+      try {
+        const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
+        if (provider?.refresh === undefined) return
+        const latest = (await pool.getCredential(uid)) as ProviderCredential | undefined
+        if (latest === undefined || typeof latest.refreshToken !== 'string' || latest.refreshToken.trim() === '') return
+        const fresh = await provider.refresh(latest, AbortSignal.timeout(30_000))
+        await pool.putCredential(uid, fresh, Date.now())
+        console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
+      } catch {
+        // 后台兜底刷新失败不抛出、不罚号
+      }
+    })()
+  }, DELAYED_500_REFRESH_WAIT_MS)
+  ;(timer as { unref?: () => void }).unref?.()
+}
+
 export const CHANNEL_BLOCKED_HINT =
   '（上游渠道校验拦截：与账号无关，多由客户端系统提示里的固定身份句或特征串触发；' +
   '网关已内置常见客户端的清洗，若仍复现请提供触发的系统提示首句）'
@@ -1663,7 +1708,12 @@ export async function handleChatCompletions(
     // 会话粘性：只首轮用（换号后还粘回去会死循环）
     const buddyPreferred =
       tried.length === 0 && sessionKey !== '' ? await pool.getSession(sessionKey, now) : ''
-    const isBuddyFreeModel = isConfirmedZeroCostModel(DEFAULT_PROVIDER, model)
+    const isBuddyFreeModel = isConfirmedZeroCostModel(
+      DEFAULT_PROVIDER,
+      model,
+      undefined,
+      getConfirmedCatalogFreeModels(DEFAULT_PROVIDER),
+    )
     let candidate: Awaited<ReturnType<typeof pickCandidate>>
     try {
       candidate = await pickCandidate(
@@ -1709,7 +1759,12 @@ export async function handleChatCompletions(
       if (failoverDepth === 0 && model !== '') {
         try {
           const intlPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
-          const intlFree = isConfirmedZeroCostModel('workbuddy', model)
+          const intlFree = isConfirmedZeroCostModel(
+            'workbuddy',
+            model,
+            undefined,
+            getConfirmedCatalogFreeModels('workbuddy'),
+          )
           const hasIntlUsable = (await intlPool.listAccounts('global', now)).some(
             (a) =>
               (a.provider ?? DEFAULT_PROVIDER) === 'workbuddy' &&
@@ -1917,7 +1972,18 @@ export async function handleChatCompletions(
     // ③ 上游错误：分类 → 记账 → 决定是否换号
     if (!upstream.ok) {
       const text = await upstream.text().catch(() => '')
-      const { kind, msg } = classify(upstream.status, text)
+      const { kind, msg, code: classifiedCode } = classify(upstream.status, text)
+      // 无业务码 HTTP 500：触发去重 60s 后台 OAuth 刷新（PR #94）
+      if (upstream.status === 500 && classifiedCode === undefined) {
+        scheduleDelayed500Refresh({
+          uid: candidate.uid,
+          realm,
+          providerId: DEFAULT_PROVIDER,
+          pool,
+          env,
+          credential: candidate.credential,
+        })
+      }
       /**
        * 上游原文诊断开关（`QODER_DEBUG_UPSTREAM=1`）。
        *
@@ -3019,7 +3085,12 @@ export async function handleProviderChat(input: {
     // `preferred` 只是「排到最前」，不可用时自然回落 —— 不会因为它挂了就报「无可用账号」。
     // ⚠️ 只在**首轮**（`tried` 为空）用粘性：已经在换号了还粘回去会死循环。
     const preferred = tried.length === 0 ? (sessionKey === '' ? '' : await pool.getSession(sessionKey, now)) : ''
-    const isProviderFreeModel = isConfirmedZeroCostModel(providerId, model)
+    const isProviderFreeModel = isConfirmedZeroCostModel(
+      providerId,
+      model,
+      undefined,
+      getConfirmedCatalogFreeModels(providerId),
+    )
     const picked = await pool.pick({
       realm: activeRealm, provider: providerId, model, exclude: tried, now,
       ...(preferred !== undefined && preferred !== '' ? { preferred } : {}),
@@ -3091,6 +3162,57 @@ export async function handleProviderChat(input: {
       continue
     }
 
+    // ── Croli 实时「仅用今日免费额度 / 保护永久积分」守卫 ──
+    // Croli 服务端在每日 1,000 免费试用额度耗尽后不会报 429，而是静默转扣永久积分；
+    // 当用户在面板开启了 Croli 永久积分锁（或单账号设了 freeTrialOnly）时，发对话前做带短时缓存的实时核验，
+    // 一旦归零立即写回 SQLite（expiring=0）并切下一个还有今日免费额度的账号，绝不误扣永久积分且不罚健康分。
+    let activeCredential = credential
+    if (providerId === 'croli' && !isProviderFreeModel && hasCroliClerkJwt(activeCredential)) {
+      const permLocks = await pool.getPermanentLocks().catch(() => ({} as Record<string, boolean>))
+      const enforceFreeTrial =
+        permLocks['croli'] === true
+        || activeCredential.extras['freeTrialOnly'] === 'true'
+        || activeCredential.extras['freeTrialOnly'] === '1'
+      if (enforceFreeTrial) {
+        let probe: Awaited<ReturnType<typeof probeCroliFreeTrial>> | undefined
+        try {
+          probe = await probeCroliFreeTrial(activeCredential, request.signal)
+        } catch (probeErr) {
+          const msg = probeErr instanceof Error ? probeErr.message : String(probeErr)
+          const st = (probeErr as { httpStatus?: number })?.httpStatus ?? 0
+          if (isProviderAuthFailure('croli', st, msg) && provider.refresh !== undefined) {
+            try {
+              const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
+              await pool.putCredential(picked.uid, fresh, Date.now())
+              activeCredential = fresh
+              probe = await probeCroliFreeTrial(activeCredential, request.signal, { bypassCache: true })
+            } catch {
+              // 续期失败交由后续 chat 路径按既有鉴权策略处理
+            }
+          }
+        }
+        if (probe !== undefined) {
+          if (!probe.fromCache || !probe.allowed) {
+            const syncTask = pool.updateBalance(picked.uid, Date.now(), {
+              credits: probe.total,
+              expiring: probe.expiring,
+              earliestExpiry: probe.earliestExpiry,
+            }).catch(logPoolError('updateBalance'))
+            if (!probe.allowed) await syncTask
+            else if (ctx !== undefined) ctx.waitUntil(syncTask)
+          }
+          if (!probe.allowed) {
+            console.log(`[croli:free-trial-lock] uid=${picked.uid} 今日免费额度已用完（永久积分 ${probe.balance} 受保护），自动切下一个账号`)
+            lastError = {
+              status: 429,
+              message: 'Croli 账号今日免费试用额度已用完，永久积分已被「永久积分锁」保护；若需继续消耗永久积分请在面板关闭该锁。',
+            }
+            continue
+          }
+        }
+      }
+    }
+
     /**
      * 该账号实际生效的防封配置（全局 + 账号级覆盖）。
      *
@@ -3152,14 +3274,21 @@ export async function handleProviderChat(input: {
       }
     }
 
+    const beforeChatExtras = snapshotCredentialExtras(activeCredential)
     try {
       // 防封：按账号排队 + 抖动 —— **只对 workbuddy 生效**（见 throttle.ts）。
       await throttleUpstream(picked.uid, undefined, undefined, providerId,
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs })
-      upstream = await provider.chat(credential, {
-        model, body: sendBody, signal: request.signal,
-        conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
-      })
+      try {
+        upstream = await provider.chat(activeCredential, {
+          model, body: sendBody, signal: request.signal,
+          conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
+        })
+      } finally {
+        if (snapshotCredentialExtras(activeCredential) !== beforeChatExtras) {
+          await pool.putCredential(picked.uid, activeCredential, Date.now()).catch(logPoolError('putCredential'))
+        }
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown }
@@ -3176,15 +3305,23 @@ export async function handleProviderChat(input: {
       if (isProviderAuthFailure(providerId, peStatus, message) && provider.refresh !== undefined && !refreshed) {
         try {
           refreshed = true
-          const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
+          const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
           await pool.putCredential(picked.uid, fresh, Date.now())
           console.warn(`[refresh] ${providerId} 续期成功（catch 分支），已回写凭据`)
           await throttleUpstream(picked.uid, undefined, undefined, providerId,
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs })
-          const retry = await provider.chat(fresh, {
-            model, body, signal: request.signal,
-            conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
-          })
+          const beforeRetryExtras = snapshotCredentialExtras(fresh)
+          let retry: Response
+          try {
+            retry = await provider.chat(fresh, {
+              model, body, signal: request.signal,
+              conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
+            })
+          } finally {
+            if (snapshotCredentialExtras(fresh) !== beforeRetryExtras) {
+              await pool.putCredential(picked.uid, fresh, Date.now()).catch(logPoolError('putCredential'))
+            }
+          }
           if (retry.ok && retry.body !== null) {
             const startedAt2 = Date.now()
             return {
@@ -3301,7 +3438,27 @@ export async function handleProviderChat(input: {
       //
       // 修法：把 `ProviderError` 的原始 message 交给 `classify()`（它本来就是
       // 按文本解析业务码的），只有**确实解析不出业务码**时才退回传输层语义。
-      const isProviderErr = pe?.name === 'ProviderError'
+      if (
+        (providerId === 'croli' && pe?.code === 'croli_account_banned')
+        || (providerId === 'raccoon' && pe?.code === 'raccoon_risk_restricted')
+      ) {
+        await pool
+          .applyFailure({
+            uid: picked.uid,
+            kind: 'restricted',
+            reason: message.slice(0, 200),
+            now: Date.now(),
+          })
+          .catch(logPoolError('applyFailure'))
+        lastError = {
+          status: providerId === 'croli' ? 403 : 429,
+          message,
+          kind: providerId === 'croli' ? 'account_banned' : 'risk_restricted',
+        }
+        continue
+      }
+
+      const isProviderErr = error instanceof ProviderError || pe?.name === 'ProviderError'
       if (isProviderErr) {
         const c = classify(peStatus, message)
         // ⚠️ **解析不出业务码时保留 provider 的原文**（实测缺陷）。
@@ -4250,6 +4407,14 @@ function isProviderAuthFailure(providerId: string, status: number, detail: strin
   if (providerId === 'codearts') {
     return isCodeArtsAuthFailure(status, detail)
   }
+  if (providerId === 'croli') {
+    // Croli 设备签名门槛 / 3 台设备上限 / 账号封禁均返回 HTTP 403，属于设备或账号状态而非 JWT 过期，
+    // 绝不能误触发 Clerk 一次性 refresh_token 续期导致令牌白白消耗。
+    if (/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(detail)) {
+      return false
+    }
+    return status === 401 || /session_expired|unauthor|invalid[\W_]+(?:\w+[\W_]+){0,2}?token|token[\W_]+(?:\w+[\W_]+){0,2}?expir/i.test(detail)
+  }
   return isAuthLikeFailure(status, detail)
 }
 
@@ -5070,7 +5235,15 @@ async function probeExpiries(
         out.set(key, EXPIRY_UNUSABLE)
         continue
       }
-      const balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+      const beforeBalExtras = snapshotCredentialExtras(credential)
+      let balance: Awaited<ReturnType<typeof balanceFn>>
+      try {
+        balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+      } finally {
+        if (snapshotCredentialExtras(credential) !== beforeBalExtras) {
+          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+        }
+      }
       // ⚠️ `earliestExpiry` 是**绝对 epoch ms**；`0` = 未知（不是「已过期」）。
       // 未知 ⇒ 用「长期」还是「查不到」？本项目取**查不到**（保守）：
       // 我们没能确定它的临期情况，就不该假装它长期有效而去优先烧别家。

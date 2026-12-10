@@ -91,6 +91,13 @@ export interface Env {
   CORS_ORIGINS?: string
 
   /**
+   * Croli 多出口 IP 代理池（Node/VPS 形态生效，逗号/分号/换行分隔，支持 `url|标签`）：
+   * 例如：`direct|AMD-VPS1,http://172.17.0.1:18102|AMD-VPS2,http://172.17.0.1:18103|ARM-VPS1,http://172.17.0.1:18104|VPS-KR`
+   * 每个 Croli 账号固定绑定 1 个出口 IP，避免单机房 IP 扎堆并防止跨国异地漂移。
+   */
+  CROLI_EGRESS_PROXIES?: string
+
+  /**
    * 流式截断自动续写与预告句悬停救援开关（默认 `false` 保守关闭，避免意外多耗配额；
    * 显式设为 `1` / `true` / `on` 开启，也可通过路由配置覆盖）。
    */

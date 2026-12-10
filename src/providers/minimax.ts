@@ -1757,9 +1757,17 @@ async function refresh(credential: ProviderCredential, signal: AbortSignal): Pro
   }
 }
 
+/** `credit/details` 查询分页上限（默认分页较小会导致多包账号余额被截断少算）。 */
+export const MINIMAX_CREDIT_DETAILS_PAGE_SIZE = 100
+
 async function balance(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderBalance> {
   const token = accessTokenOf(credential)
-  const result = await requestEnvelope(`${API_HOST}${CREDIT_DETAILS_PATH}`, token, { method: 'GET' }, signal)
+  const result = await requestEnvelope(
+    `${API_HOST}${CREDIT_DETAILS_PATH}?page_size=${MINIMAX_CREDIT_DETAILS_PAGE_SIZE}`,
+    token,
+    { method: 'GET' },
+    signal,
+  )
   if (!result.ok || result.payload === undefined) {
     throw new ProviderError({
       provider: ID,

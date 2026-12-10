@@ -135,18 +135,56 @@ export const EXCLUDED_ALIASES: ReadonlySet<string> = new Set([
 export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string, string>>>> = {
   lobsterai: { 'deepseek-flash': 'deepseek-v4-1-flash' },
 
-  // raccoon 的 `-1017` 是渠道版本号，字面推导救不回来。
-  // ⚠️ 同时登记去掉 `sn-` 的形态：`normalizeModelKey` 会剥 `sn-`，
-  // 而补丁查的是**原值**，两种写法在目录里都见过。
+  // raccoon 的 `sn-*` 与 `-1017` 是渠道前缀/版本号；同时兼容已剥离前缀后的形态
   raccoon: {
     'sn-deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
     'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'sn-glm-5-4': 'glm-5-4',
+    'sn-kimi-k3': 'kimi-k3',
+    'sn-kimi-k3-1-pro': 'kimi-k3-1-pro',
+    'sn-minimax-m3-1-flash': 'minimax-m3-1-flash',
+    'sn-minimax-m3-1-flash-preview': 'minimax-m3-1-flash',
+    'minimax-m3-1-flash-preview': 'minimax-m3-1-flash',
   },
 
-  // qoder 走 `name` 通道（见 `PRIMARY_CHANNEL`），故键是**原始 realId** `dfmodel`。
-  // 它的展示名 `DeepSeek-Flash` 归一后是 `deepseek-flash`，与 `deepseek-v4-1-flash`
-  // 是两个键 ⇒ 必须在这里并掉。
+  // qoder 与 qodercn 走 `name` 通道（见 `PRIMARY_CHANNEL`），显式并掉 `dfmodel`
   qoder: { dfmodel: 'deepseek-v4-1-flash' },
+  qodercn: { dfmodel: 'deepseek-v4-1-flash' },
+
+  // CodeArts 与 Loomy 均已对齐 `deepseek-v4.1-flash-1017` wire id，显式归并到 `deepseek-v4-1-flash`
+  codearts: {
+    'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+  },
+  loomy: {
+    'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'DeepSeek-V4.1-Flash-1017': 'deepseek-v4-1-flash',
+  },
+
+  // MiniMax 与 Cline 均存在 M3.1 Flash（含 preview 变体），统一归并到 `minimax-m3-1-flash`
+  minimax: {
+    'MiniMax-M3.1-Flash-Preview': 'minimax-m3-1-flash',
+    'minimax-m3-1-flash-preview': 'minimax-m3-1-flash',
+  },
+  cline: {
+    'cline-free/minimax-m3.1-flash': 'minimax-m3-1-flash',
+    'minimax-m3-1-flash-preview': 'minimax-m3-1-flash',
+  },
+
+  // OpenCode 免费后缀变体统一归并，便于跨渠道聚合
+  opencode: {
+    'minimax-m3.1-flash-free': 'minimax-m3-1-flash',
+    'minimax-m3-1-flash-free': 'minimax-m3-1-flash',
+    'mimo-v2.6-flash-free': 'mimo-v2-6-flash',
+    'mimo-v2-6-flash-free': 'mimo-v2-6-flash',
+  },
+
+  // ZCode：`GLM-5.4` 与兼容别名归并
+  zcode: {
+    'GLM-5.4': 'glm-5-4',
+    'glm-5-4': 'glm-5-4',
+  },
 
   // ModelScope 在役版本带渠道日期后缀（如 `-1017` / `-0813`），显式归并到通用规范键，
   // 使 `aggregate/deepseek-v4-1-flash` 等聚合路由自动纳入魔搭免费池。
@@ -156,13 +194,47 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
     'deepseek-ai/DeepSeek-V4-Pro-0813': 'deepseek-v4-pro',
     'deepseek-v4-pro-0813': 'deepseek-v4-pro',
   },
+
+  // DoubaoWork（豆包工作台）常见跨渠道模型别名映射
+  doubaowork: {
+    'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4.1-flash': 'deepseek-v4-1-flash',
+    'glm-5.4': 'glm-5-4',
+    'glm-5.3-flash': 'glm-5-3-flash',
+    'kimi-k3': 'kimi-k3',
+    'kimi-k3.1-pro': 'kimi-k3-1-pro',
+    'minimax-m3.1-flash': 'minimax-m3-1-flash',
+    'minimax-m3.1-flash-preview': 'minimax-m3-1-flash',
+    'minimax-m3-1-flash-preview': 'minimax-m3-1-flash',
+    'doubao-seed-2.1-pro': 'doubao-seed-2-1-pro',
+    'doubao-seed-2.1-turbo': 'doubao-seed-2-1-turbo',
+    'doubao-seed-2.0-code': 'doubao-seed-2-0-code',
+  },
+
+  // Croli 渠道常见跨渠道模型别名映射
+  croli: {
+    'deepseek-v4.1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4-1-flash-1017': 'deepseek-v4-1-flash',
+    'deepseek-v4.1-flash': 'deepseek-v4-1-flash',
+    'glm-5.4': 'glm-5-4',
+    'glm-5.3-flash': 'glm-5-3-flash',
+    'kimi-k3': 'kimi-k3',
+    'kimi-k3.1-pro': 'kimi-k3-1-pro',
+    'minimax-m3.1-flash': 'minimax-m3-1-flash',
+    'minimax-m3.1-flash-preview': 'minimax-m3-1-flash',
+    'minimax-m3-1-flash-preview': 'minimax-m3-1-flash',
+    'qwen-3.8-max': 'qwen3-8-max',
+    'qwen-3-8-max': 'qwen3-8-max',
+    'qwen-3.8-flash': 'qwen3-8-flash',
+    'qwen-3-8-flash': 'qwen3-8-flash',
+  },
 }
 
 /**
  * 规范键 → 官方展示名。
  *
- * 未登记的键**回落到键本身**（不编造名字）。条目取自参考实现并已用线上
- * 目录核对。
+ * 未登记的键**回落到键本身**（不编造名字）。已清理已下线的 `hy3` / `hy3-x` / `mimo-v2-5` 等死条目。
  */
 export const CANONICAL_NAMES: Readonly<Record<string, string>> = {
   'deepseek-v4-1-flash': 'DeepSeek V4.1 Flash',
@@ -173,6 +245,7 @@ export const CANONICAL_NAMES: Readonly<Record<string, string>> = {
   'deepseek-r1-0528': 'DeepSeek R1 0528',
   'deepseek-flash': 'DeepSeek Flash',
   'deepseek-v4-flash-official': 'DeepSeek V4 Flash Official',
+  'glm-5-4': 'GLM-5.4',
   'glm-5-3': 'GLM-5.3',
   'glm-5-3-flash': 'GLM-5.3-Flash',
   'glm-5-3-flashx': 'GLM-5.3-FlashX',
@@ -190,6 +263,7 @@ export const CANONICAL_NAMES: Readonly<Record<string, string>> = {
   'kimi-k2-6': 'Kimi K2.6',
   'kimi-k2-5': 'Kimi K2.5',
   'minimax-m3': 'MiniMax M3',
+  'minimax-m3-1-flash': 'MiniMax M3.1 Flash',
   'minimax-m3-1-flash-preview': 'MiniMax M3.1 Flash Preview',
   'minimax-m2-7': 'MiniMax M2.7',
   'minimax-m2-7-highspeed': 'MiniMax M2.7 HighSpeed',
@@ -205,17 +279,16 @@ export const CANONICAL_NAMES: Readonly<Record<string, string>> = {
   'qwen3-5-plus': 'Qwen3.5 Plus',
   'qwen3-coder-plus': 'Qwen3 Coder Plus',
   'qwen3-5-vl-72b-instruct': 'Qwen3.5 VL 72B Instruct',
-  'gemini-3-8-flash': 'Gemini 3.8 Flash',
-  'gemini-3-5-flash': 'Gemini 3.5 Flash',
+  'openpangu-2-1-pro': 'OpenPangu 2.1 Pro',
+  'doubao-seed-2-1-pro': 'Doubao Seed 2.1 Pro',
+  'doubao-seed-2-1-turbo': 'Doubao Seed 2.1 Turbo',
+  'doubao-seed-2-0-code': 'Doubao Seed 2.0 Code',
   'hy4-preview': 'Hy4 Preview',
   'hy4-preview-dev': 'Hy4 Preview Dev',
   'hy4-preview-x': 'Hy4 Preview X',
-  'hy3': 'Hy3',
-  'hy3-x': 'Hy3 X',
   'sensenova-6-8-flash': 'SenseNova 6.8 Flash',
   'sensenova-6-8-flash-lite': 'SenseNova 6.8 Flash Lite',
   'mimo-v2-6-flash': 'MiMo V2.6 Flash',
-  'mimo-v2-5': 'MiMo V2.5',
   'spark-x': 'Spark X',
 }
 
@@ -225,10 +298,11 @@ export const CANONICAL_NAMES: Readonly<Record<string, string>> = {
  * ⚠️ 绝大多数家按 `id` 推导即可；只有 `id` 是无意义代号的家才用 `name`。
  * **不做投票**：同一家的结果必须恒定。
  *
- * qoder 的线上 id 是 `qfmodel`（无意义），故走 name。
+ * qoder / qodercn 的线上 id 是 `qfmodel`（无意义），故走 name。
  */
 const PRIMARY_CHANNEL: Readonly<Record<string, 'id' | 'name'>> = {
   qoder: 'name',
+  qodercn: 'name',
 }
 
 /** 规范键的推导结果。 */
@@ -332,8 +406,18 @@ export const BARE_MODEL_ALIASES: ReadonlyMap<string, string> = new Map([
   // 官方拼写（带大写与点）→ 聚合规范名
   ['deepseek-v4.1-flash', 'deepseek-v4-1-flash'],
   ['deepseek v4.1 flash', 'deepseek-v4-1-flash'],
+  ['deepseek-v4.1-flash-1017', 'deepseek-v4-1-flash'],
+  ['glm-5.4', 'glm-5-4'],
+  ['glm 5.4', 'glm-5-4'],
   ['glm-5.3-flash', 'glm-5-3-flash'],
   ['glm 5.3 flash', 'glm-5-3-flash'],
+  ['kimi-k3', 'kimi-k3'],
+  ['kimi k3', 'kimi-k3'],
+  ['kimi-k3.1-pro', 'kimi-k3-1-pro'],
+  ['kimi k3.1 pro', 'kimi-k3-1-pro'],
+  ['minimax-m3.1-flash', 'minimax-m3-1-flash'],
+  ['minimax m3.1 flash', 'minimax-m3-1-flash'],
+  ['minimax-m3.1-flash-preview', 'minimax-m3-1-flash'],
 ])
 
 /**

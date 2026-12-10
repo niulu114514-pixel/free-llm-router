@@ -157,8 +157,8 @@ test('桌面指纹：ideName/ideType/extName 是判别字段，且按 realm 对�
   const fpGl = desktopFingerprint({
     uid: 'u1', nickname: 'n', machineId: 'm36', sessionId: 's36', now: NOW, realm: 'global',
   })
-  assert.equal(fpGl.ideVersion, '5.9.4')
-  assert.equal(fpGl.extVersion, '5.9.4')
+  assert.equal(fpGl.ideVersion, '5.11.7')
+  assert.equal(fpGl.extVersion, '5.11.7')
   assert.equal(fpGl.commit, 'fa0a0901906addaa1a4259f6df347388a5563ded')
   assert.equal(fpGl.releaseDate, 1793288804029)
   assert.equal(typeof fpGl.reportDelay, 'number')

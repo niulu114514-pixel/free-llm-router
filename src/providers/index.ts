@@ -27,6 +27,8 @@ import { qoderProvider, qodercnProvider } from './qoder.js'
 import { opencodeProvider } from './opencode.js'
 import { raccoonProvider } from './raccoon.js'
 import { zcodeProvider } from './zcode.js'
+import { doubaoworkProvider } from './doubaowork.js'
+import { croliProvider } from './croli.js'
 import { meooProvider } from './meoo.js'
 import { modelscopeProvider } from './modelscope.js'
 import { parseJsonLenient } from '../upstream/import.js'
@@ -60,6 +62,8 @@ export const PROVIDERS: readonly Provider[] = [
   loomyProvider,
   geminiProvider,
   modelscopeProvider,
+  doubaoworkProvider,
+  croliProvider,
   meooProvider,
 ]
 
@@ -247,13 +251,14 @@ export function getBuiltinModels(): BuiltinModelInfo[] {
     { id: 'aggregate/glm-5-3-flash', name: 'GLM 5.3 Flash (临期聚合)', provider: 'aggregate', providerName: '聚合路由', isFree: true, isBuiltin: true },
     { id: 'aggregate/auto', name: 'Auto (自动优选临期渠道)', provider: 'aggregate', providerName: '聚合路由', isFree: true, isBuiltin: true },
 
-    // Buddy 国内版
+    // Buddy 国内版（已移除上游下线的 buddy/hy3）
     { id: 'buddy/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: true, isBuiltin: true },
     { id: 'buddy/glm-5.3-flash', name: 'GLM 5.3 Flash', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: true, isBuiltin: true },
+    { id: 'buddy/glm-5.4', name: 'GLM 5.4', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: false, isBuiltin: true },
+    { id: 'buddy/hy4flash-free', name: 'Hunyuan 4 Flash (Free)', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: true, isBuiltin: true },
     { id: 'buddy/fast-model', name: 'Fast Model (快速模型)', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: true, isBuiltin: true },
     { id: 'buddy/balanced-model', name: 'Balanced Model (均衡模型)', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: true, isBuiltin: true },
     { id: 'buddy/deep-model', name: 'Deep Model (深度推理)', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: true, isBuiltin: true },
-    { id: 'buddy/hy3', name: 'Hunyuan 3.0 (混元大模型)', provider: 'buddy', providerName: 'CodeBuddy(国内版)', isFree: true, isBuiltin: true },
 
     // WorkBuddy 国际版
     { id: 'workbuddy/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', provider: 'workbuddy', providerName: 'WorkBuddy(国际版)', isFree: true, isBuiltin: true },
@@ -288,10 +293,10 @@ export function getBuiltinModels(): BuiltinModelInfo[] {
     { id: 'minimax/abab6.5s-chat', name: 'abab6.5s Chat', provider: 'minimax', providerName: 'MiniMax', isFree: true, isBuiltin: true },
     { id: 'minimax/M3', name: 'MiniMax M3', provider: 'minimax', providerName: 'MiniMax', isFree: true, isBuiltin: true },
 
-    // CodeArts
-    { id: 'codearts/deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', provider: 'codearts', providerName: '华为云 CodeArts', isFree: true, isBuiltin: true },
+    // CodeArts（保留完整日期后缀 -1017 并补入 openpangu-2.1-pro）
+    { id: 'codearts/deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash', provider: 'codearts', providerName: '华为云 CodeArts', isFree: true, isBuiltin: true },
     { id: 'codearts/glm-5.3-flash', name: 'GLM 5.3 Flash', provider: 'codearts', providerName: '华为云 CodeArts', isFree: true, isBuiltin: true },
-    { id: 'codearts/codearts-snap-model', name: 'CodeArts Snap 专属模型', provider: 'codearts', providerName: '华为云 CodeArts', isFree: true, isBuiltin: true },
+    { id: 'codearts/openpangu-2.1-pro', name: 'OpenPangu 2.1 Pro', provider: 'codearts', providerName: '华为云 CodeArts', isFree: true, isBuiltin: true },
 
     // LobsterAI
     { id: 'lobsterai/deepseek-flash', name: 'DeepSeek Flash', provider: 'lobsterai', providerName: 'LobsterAI', isFree: true, isBuiltin: true },
@@ -309,32 +314,41 @@ export function getBuiltinModels(): BuiltinModelInfo[] {
     { id: 'gemini/gemini-2.0-flash', name: 'Gemini 2.0 Flash', provider: 'gemini', providerName: 'Google Gemini', isFree: true, isBuiltin: true },
 
     // Cline
-    { id: 'cline/claude-3-5-sonnet', name: 'Claude 3.5 Sonnet', provider: 'cline', providerName: 'Cline', isFree: true, isBuiltin: true },
-    { id: 'cline/deepseek-v3', name: 'DeepSeek V3', provider: 'cline', providerName: 'Cline', isFree: true, isBuiltin: true },
+    { id: 'cline/cline-free/minimax-m3.1-flash', name: 'MiniMax M3.1 Flash (Free)', provider: 'cline', providerName: 'Cline', isFree: true, isBuiltin: true },
 
     // OpenCode
-    { id: 'opencode/claude-3-5-sonnet', name: 'Claude 3.5 Sonnet', provider: 'opencode', providerName: 'OpenCode Zen', isFree: true, isBuiltin: true },
-    { id: 'opencode/gpt-4o', name: 'GPT-4o', provider: 'opencode', providerName: 'OpenCode Zen', isFree: true, isBuiltin: true },
-    { id: 'opencode/deepseek-v3', name: 'DeepSeek V3', provider: 'opencode', providerName: 'OpenCode Zen', isFree: true, isBuiltin: true },
+    { id: 'opencode/space-bunny-free', name: 'Space Bunny Free', provider: 'opencode', providerName: 'OpenCode Zen', isFree: true, isBuiltin: true },
+    { id: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek V4.1 Flash Free', provider: 'opencode', providerName: 'OpenCode Zen', isFree: true, isBuiltin: true },
+    { id: 'opencode/glm-5.3-flash-free', name: 'GLM 5.3 Flash Free', provider: 'opencode', providerName: 'OpenCode Zen', isFree: true, isBuiltin: true },
 
-    // Raccoon
-    { id: 'raccoon/sensechat-5', name: 'SenseChat 5.0 (日日新)', provider: 'raccoon', providerName: '商汤 Raccoon', isFree: true, isBuiltin: true },
-    { id: 'raccoon/deepseek-v3', name: 'DeepSeek V3', provider: 'raccoon', providerName: '商汤 Raccoon', isFree: true, isBuiltin: true },
+    // Raccoon 商汤小浣熊
+    { id: 'raccoon/sn-deepseek-v4-1-flash-1017', name: 'DeepSeek V4.1 Flash', provider: 'raccoon', providerName: '商汤 Raccoon', isFree: true, isBuiltin: true },
+    { id: 'raccoon/sn-qwen4-max', name: 'Qwen 4 Max', provider: 'raccoon', providerName: '商汤 Raccoon', isFree: true, isBuiltin: true },
+    { id: 'raccoon/sn-kimi-k3-1-pro', name: 'Kimi K3.1 Pro', provider: 'raccoon', providerName: '商汤 Raccoon', isFree: true, isBuiltin: true },
 
-    // ZCode
-    { id: 'zcode/deepseek-v3', name: 'DeepSeek V3', provider: 'zcode', providerName: 'ZCode', isFree: true, isBuiltin: true },
-    { id: 'zcode/zcode-coder', name: 'ZCode Coder', provider: 'zcode', providerName: 'ZCode', isFree: true, isBuiltin: true },
+    // ZCode 智谱
+    { id: 'zcode/GLM-5.4', name: 'GLM 5.4 (512K)', provider: 'zcode', providerName: 'ZCode', isFree: true, isBuiltin: true },
+    { id: 'zcode/GLM-5.3-Flash', name: 'GLM 5.3 Flash', provider: 'zcode', providerName: 'ZCode', isFree: true, isBuiltin: true },
 
     // Loomy
-    { id: 'loomy/DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
+    { id: 'loomy/deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
     { id: 'loomy/MiniMax-M3', name: 'MiniMax M3', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
 
-    // Meoo 秒悟
+    // DoubaoWork 字节豆包工作
+    { id: 'doubaowork/person-deepseek-v4-1-flash-261017', name: 'DeepSeek V4.1 Flash (0.01x)', provider: 'doubaowork', providerName: 'DoubaoWork (豆包工作)', isFree: true, isBuiltin: true },
+    { id: 'doubaowork/seed-lite-7b', name: '豆包 2.1 Lite (0.01x)', provider: 'doubaowork', providerName: 'DoubaoWork (豆包工作)', isFree: true, isBuiltin: true },
+    { id: 'doubaowork/person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash (0.08x)', provider: 'doubaowork', providerName: 'DoubaoWork (豆包工作)', isFree: true, isBuiltin: true },
+    { id: 'doubaowork/person-deepseek-v4-pro-ga-260813', name: 'DeepSeek V4 Pro (0.46x)', provider: 'doubaowork', providerName: 'DoubaoWork (豆包工作)', isFree: false, isBuiltin: true },
+
+    // Croli AI 鳄鱼头
+    { id: 'croli/gpt-6.1-sol', name: 'GPT-6.1 Sol', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
+    { id: 'croli/DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
+    { id: 'croli/claude-opus-5.5', name: 'Claude Opus 5.5', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
+    { id: 'croli/claude-sonnet-5-5', name: 'Claude Sonnet 5.5', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
+
+    // Meoo 秒悟（仅保留兼容网关实际支持模型）
     { id: 'meoo/qwen3.6-plus', name: 'Qwen 3.6 Plus (默认)', provider: 'meoo', providerName: 'Meoo (秒悟)', isFree: true, isBuiltin: true },
     { id: 'meoo/deepseek-v3.2', name: 'DeepSeek V3.2', provider: 'meoo', providerName: 'Meoo (秒悟)', isFree: true, isBuiltin: true },
-    { id: 'meoo/kimi-k2.5', name: 'Kimi K2.5', provider: 'meoo', providerName: 'Meoo (秒悟)', isFree: true, isBuiltin: true },
-    { id: 'meoo/glm-5', name: 'GLM-5', provider: 'meoo', providerName: 'Meoo (秒悟)', isFree: true, isBuiltin: true },
-    { id: 'meoo/MiniMax-M2.5', name: 'MiniMax M2.5', provider: 'meoo', providerName: 'Meoo (秒悟)', isFree: true, isBuiltin: true },
 
     // ModelScope 魔搭社区
     { id: 'modelscope/deepseek-ai/DeepSeek-V4.1-Flash-1017', name: 'DeepSeek V4.1 Flash', provider: 'modelscope', providerName: 'ModelScope (魔搭)', isFree: true, isBuiltin: true },

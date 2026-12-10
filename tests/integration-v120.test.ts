@@ -1317,9 +1317,9 @@ test('WorkBuddy 国际版裸 UUID 余额查询严格发送 global 头族，零�
     assert.equal(capturedUrl, 'https://www.workbuddy.ai/v2/billing/meter/get-user-resource')
     assert.equal(capturedHeaders['origin'], 'https://www.workbuddy.ai')
     assert.equal(capturedHeaders['x-domain'], 'www.workbuddy.ai')
-    assert.equal(capturedHeaders['x-client-version'], undefined, '国际版绝不能泄漏国内 X-Client-Version')
-    assert.equal(capturedHeaders['x-client-platform'], undefined, '国际版绝不能泄漏国内 X-Client-Platform')
-    assert.equal(capturedHeaders['x-client-product'], undefined, '国际版绝不能泄漏国内 X-Client-Product')
+    assert.equal(capturedHeaders['x-client-version'], '5.11.7', '国际版应发送 5.11.7 X-Client-Version 且绝不泄漏国内 5.11.3')
+    assert.equal(capturedHeaders['x-client-platform'], 'windows', '国际版应发送 windows X-Client-Platform')
+    assert.equal(capturedHeaders['x-client-product'], 'workbuddy-ai', '国际版应发送 workbuddy-ai 且绝不泄漏国内 WorkBuddy')
   } finally {
     globalThis.fetch = origFetch
   }

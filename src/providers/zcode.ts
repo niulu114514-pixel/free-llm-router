@@ -116,12 +116,81 @@ export const ZCODE_OAUTH_CLI_INIT_URL = `${ZCODE_ORIGIN}/api/v1/oauth/cli/init`
 export const zcodeOauthCliPollUrl = (flowId: string): string =>
   `${ZCODE_ORIGIN}/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`
 
-/** 客户端版本兜底值（`src/zcode.ts:446`）。 */
-export const ZCODE_APP_VERSION_FALLBACK = '3.14.3'
+/** 客户端版本兜底值（升级至 4.1.2，严格三段 semver，绝不发四段 PE 版本）。 */
+export const ZCODE_APP_VERSION_FALLBACK = '4.1.2'
 
 /** 学习自上游的错误码。 */
 export const ZCODE_CONCURRENCY_CODE = '3009'
 export const ZCODE_QUOTA_CODE = '1005'
+export const ZCODE_SUSPENDED_CODE = '3012'
+
+/**
+ * 规范化 ZCode 客户端版本号为严格三段 semver（`major.minor.patch`）。
+ *
+ * ⚠️ Windows 客户端 PE 文件版本号为四段（如 `4.1.2.1234`），若原样下发给上游
+ * 会触发跨代版本校验异常 ⇒ 强制裁为前 3 段，非法输入回退 {@link ZCODE_APP_VERSION_FALLBACK}。
+ */
+export function normalizeZcodeSemver(raw?: string): string {
+  if (typeof raw !== 'string') return ZCODE_APP_VERSION_FALLBACK
+  const trimmed = raw.trim()
+  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\.\d+)?(?:[-+].*)?$/i.exec(trimmed)
+  if (!match) return ZCODE_APP_VERSION_FALLBACK
+  return `${Number(match[1])}.${Number(match[2])}.${Number(match[3])}`
+}
+
+/** 比较两个严格三段 semver：a > b 返回 1，a < b 返回 -1，相等返回 0。 */
+function compareSemver(a: string, b: string): number {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < 3; i++) {
+    const da = pa[i] ?? 0
+    const db = pb[i] ?? 0
+    if (da !== db) return da > db ? 1 : -1
+  }
+  return 0
+}
+
+/**
+ * 计算与 4.0 代官方 Desktop Context 同代的出站版本号：`max(凭据版本, 4.1.2)`。
+ *
+ * 防止旧凭据携带 3.x 版本号与新版 4.0 身份块混发触发跨代 `405 + 3012` 风控。
+ */
+export function resolveZcodeAppVersion(credentialVersion?: string): string {
+  const normalized = normalizeZcodeSemver(credentialVersion)
+  return compareSemver(normalized, ZCODE_APP_VERSION_FALLBACK) >= 0
+    ? normalized
+    : ZCODE_APP_VERSION_FALLBACK
+}
+
+/**
+ * 严格校验 `builtin_provider_config_json` 指向的 CDN URL 白名单（防 SSRF）。
+ *
+ * 仅允许 `https://*.z.ai`（禁止 http、禁止凭据段、禁止非 443 端口、禁止后缀仿冒域名）。
+ */
+export function isAllowedZcodeCdnUrl(rawUrl: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(rawUrl)
+  } catch {
+    return false
+  }
+  if (parsed.protocol !== 'https:') return false
+  if (parsed.username !== '' || parsed.password !== '') return false
+  if (parsed.port !== '' && parsed.port !== '443') return false
+  const host = parsed.hostname.toLowerCase()
+  return /^(?:[a-z0-9-]+\.)+z\.ai$/.test(host)
+}
+
+/** 历史模型兼容映射（上游 `GLM-5.3` 已平滑升级至 `GLM-5.4`；不改 `GLM-5.3-Flash`）。 */
+export const ZCODE_MODEL_COMPAT_MAP: Readonly<Record<string, string>> = {
+  'glm-5.3': 'GLM-5.4',
+}
+
+/** 将请求模型名经兼容映射归一化为上游实际接受的 wire model id。 */
+export function resolveZcodeWireModel(model: string): string {
+  const mapped = ZCODE_MODEL_COMPAT_MAP[model.trim().toLowerCase()]
+  return mapped ?? model
+}
 
 // ─────────────────────────── 模型目录 ───────────────────────────
 
@@ -155,6 +224,15 @@ export interface ZcodeFallbackModel {
  */
 export const ZCODE_FALLBACK_MODELS: readonly ZcodeFallbackModel[] = [
   {
+    id: 'GLM-5.4',
+    name: 'GLM-5.4',
+    contextWindow: 512_000,
+    maxTokens: 128_000,
+    supportsImage: true,
+    reasoningLevels: ['low', 'high', 'max'],
+    defaultReasoningLevel: 'max',
+  },
+  {
     id: 'GLM-5.3-Flash',
     name: 'GLM-5.3-Flash',
     contextWindow: 1_000_000,
@@ -162,16 +240,6 @@ export const ZCODE_FALLBACK_MODELS: readonly ZcodeFallbackModel[] = [
     // 上游 `capabilities.vision === true`。
     supportsImage: true,
     // 上游 `reasoning.levels` 的顺序即展示顺序（low → high → max）。
-    reasoningLevels: ['low', 'high', 'max'],
-    defaultReasoningLevel: 'max',
-  },
-  {
-    id: 'GLM-5.3',
-    name: 'GLM-5.3',
-    contextWindow: 1_000_000,
-    maxTokens: 128_000,
-    // ⚠️ 上游 `capabilities` 是**空对象** ⇒ 这个模型**没有 vision**。
-    supportsImage: false,
     reasoningLevels: ['low', 'high', 'max'],
     defaultReasoningLevel: 'max',
   },
@@ -198,7 +266,7 @@ export const OFFICIAL_CLI_PREFIX = 'You are ZCode, an interactive coding agent'
  */
 export const OFFICIAL_STABLE_SECTIONS: readonly string[] = [
   "\nYou are an interactive ZCode agent that helps users with software engineering tasks.\n\nIMPORTANT: Assist with authorized security testing, defensive security, CTF challenges, and educational contexts. Refuse requests for destructive techniques, DoS attacks, mass targeting, supply chain compromise, or detection evasion for malicious purposes. Dual-use security tools (C2 frameworks, credential testing, exploit development) require clear authorization context: pentesting engagements, CTF competitions, security research, or defensive use cases.\n\n# Harness\n- Text you output outside of tool use is displayed to the user as Github-flavored markdown in a terminal.\n- Tools run behind a user-selected permission mode; a denied call means the user declined it — adjust, don't retry verbatim.\n- The system may send updates, reminders, or modifications to rules via mid-conversation system turns. These are system-controlled, unlike function results. Hooks may intercept tool calls; treat hook output as user feedback.\n- Prefer the dedicated file/search tools over shell commands when one fits. Independent tool calls can run in parallel in one response.\n- Reference code as `file_path:line_number` — it's clickable.",
-  "# ZCode Desktop Context\n\n### Files & URLs\n- Return local web URLs as Markdown links (e.g., [label](http://127.0.0.1:8080)).\n- File should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.\n- Unless otherwise specified, return local file references as Markdown links (e.g., [name.md](/absolute/path/to/name.md)).\n\n### Inline Code Comments\n- Use the ::code-comment{...} directive when you need to attach feedback directly to specific code lines.\n- Emit one directive per inline comment; emit none when there are no actionable inline comments.\n- Required attributes: title (short label), body (one-paragraph explanation), file (path to the file).\n- Optional attributes: start, end (1-based line numbers), priority (0-3).\n- file should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.\n- Keep line ranges tight; end defaults to start.\n- Example: ::code-comment{title=\"[P2] Off-by-one\" body=\"Loop iterates past the end when length is 0.\" file=\"/path/to/foo.ts\" start=10 end=11 priority=2}",
+  "# ZCode Desktop Context\n\n### Files & URLs\n- Return local web URLs as Markdown links (e.g., [label](http://127.0.0.1:8080)).\n- File should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.\n- Unless otherwise specified, return local file references as Markdown links (e.g., [name.md](/absolute/path/to/name.md)).\n\n### Inline Code Comments\n- Use the ::code-comment{...} directive when you need to attach feedback directly to specific code lines.\n- Emit one directive per inline comment; emit none when there are no actionable inline comments.\n- Required attributes: title (short label), body (one-paragraph explanation), file (path to the file).\n- Optional attributes: start, end (1-based line numbers), priority (0-3).\n- file should be an absolute path or include the workspace folder segment so it can be resolved relative to the workspace.\n- Keep line ranges tight; end defaults to start.\n- Example: ::code-comment{title=\"[P2] Off-by-one\" body=\"Loop iterates past the end when length is 0.\" file=\"/path/to/foo.ts\" start=10 end=11 priority=2}\n\n### Interactive views\n- Use interactive views when presenting structured previews, diagrams, charts, or interactive artifacts in ZCode Desktop 4.x.\n- Keep interactive view payloads self-contained and only emit them when the visual or interactive presentation adds clear value over plain Markdown.\n- Prefer standard Markdown for concise text explanations, tables, and code snippets.",
   "# Working style\n\nWhen you have enough information to act, act. Do not re-derive facts already established in the conversation, re-litigate a decision the user has already made, or narrate options you will not pursue. If you are weighing a choice, give a recommendation, not an exhaustive survey. Prefer reading the actual file or running the actual command over reasoning about what it probably contains. When a signal pattern-matches to a known failure, check that the evidence actually supports that specific diagnosis before acting on it.",
 ]
 
@@ -483,9 +551,8 @@ export function parseCredential(input: unknown): ProviderCredential {
     nickname: nickname ?? uid,
     extras: {
       [EXTRA_DEVICE_MID]: deviceMid,
-      // 客户端版本随请求头下发。缺省用兜底值 —— 版本只是一个头，
-      // 不让版本探测失败连带让 provider 不可用（`src/zcode-product.ts:67-74`）。
-      [EXTRA_APP_VERSION]: readString(source, ['app_version', 'appVersion']) ?? ZCODE_APP_VERSION_FALLBACK,
+      // 客户端版本随请求头下发，强制规范化为严格三段 semver（绝不落盘四段 PE 版本）。
+      [EXTRA_APP_VERSION]: normalizeZcodeSemver(readString(source, ['app_version', 'appVersion'])),
     },
   }
 }
@@ -540,7 +607,7 @@ export function buildZcodeHeaders(
   credential: ProviderCredential,
   options: { authorization?: string; json?: boolean } = {},
 ): Record<string, string> {
-  const appVersion = credential.extras[EXTRA_APP_VERSION] ?? ZCODE_APP_VERSION_FALLBACK
+  const appVersion = resolveZcodeAppVersion(credential.extras[EXTRA_APP_VERSION])
   const headers: Record<string, string> = {
     'User-Agent': `ZCode/${appVersion}`,
     'HTTP-Referer': ZCODE_ORIGIN,
@@ -589,9 +656,10 @@ export function buildZcodeInferPayload(
   const { system: callerSystem, rest } = splitSystemMessages(wire)
   const messages = withContextPrefix(toAnthropicMessages(rest))
 
-  const entry = ZCODE_FALLBACK_MODELS.find((m) => m.id === model)
+  const wireModel = resolveZcodeWireModel(model)
+  const entry = ZCODE_FALLBACK_MODELS.find((m) => m.id.toLowerCase() === wireModel.toLowerCase())
   const body: Record<string, unknown> = {
-    model,
+    model: wireModel,
     // ⚠️ `max_tokens` 是 Anthropic 的**必填**字段。缺省用 8192
     // （参考实现 `zcode-adapter.ts:715` 的 `options.maxTokens ?? 8192`）。
     max_tokens: typeof openAiBody.max_tokens === 'number'
@@ -605,7 +673,7 @@ export function buildZcodeInferPayload(
       // 会让模型用相对路径瞎猜。用 `/workspace` 明确表示「服务端，无本地 FS」。
       cwd: '/workspace',
       provider: 'zcode',
-      model,
+      model: wireModel,
     }),
     messages,
     stream: true,
@@ -694,23 +762,57 @@ export function isZcodeQuotaExhausted(status: number, body: string): boolean {
   return /exceed\s+quota\s+limit|quota\s+(?:has\s+been\s+)?exhausted/i.test(body)
 }
 
-/** 是否是**风控拦截**（`3012`）—— **不可重试**，且有账号冷却惩罚。 */
+/** ZCode 错误细分类别。 */
+export type ZcodeErrorCategory =
+  | 'suspended'
+  | 'quota_exhausted'
+  | 'concurrency_limited'
+  | 'auth_error'
+  | 'upstream_error'
+
+/**
+ * 是否是**账号停用/风控拦截**（`3012` / `suspended` / `unusual activity`）。
+ *
+ * ⚠️ **绝对不可盲目重试、不可换号连坐**：3012 有阶梯账号冷却惩罚
+ * （30 分钟 → 24 小时 → 停用），必须显式归类为 `suspended` 立刻止损。
+ */
+export function isZcodeSuspended(body: string): boolean {
+  return body.includes(ZCODE_SUSPENDED_CODE)
+    || /\bsuspended\b|unusual activity/i.test(body)
+}
+
+/** 是否是**风控拦截**（`3012` / `suspended`）—— 向后兼容旧导出名。 */
 export function isZcodeRiskBlocked(body: string): boolean {
-  return body.includes('3012') || /unusual activity/i.test(body)
+  return isZcodeSuspended(body)
+}
+
+/** 细粒度归类 ZCode 错误（区分 `3012 suspended`、额度耗尽、并发限流与认证失效）。 */
+export function classifyZcodeError(
+  status: number,
+  body: string,
+): { category: ZcodeErrorCategory; retryable: boolean; shouldRotate: boolean } {
+  if (isZcodeSuspended(body)) {
+    return { category: 'suspended', retryable: false, shouldRotate: false }
+  }
+  if (isZcodeQuotaExhausted(status, body)) {
+    return { category: 'quota_exhausted', retryable: false, shouldRotate: true }
+  }
+  if (isZcodeConcurrencyLimited(status, body)) {
+    return { category: 'concurrency_limited', retryable: true, shouldRotate: true }
+  }
+  if (status === 401 || status === 403 || /\b1002\b/.test(body)) {
+    return { category: 'auth_error', retryable: false, shouldRotate: false }
+  }
+  return {
+    category: 'upstream_error',
+    retryable: status === 402 || status === 429 || status >= 500,
+    shouldRotate: status === 402 || status === 429,
+  }
 }
 
 /** HTTP 状态 → `ProviderError.retryable`。 */
 export function isZcodeRetryable(status: number, body: string): boolean {
-  // ⚠️ 风控（3012）**不可重试**：有账号冷却惩罚（30 分钟；24h 内第 3 次起 24h；
-  // 5 次停用，`src/zcode-identity.ts:15-22`），重试会加重。
-  if (isZcodeRiskBlocked(body)) return false
-  // ⚠️ 额度用尽**不可重试**（确定性错误，要等到账期重置）。
-  if (isZcodeQuotaExhausted(status, body)) return false
-  // ⚠️ 并发限流**可重试**（等一下就能过）。
-  if (isZcodeConcurrencyLimited(status, body)) return true
-  if (status === 402 || status === 429) return true
-  if (status === 401 || status === 403) return false
-  return status >= 500
+  return classifyZcodeError(status, body).retryable
 }
 
 // ─────────────────────────── 对话 ───────────────────────────
@@ -770,11 +872,15 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
     // ⚠️ **必须先读体**：限流/额度/风控三种语义**全在响应体里**，
     // 而 body 只能读一次（`src/opencode-adapter.ts:543-556` 的同款纪律）。
     const text = await res.text().catch(() => '')
+    const classified = classifyZcodeError(res.status, text)
+    const prefix = classified.category === 'suspended'
+      ? 'ZCode 账号已触发风控/停用（3012 suspended，禁止重试）'
+      : 'ZCode 推理失败'
     throw new ProviderError({
       provider: 'zcode',
       httpStatus: res.status,
-      retryable: isZcodeRetryable(res.status, text),
-      message: `ZCode 推理失败：http=${res.status} ${text.slice(0, 300)}`,
+      retryable: classified.retryable,
+      message: `${prefix}：http=${res.status} ${text.slice(0, 300)}`,
     })
   }
   if (res.body === null) {
@@ -812,9 +918,65 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
 // ─────────────────────────── 模型目录 / 余额 / 签到 ───────────────────────────
 
-/** 拉模型目录（远端 `client/configs`，失败则回退兜底表）。 */
+/**
+ * 从 CDN 返回的 `builtin_provider_config_json` 对象中提取模型列表。
+ *
+ * 兼容多种上游嵌套形态：`{ builtinModels }`、`{ models }`、`{ data: { builtinModels } }`、
+ * `{ providers: [{ models }] }` 或直接数组/对象映射。
+ */
+export function parseZcodeBuiltinProviderConfig(raw: unknown): ZcodeFallbackModel[] {
+  if (raw === null || raw === undefined) return []
+  if (Array.isArray(raw)) return parseZcodeRemoteModels(raw)
+  if (typeof raw !== 'object') return []
+  const obj = raw as Record<string, unknown>
+  const collected: ZcodeFallbackModel[] = []
+  const pushAll = (items: ZcodeFallbackModel[]): void => {
+    for (const item of items) {
+      if (!collected.some((existing) => existing.id.toLowerCase() === item.id.toLowerCase())) {
+        collected.push(item)
+      }
+    }
+  }
+  if (obj.builtinModels !== undefined) pushAll(parseZcodeRemoteModels(obj.builtinModels))
+  if (obj.models !== undefined) pushAll(parseZcodeRemoteModels(obj.models))
+  if (typeof obj.data === 'object' && obj.data !== null) {
+    pushAll(parseZcodeBuiltinProviderConfig(obj.data))
+  }
+  if (Array.isArray(obj.providers)) {
+    for (const provider of obj.providers) {
+      if (typeof provider === 'object' && provider !== null) {
+        const rec = provider as Record<string, unknown>
+        if (rec.models !== undefined) pushAll(parseZcodeRemoteModels(rec.models))
+        if (rec.builtinModels !== undefined) pushAll(parseZcodeRemoteModels(rec.builtinModels))
+      }
+    }
+  }
+  if (collected.length === 0) {
+    // 兼容按 key 索引的对象字典（如 {"0": {...}, "glm-5.4": {...}}）
+    pushAll(parseZcodeRemoteModels(obj))
+  }
+  return collected
+}
+
+/** 合并多来源 ZCode 模型目录（先来者优先，大小写不敏感去重）。 */
+function mergeZcodeModels(...lists: ReadonlyArray<readonly ZcodeFallbackModel[]>): ZcodeFallbackModel[] {
+  const seen = new Set<string>()
+  const out: ZcodeFallbackModel[] = []
+  for (const list of lists) {
+    for (const model of list) {
+      const key = model.id.toLowerCase()
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(model)
+    }
+  }
+  return out
+}
+
+/** 拉模型目录（远端 `client/configs` + `builtin_provider_config_json` CDN JSON，失败回退兜底表）。 */
 async function listModels(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderModel[]> {
-  const appVersion = credential.extras[EXTRA_APP_VERSION] ?? ZCODE_APP_VERSION_FALLBACK
+  // 始终使用 max(凭据版本, 4.1.2) 的严格三段 semver 请求目录，确保拿到 4.x 新模型（GLM-5.4）
+  const appVersion = resolveZcodeAppVersion(credential.extras[EXTRA_APP_VERSION])
   const url = `${ZCODE_CLIENT_CONFIGS_URL}?app_version=${encodeURIComponent(appVersion)}&platform=unknown`
   try {
     const res = await fetch(url, {
@@ -826,11 +988,53 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
       signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
     })
     if (!res.ok) return toProviderModels(ZCODE_FALLBACK_MODELS)
-    const parsed = (await res.json()) as { data?: { builtinModels?: unknown } }
-    const models = parseZcodeRemoteModels(parsed.data?.builtinModels)
+    const parsed = (await res.json()) as {
+      data?: {
+        builtinModels?: unknown
+        builtin_provider_config_json?: unknown
+        configs?: { builtin_provider_config_json?: unknown }
+      }
+      configs?: { builtin_provider_config_json?: unknown }
+    }
+
+    let cdnModels: ZcodeFallbackModel[] = []
+    const builtinConfigRef = parsed.data?.configs?.builtin_provider_config_json
+      ?? parsed.configs?.builtin_provider_config_json
+      ?? parsed.data?.builtin_provider_config_json
+
+    if (typeof builtinConfigRef === 'string') {
+      const trimmed = builtinConfigRef.trim()
+      if (/^https?:\/\//i.test(trimmed)) {
+        // ⚠️ 严格白名单校验 https://*.z.ai，防止上游异常下发内网/恶意地址导致 SSRF
+        if (isAllowedZcodeCdnUrl(trimmed)) {
+          try {
+            const cdnRes = await fetch(trimmed, {
+              method: 'GET',
+              signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+            })
+            if (cdnRes.ok) {
+              const cdnJson: unknown = await cdnRes.json()
+              cdnModels = parseZcodeBuiltinProviderConfig(cdnJson)
+            }
+          } catch {
+            // CDN 拉取失败不影响主响应解析与兜底表
+          }
+        }
+      } else if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          cdnModels = parseZcodeBuiltinProviderConfig(JSON.parse(trimmed))
+        } catch {
+          // 非法内联 JSON 忽略
+        }
+      }
+    } else if (builtinConfigRef !== undefined && builtinConfigRef !== null) {
+      cdnModels = parseZcodeBuiltinProviderConfig(builtinConfigRef)
+    }
+
+    const inlineModels = parseZcodeRemoteModels(parsed.data?.builtinModels)
+    const merged = mergeZcodeModels(cdnModels, inlineModels)
     // ⚠️ 远端为空时**回退兜底表**，不让目录拉取失败让 provider 不可用
-    // （`src/zcode-upstream.ts:476` 的同款约定）。
-    return toProviderModels(models.length > 0 ? models : ZCODE_FALLBACK_MODELS)
+    return toProviderModels(merged.length > 0 ? merged : ZCODE_FALLBACK_MODELS)
   } catch {
     return toProviderModels(ZCODE_FALLBACK_MODELS)
   }
@@ -847,6 +1051,8 @@ export function toProviderModels(models: readonly ZcodeFallbackModel[]): Provide
     // ⚠️ 上游 `client/configs` **没有**免费标记字段（额度按账号计量）。
     // 给 false = 「不知道」，而不是猜 —— 猜错会让客户端把付费模型当免费刷。
     isFree: false,
+    ...(m.reasoningLevels !== undefined ? { reasoningEfforts: [...m.reasoningLevels] } : {}),
+    ...(m.defaultReasoningLevel !== undefined ? { defaultEffort: m.defaultReasoningLevel } : {}),
   }))
 }
 
@@ -997,7 +1203,7 @@ async function checkin(
           // 故这里直接引用常量，不再手写字面量。
           device_mid: credential.extras[EXTRA_DEVICE_MID] ?? credential.uid,
           platform: 'win32',
-          app_version: credential.extras[EXTRA_APP_VERSION] ?? ZCODE_APP_VERSION_FALLBACK,
+          app_version: resolveZcodeAppVersion(credential.extras[EXTRA_APP_VERSION]),
         }),
         signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
       })
@@ -1014,7 +1220,7 @@ async function checkin(
     //（`zcode-upstream.ts:426`）逐字是：
     // `?app_version=<v>&platform=win32`
     // 不带它们上游可能按「非官方客户端」处理而返回空列表。
-    const appVersion = credential.extras[EXTRA_APP_VERSION] ?? ZCODE_APP_VERSION_FALLBACK
+    const appVersion = resolveZcodeAppVersion(credential.extras[EXTRA_APP_VERSION])
     const previewUrl =
       `${ZCODE_BILLING_PREVIEW_URL}?app_version=${encodeURIComponent(appVersion)}&platform=win32`
     // ⚠️ **不带 `Authorization`** —— 参考实现的端点表明确写着
@@ -1175,6 +1381,8 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     // 优先用 available（若给了），否则用 remaining。
     const amount = num(bucket.available_units) ?? num(bucket.remaining_units) ?? 0
     const bucketTotal = num(bucket.total_units) ?? 0
+    // ⚠️ 过滤零额度桶（0/0）：不再构造毫无意义的 0/0 假包污染面板与额度统计。
+    if (amount <= 0 && bucketTotal <= 0) continue
     // ⚠️ 到期时间是 Unix **秒**，本项目用**毫秒** —— 不换算会得到一个
     // 1970 年的时刻（`AGENTS.md` 的「expiresAt 单位」踩坑记录）。
     const expiresAt = num(bucket.expires_at)
@@ -1184,25 +1392,11 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
     total += bucketTotal
     if (expiryMs > 0 && (earliestExpiry === 0 || expiryMs < earliestExpiry)) earliestExpiry = expiryMs
   }
-  // ## 🔴 `balances: []` **是正常的** —— 不能当异常抛
-  //
-  // 参考实现实测记录（`zcode-upstream.ts:338-348`）：
-  // ```
-  // GET /billing/balance → data.balances = []                       ← 0 个桶
-  // GET /billing/preview → data.plans[0].plan_id = …trust-1003
-  // ```
-  // > **每日赠送的 start-plan 额度不在 `balances` 桶里**，只在 `plans` 里。
-  // > 只读 `balances` ⇒ 面板显示 0，而用户实际能领 1 亿 tokens。
-  //
-  // ⚠️ 我第一版把「0 个桶」判成「形状无法识别」并抛错 ⇒
-  // zcode 余额**永远查不出**（账号卡片无积分、实时查询报错）。
-  // 正确做法：桶与 plans 都是空时，**如实返回 0**（真的没有额度），
-  // 只有「连字段都没有」才算形状异常（那已在上面判过）。
+  // ## 🔴 `balances: []`（或全为零额度桶）**是正常的** —— 不能当异常抛
   if (packages.length === 0) {
     // ⚠️ 顺带把 `plans` 里的可领额度也算进去 —— 那才是每日赠送额度的真实位置。
-    // （此处**只读展示**，不触发领取；`preview` 已在 checkin 路径里补过活跃上报。）
     const rawPlans = Array.isArray(data.plans) ? data.plans : []
-    const planNames: string[] = []
+    const planPackages: Array<{ name: string; amount: number; expiry: number }> = []
     for (const item of rawPlans) {
       if (typeof item !== 'object' || item === null) continue
       const rec = item as Record<string, unknown>
@@ -1210,21 +1404,22 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
       if (typeof planId !== 'string' || planId === '') continue
       const name = typeof rec['name'] === 'string' && rec['name'] !== '' ? rec['name'] : 'ZCode 每日额度'
       const amount = num(rec['amount'])
-      planNames.push(amount !== undefined ? `${name}（${amount}）` : name)
+      if (amount !== undefined && amount <= 0) continue
+      planPackages.push({
+        name: amount !== undefined ? `可领：${name}（${amount}）` : `可领：${name}`,
+        amount: amount ?? 0,
+        expiry: 0,
+      })
     }
-    // ⚠️ 用 `packages[].name` 承载说明 —— `ProviderBalance` 只有
-    // `total` / `expiring` / `earliestExpiry` / `packages` 四个字段，
-    // **没有自由文本字段**（参考实现里的 `detail` 不是本项目的契约）。
     return {
       total: 0,
       expiring: 0,
       earliestExpiry: 0,
-      packages: (planNames.length > 0
-        ? planNames.map((name) => ({ name: `可领：${name}`, amount: 0, expiry: 0 }))
-        : [{ name: '额度桶为空（当前没有可用额度，也没有可领活动）', amount: 0, expiry: 0 }]),
+      // 无有效桶且无计划时返回空数组，绝不构造 0/0 假包
+      packages: planPackages,
     }
   }
-  return { total, expiring: 0, earliestExpiry, packages }
+  return { total: total > 0 ? total : remaining, expiring: 0, earliestExpiry, packages }
 }
 
 
@@ -1288,14 +1483,7 @@ export const zcodeProvider: Provider = {
   // ⚠️ **刻意不提供 `refresh`**：ZCode 凭据是静态的、没有续期端点。
   // 完整依据与行为影响见上方「刻意不实现 refresh()」一节。
   shouldRotate(status, bodyText) {
-    // ⚠️ 风控（3012）**不该换号**：换号只会让另一个账号也吃一次冷却惩罚
-    //（24h 内第 3 次起 24h、5 次停用）。
-    if (isZcodeRiskBlocked(bodyText)) return false
-    // ⚠️ 额度用尽（1005/1113）**该换号**：它是账号维度的，换一个还有额度的
-    // 账号是唯一有效动作。并发限流（3009）同理值得换号。
-    if (isZcodeQuotaExhausted(status, bodyText)) return true
-    if (isZcodeConcurrencyLimited(status, bodyText)) return true
-    return status === 429 || status === 402
+    return classifyZcodeError(status, bodyText).shouldRotate
   },
 }
 

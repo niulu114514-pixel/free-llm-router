@@ -1827,7 +1827,8 @@ export function finishGeminiStream(state: GeminiStreamState): string[] {
       object: 'chat.completion.chunk',
       created: state.created,
       model: state.model,
-      choices: [],
+      // 兼容 Google Antigravity 等严格流式客户端：避免尾部 usage 帧 choices: [] 报 no choices in chunk
+      choices: [{ index: 0, delta: {}, finish_reason: null }],
       usage: block,
     })))
   }

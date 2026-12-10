@@ -94,31 +94,32 @@ import type {
  * ```
  */
 export const OPENCODE = {
-  baseUrl: 'https://opencode.ai/zen',
+  /** 基础推理端点升级为 `https://opencode.ai/inference`（替代旧 `/zen` 路径）。 */
+  baseUrl: 'https://opencode.ai/inference',
   chatPath: '/v1/chat/completions',
   /**
    * ⚠️ **匿名凭据是字面量 `public`** —— 官方 CLI 在没有 key 时自己就用它
    * （`src/opencode-product.ts:60-62` 的 `anonymousKey`）。
    */
   anonymousKey: 'public',
-  /**
-   * ⚠️ 兜底 UA。参考实现会用真机 `opencode --version` 覆盖它；
-   * Workers 上**无法探测已安装版本**（无子进程），故恒用兜底值。
-   * 这不影响功能：UA 不是门禁判据（门禁只看 body 形状，见
-   * `src/opencode-messages.ts:6-8`「描述 / parameters / 全部请求头都不检查」）。
-   */
-  defaultUserAgent: 'opencode/1.18.22',
+  /** 默认 CLI User-Agent（同步升级至 `opencode/latest/2.1.1/cli`）。 */
+  defaultUserAgent: 'opencode/latest/2.1.1/cli',
   /**
    * 模型**能力**元数据源（远端，能力的主来源）。
    *
-   * ⚠️ **不是 `/zen/v1/models`** —— 实测它只返回
-   * `id`/`object`/`created`/`owned_by` 四个字段，**不含任何能力信息**
-   * （85 条全如此，`src/opencode-product.ts:36-43`）。
+   * ⚠️ **不是 `/v1/models`** —— 实测它只返回
+   * `id`/`object`/`created`/`owned_by` 四个字段，**不含任何能力信息**。
    */
   modelsDevUrl: 'https://models.dev/api.json',
   /** 能力表缓存 TTL（与官方 CLI 的 60 分钟同档，`opencode-product.ts:74-75`）。 */
   modelsDevTtlMs: 60 * 60 * 1000,
 } as const
+
+/** 已实测 410/503 下线的历史免费模型 ID，禁止再次进入目录。 */
+export const OPENCODE_RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
+  'mimo-v2.5-free',
+  'nemotron-3-ultra-free',
+])
 
 /** 兜底模型目录条目。 */
 export interface OpencodeFallbackModel {
@@ -143,24 +144,13 @@ export interface OpencodeFallbackModel {
  * ⇒ 两条通道都不可用。留在目录里只会让用户点到一个必然失败的模型。
  */
 export const OPENCODE_FALLBACK_MODELS: readonly OpencodeFallbackModel[] = [
-  // ── 匿名**实测可用**（2026-10 逐个复测，共 86 个模型全打一遍）──
-  //
-  // ⚠️ 只有这一个真的能匿名用。参考项目曾把 7 个标成 `isFree: true`，
-  // 但**上游已收紧**：其余 6 个现在返回
-  // `403 FreeTierError: "OpenCode's free tier can only be used from within OpenCode"`。
-  //
-  // ⚠️ 这条清单的正确性**直接影响排查方向**：标错的模型被选中时，
-  // 上游对「需要 key 的模型」返回的是 `401 Missing API key` ——
-  // 那个文案会把人误导成「匿名通道被关了」，而真相只是**模型选错了**。
-  // （我本人就被误导过一次，见本文件顶部的更正说明。）
+  // ── 免费通道在役模型（已清理 410/503 的 mimo-v2.5-free 与 nemotron-3-ultra-free）──
   { id: 'space-bunny-free', name: 'Space Bunny Free', isFree: true, contextWindow: 262144 },
-  // ── 曾标为匿名可用、**现已被上游限制**（保留在目录里但标记为非匿名）──
-  { id: 'big-pickle', name: 'Big Pickle', isFree: false, contextWindow: 262144 },
+  { id: 'minimax-m3.1-flash-free', name: 'MiniMax M3.1 Flash Free', isFree: true, contextWindow: 262144 },
+  { id: 'mimo-v2.6-flash-free', name: 'MiMo-V2.6-Flash Free', isFree: true, contextWindow: 262144 },
+  { id: 'nemotron-3.5-lightning-free', name: 'Nemotron 3.5 Lightning Free', isFree: true, contextWindow: 262144 },
   { id: 'longcat-2.5-preview-free', name: 'LongCat 2.5 Preview Free', isFree: false, contextWindow: 262144 },
-  { id: 'mimo-v2.6-flash-free', name: 'MiMo-V2.6-Flash Free', isFree: false, contextWindow: 262144 },
-  { id: 'mimo-v2.5-free', name: 'MiMo-V2.5 Free', isFree: false, contextWindow: 262144 },
-  { id: 'nemotron-3-ultra-free', name: 'Nemotron 3 Ultra Free', isFree: false, contextWindow: 262144 },
-  { id: 'nemotron-3.5-lightning-free', name: 'Nemotron 3.5 Lightning Free', isFree: false, contextWindow: 262144 },
+  { id: 'big-pickle', name: 'Big Pickle', isFree: false, contextWindow: 262144 },
   // ── 需付费 key（chat 端点；实测匿名为 401）──
   { id: 'deepseek-v4-flash', name: 'DeepSeek V4 Flash', isFree: false, contextWindow: 262144 },
   { id: 'deepseek-v4.1-flash', name: 'DeepSeek V4.1 Flash', isFree: false, contextWindow: 262144 },

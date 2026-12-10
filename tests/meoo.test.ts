@@ -221,9 +221,6 @@ test('模型目录与内置模型：覆盖核心五大模型并支持无歧义�
   assert.deepEqual(modelIds, [
     'qwen3.6-plus',
     'deepseek-v3.2',
-    'kimi-k2.5',
-    'glm-5',
-    'MiniMax-M2.5',
   ])
 
   for (const m of models) {
@@ -241,7 +238,7 @@ test('模型目录与内置模型：覆盖核心五大模型并支持无歧义�
   // 检查 getBuiltinModels 内置模型
   const builtins = getBuiltinModels()
   const meooBuiltins = builtins.filter((b) => b.provider === 'meoo')
-  assert.equal(meooBuiltins.length, 5)
+  assert.equal(meooBuiltins.length, 2)
   for (const id of modelIds) {
     const found = meooBuiltins.find((b) => b.id === `meoo/${id}`)
     assert.notEqual(found, undefined, `getBuiltinModels 应包含 meoo/${id}`)
@@ -422,7 +419,7 @@ test('Checkin 每日签到：签到成功领取与重复签到幂等处理', asy
       refreshToken: '',
       expiresAt: 0,
       nickname: 'n',
-      extras: {},
+      extras: { cookie: 'meoo_sid=test-session' },
     }
 
     // 1. 今日首次签到：dailyLoginGranted = true

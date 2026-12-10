@@ -85,7 +85,7 @@ test('⚠️ 会话键为空时退回随机（不伪造稳定值）', async () =
   assert.match(a, UUID_SHAPE)
 })
 
-test('🔴 国际服所有出站头构造器均不得泄漏国内 5.11.3 的 X-Client-* 三头', () => {
+test('🔴 国际服所有出站头构造器均携带国际 5.11.7 的 workbuddy-ai 三头且不泄漏国内 WorkBuddy/5.11.3', () => {
   const glHeaders = [
     referenceChatHeaders({ uid: 'workbuddy:u-1', accessToken: 'tok', variant: 'workbuddy' }),
     cliCommonHeaders({ uid: 'u-1', machineId: 'm1', sessionId: 's1', variant: 'workbuddy' }),
@@ -101,8 +101,8 @@ test('🔴 国际服所有出站头构造器均不得泄漏国内 5.11.3 的 X-C
     billingHeaders({ uid: 'workbuddy:u-1', accessToken: 'tok', realm: 'global' }),
   ]
   for (const h of glHeaders) {
-    for (const key of ['X-Client-Version', 'X-Client-Platform', 'X-Client-Product']) {
-      assert.ok(!(key in h), `国际服头集出现国内专属 ${key}=${h[key]}`)
-    }
+    assert.equal(h['X-Client-Version'], '5.11.7')
+    assert.equal(h['X-Client-Platform'], 'windows')
+    assert.equal(h['X-Client-Product'], 'workbuddy-ai')
   }
 })

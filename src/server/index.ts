@@ -28,6 +28,8 @@ import {
 } from '../env.js'
 import { createNodeRuntime } from './env.js'
 import { installCnUpstreamProxy, redactProxyUrl } from './cn-proxy.js'
+import { nodeProxyFetch } from './proxy-fetch.js'
+import { configureCroliEgressPool, setProxyFetchHandler } from '../providers/egress.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
 export interface ServerOptions {
@@ -300,6 +302,15 @@ export function startServer(options: ServerOptions = {}) {
 
   const runtime = createNodeRuntime(options.databasePath)
   const { env, db, taskRunnerNamespace } = runtime
+
+  // 0. 注入零依赖 Node HTTP CONNECT 代理钩子并加载 Croli 多 VPS 出口池
+  setProxyFetchHandler(nodeProxyFetch)
+  const egressNodes = configureCroliEgressPool(env.CROLI_EGRESS_PROXIES)
+  if (egressNodes.length > 0) {
+    console.log(
+      `🌐 [CroliEgress] 已加载 ${egressNodes.length} 个固定分流出口：${egressNodes.map((n) => n.label).join(' / ')}`,
+    )
+  }
 
   // 1. 恢复因重启中断的后台任务
   try {

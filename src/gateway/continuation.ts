@@ -1436,10 +1436,12 @@ export function wrapContinuationStream(
             emitDataPayload(tail)
           }
           if (mergedUsage !== undefined) {
+            // 兼容 Google Antigravity 等严格流式客户端：尾部 usage 帧不得下发空 choices: []，
+            // 否则严格解析器会报错 no choices in chunk；保留空 delta 占位项且不影响文本与 finish_reason 聚合。
             const usageFrame: Record<string, unknown> = {
               id: streamId,
               object: 'chat.completion.chunk',
-              choices: [],
+              choices: [{ index: 0, delta: {}, finish_reason: null }],
               usage: mergedUsage,
             }
             emitDataPayload(JSON.stringify(usageFrame))

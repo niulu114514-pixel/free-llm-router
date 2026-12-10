@@ -1408,7 +1408,15 @@ function LocksCard() {
                   <ProviderAvatar id={p.id} name={p.name} size="sm" />
                   <div className="min-w-0 flex-1">
                     <div className="truncate text-[13px] font-medium">{p.name}</div>
-                    <div className="text-muted-foreground text-[11.5px]">{on ? '已锁定，永久积分受保护（0 倍率免费模型豁免）' : '未锁定，可能消耗永久积分'}</div>
+                    <div className="text-muted-foreground text-[11.5px]">
+                      {p.id === 'croli'
+                        ? on
+                          ? '已开启「仅用今日免费额度」：单号每日 1,000 免费额度用完自动切下一个号并保护永久积分（次日 08:00 自动恢复）'
+                          : '未锁定，单号每日 1,000 免费额度用完后将静默转扣永久积分'
+                        : on
+                          ? '已锁定，永久积分受保护（0 倍率免费模型豁免）'
+                          : '未锁定，可能消耗永久积分'}
+                    </div>
                   </div>
                   {on && <Badge tone="success" dot>已锁</Badge>}
                   <Switch

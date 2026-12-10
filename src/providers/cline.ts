@@ -623,22 +623,25 @@ interface FallbackModel {
 }
 
 /**
- * 内嵌兜底目录（`src/cline-product.ts:146-204`）。
+ * 内嵌兜底免费模型目录（同步上游在役免费模型清单）。
  *
- * ⚠️ 本表**只是兜底**，且**不足以覆盖免费集合**：它原本缺
- * `cline-free/gemini-3.8-flash`（远端 `free` 数组有），参考实现已手工补进表里，
- * 这里照抄（否则离线时用户看不到那个模型）。
- *
- * ⚠️ `gemini-3.8-flash` 的输出上限是 **65536**，**不要**照抄其它免费模型的
- * 131072：给该模型发 `max_tokens=131072` 会被上游 vertex provider 以 400 拒绝
- * （`supported range is from 1 (inclusive) to 65537 (exclusive)`）。
+ * - 补入 `cline-free/minimax-m3.1-flash`（`maxTokens: 131_072`）；
+ * - 清理已下架的 `cline-free/deepseek-v4.1-flash` 与 `cline-free/gemini-3.8-flash`。
  */
-const FALLBACK_MODELS: readonly FallbackModel[] = [
+export const CLINE_FALLBACK_MODELS: readonly FallbackModel[] = [
   {
     id: 'stealth/space-bunny-alpha',
     name: 'Space Bunny Alpha',
     contextWindow: 1_000_000,
     maxTokens: 524_288,
+    supportsImage: true,
+    isFree: true,
+  },
+  {
+    id: 'cline-free/minimax-m3.1-flash',
+    name: 'MiniMax M3.1 Flash',
+    contextWindow: 1_048_576,
+    maxTokens: 131_072,
     supportsImage: true,
     isFree: true,
   },
@@ -651,22 +654,6 @@ const FALLBACK_MODELS: readonly FallbackModel[] = [
     isFree: true,
   },
   {
-    id: 'cline-free/deepseek-v4.1-flash',
-    name: 'DeepSeek V4.1 Flash',
-    contextWindow: 1_048_576,
-    maxTokens: 131_072,
-    supportsImage: true,
-    isFree: true,
-  },
-  {
-    id: 'cline-free/gemini-3.8-flash',
-    name: 'Gemini 3.8 Flash',
-    contextWindow: 1_048_576,
-    maxTokens: 65_536,
-    supportsImage: true,
-    isFree: true,
-  },
-  {
     id: 'cline-free/muse-spark-1.3-contributor',
     name: 'Muse Spark 1.3 Contributor',
     contextWindow: 1_048_576,
@@ -675,6 +662,8 @@ const FALLBACK_MODELS: readonly FallbackModel[] = [
     isFree: true,
   },
 ]
+
+const FALLBACK_MODELS = CLINE_FALLBACK_MODELS
 
 /** 一个目录条目（兜底与远端共用形状）。 */
 interface CatalogEntry {

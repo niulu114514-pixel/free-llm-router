@@ -140,6 +140,7 @@ export function createNodeRuntime(databasePath?: string): NodeRuntimeContext {
     RATE_JITTER_MS: process.env.RATE_JITTER_MS?.trim(),
     WORKBUDDY_DAILY_CHAT_MODEL: process.env.WORKBUDDY_DAILY_CHAT_MODEL?.trim(),
     CORS_ORIGINS: process.env.CORS_ORIGINS?.trim(),
+    CROLI_EGRESS_PROXIES: process.env.CROLI_EGRESS_PROXIES?.trim(),
     AUTO_CONTINUATION: process.env.AUTO_CONTINUATION?.trim(),
     WARM_START_BALANCE: process.env.WARM_START_BALANCE?.trim(),
     THREE_D_AUTO_TOKEN: process.env.THREE_D_AUTO_TOKEN?.trim(),

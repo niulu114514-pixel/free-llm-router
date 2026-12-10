@@ -73,24 +73,24 @@ test('🔴 国际服必须带齐 5 个会话头，且两两对应关系正确', 
   assert.match(h['X-Conversation-Message-ID'] ?? '', HEX32, '消息级 ID 必须是 32 位 hex')
 })
 
-test('🔴 国际服身份必须是桌面端 5.9.4 + CLI/2.165.0，且 UA 中段是**小写** workbuddy-ai、无 X-Client-* 三头', () => {
+test('🔴 国际服身份必须是桌面端 5.11.7 + CLI/2.176.0，且 UA 中段是**小写** workbuddy-ai、携带国际版 X-Client-* 三头', () => {
   const h = intl()
-  assert.equal(h['X-IDE-Version'], '5.9.4', 'X-IDE-Version 必须是 5.9.4')
+  assert.equal(h['X-IDE-Version'], '5.11.7', 'X-IDE-Version 必须是 5.11.7')
   assert.equal(h['X-IDE-Version'], INTL_DESKTOP_VERSION, '实现常量与断言口径必须一致')
   assert.equal(
     h['User-Agent'],
-    'WorkBuddy/5.9.4 workbuddy-ai/5.9.4 CLI/2.165.0',
-    'UA 必须逐字对齐国际分发包 5.9.4（含小写 workbuddy-ai 与 CLI/2.165.0）',
+    'WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0',
+    'UA 必须逐字对齐国际分发包 5.11.7（含小写 workbuddy-ai 与 CLI/2.176.0）',
   )
-  assert.ok(h['User-Agent']?.includes('workbuddy-ai/5.9.4'), '中段必须是小写 workbuddy-ai')
-  assert.ok(!h['User-Agent']?.includes('2.176.0'), '国际服不得混入国内包的 CLI/2.176.0')
+  assert.ok(h['User-Agent']?.includes('workbuddy-ai/5.11.7'), '中段必须是小写 workbuddy-ai')
+  assert.ok(!h['User-Agent']?.includes('5.11.3'), '国际服不得混入国内包的 5.11.3')
   // ⚠️ 旧的 `WorkBuddy AI`（带空格大写）已失效，任何残留都说明有人把旧值改回来了
   assert.ok(!h['User-Agent']?.includes('WorkBuddy AI'), '不得残留旧的大写中段')
   assert.equal(h['User-Agent'], INTL_DESKTOP_UA)
-  // ⚠️ 国内 5.11.3 的 X-Client-* 三头绝不能泄漏到国际服
-  for (const name of ['X-Client-Version', 'X-Client-Platform', 'X-Client-Product']) {
-    assert.ok(!(name in h), `国际服不得携带国内专属头：${name}`)
-  }
+  // 国际版 5.11.7 携带国际专属 X-Client-* 三头，且绝不泄漏国内 WorkBuddy/5.11.3
+  assert.equal(h['X-Client-Version'], '5.11.7')
+  assert.equal(h['X-Client-Platform'], 'windows')
+  assert.equal(h['X-Client-Product'], 'workbuddy-ai')
 
   // 同一请求里 UA 的版本必须与 X-IDE-Version 自洽（两个版本号就是露馅点）
   const versions = (h['User-Agent'] ?? '').match(/\d+\.\d+\.\d+/g) ?? []

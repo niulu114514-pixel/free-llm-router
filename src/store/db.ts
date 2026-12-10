@@ -135,25 +135,45 @@ export function migrate(sql: SqlStorage): void {
   `)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_login_expires ON login_sessions(expires_at)`)
 
-  // 请求日志：**一条一行**，不做任何截断。
-  //
-  // ## 🔴 为什么不再是「一个 key 装一个数组」
-  //
-  // 原实现把日志塞进 `log:ring` 这个 JSON 数组 key，上限写死 200 条，
-  // 且**每次追加都要重写整个数组**。后果有两个：
-  // 1. 用户只能看到最近 200 条，排查「昨天某个请求」永远无从查起；
-  // 2. 想放宽上限也不行 —— 数组越大，每笔请求的写放大越离谱。
-  //
-  // 改成独立表后：追加是 O(1) 的 INSERT，读取是 LIMIT/OFFSET 分页，
-  // 存储不设上限（一条日志约 1 KB）。
+  // 请求日志表：替代原本塞在 system_kv `log:ring` 中硬截断 200 条、每次整块重写的大 JSON。
+  // 单行追加 + 多维索引查询 + 按 realm 独立上限裁剪，避免写入放大并支持面板分页筛选。
   sql.exec(`
     CREATE TABLE IF NOT EXISTS request_logs (
-      id      INTEGER PRIMARY KEY AUTOINCREMENT,
-      at      INTEGER NOT NULL,
-      payload TEXT NOT NULL
+      id            TEXT PRIMARY KEY,
+      realm         TEXT NOT NULL DEFAULT 'cn',
+      time          INTEGER NOT NULL,
+      type          TEXT NOT NULL DEFAULT 'api',
+      model         TEXT NOT NULL DEFAULT '',
+      provider      TEXT NOT NULL DEFAULT '',
+      uid           TEXT NOT NULL DEFAULT '',
+      status        INTEGER NOT NULL DEFAULT 200,
+      duration_ms   INTEGER NOT NULL DEFAULT 0,
+      input_tokens  INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      credit        REAL NOT NULL DEFAULT 0,
+      fallback_from TEXT NOT NULL DEFAULT '',
+      error         TEXT NOT NULL DEFAULT '',
+      payload       TEXT NOT NULL DEFAULT '{}'
     )
   `)
-  sql.exec(`CREATE INDEX IF NOT EXISTS idx_log_at ON request_logs(at DESC)`)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_reqlogs_realm_time ON request_logs(realm, time DESC)`)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_reqlogs_realm_model ON request_logs(realm, model, time DESC)`)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_reqlogs_realm_uid ON request_logs(realm, uid, time DESC)`)
+
+  // 积分历史快照账本：支撑「今日/近7天各账号真实扣分」与「每 100M Token 实际烧分换算」。
+  sql.exec(`
+    CREATE TABLE IF NOT EXISTS credit_snapshots (
+      id        INTEGER PRIMARY KEY AUTOINCREMENT,
+      realm     TEXT NOT NULL DEFAULT 'cn',
+      uid       TEXT NOT NULL,
+      provider  TEXT NOT NULL DEFAULT 'buddy',
+      credits   REAL NOT NULL,
+      expiring  REAL NOT NULL DEFAULT 0,
+      at        INTEGER NOT NULL
+    )
+  `)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_uid_at ON credit_snapshots(realm, uid, at DESC)`)
+  sql.exec(`CREATE INDEX IF NOT EXISTS idx_csnap_realm_at ON credit_snapshots(realm, at DESC)`)
 }
 
 // ─────────────────────────── 凭据 ───────────────────────────
@@ -416,4 +436,639 @@ export function countLogRows(sql: SqlStorage): number {
 /** 清空日志表。 */
 export function deleteLogRows(sql: SqlStorage): void {
   sql.exec('DELETE FROM request_logs')
+}
+
+// ─────────────────────────── 请求日志 ───────────────────────────
+
+/** 写入请求日志时识别的标准字段（额外字段会自动保留到 payload JSON 中）。 */
+export interface RequestLogFields {
+  id?: string
+  time?: number
+  type?: string
+  model?: string
+  provider?: string
+  uid?: string
+  status?: number
+  durationMs?: number
+  duration_ms?: number
+  tokens?: { input?: number; output?: number; total?: number }
+  inputTokens?: number
+  outputTokens?: number
+  input_tokens?: number
+  output_tokens?: number
+  stream?: boolean
+  credit?: number
+  fallbackFrom?: string
+  fallback_from?: string
+  error?: string
+}
+
+export type RequestLogInput = RequestLogFields | Record<string, unknown>
+
+export interface RequestLogFilter {
+  limit?: number
+  offset?: number
+  model?: string
+  uid?: string
+  type?: string
+  status?: 'ok' | 'error' | number
+  q?: string
+  since?: number
+  until?: number
+}
+
+/** 可跨 Cloudflare Workers RPC 安全序列化的非递归日志值（避免递归 TS2589 与 `unknown` 导致 Stub 缩窄为 `never`）。 */
+export type RequestLogScalar = string | number | boolean | null | undefined
+export type RequestLogJson =
+  | RequestLogScalar
+  | RequestLogScalar[]
+  | Record<string, RequestLogScalar>
+
+export interface RequestLogQueryResult {
+  items: Array<Record<string, RequestLogJson>>
+  total: number
+}
+
+export interface CreditSnapshotInput {
+  realm: string
+  uid: string
+  provider: string
+  credits: number
+  expiring?: number
+  at: number
+}
+
+export interface AccountCreditDelta {
+  uid: string
+  provider: string
+  startCredits: number
+  endCredits: number
+  netDelta: number
+  burned: number
+  gained: number
+  samples: number
+}
+
+export interface CreditDeltaSummary {
+  accounts: AccountCreditDelta[]
+  totalBurned: number
+  totalGained: number
+  totalNetDelta: number
+}
+
+export interface ModelCreditRate {
+  model: string
+  requests: number
+  inputTokens: number
+  outputTokens: number
+  totalCredits: number
+  creditsPer100MTokens: number
+}
+
+const REQUEST_LOG_CORE_KEYS = new Set([
+  'id',
+  'realm',
+  'time',
+  'type',
+  'model',
+  'provider',
+  'uid',
+  'status',
+  'durationMs',
+  'duration_ms',
+  'tokens',
+  'inputTokens',
+  'outputTokens',
+  'input_tokens',
+  'output_tokens',
+  'credit',
+  'fallbackFrom',
+  'fallback_from',
+  'error',
+])
+
+const CREDIT_SNAPSHOT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000
+
+/** 进程内轻量自增序号，避免同一毫秒缺省 id 碰撞。 */
+let requestLogSeq = 0
+
+/** 消除 IEEE 754 浮点尾差与 `-0`。 */
+function roundCredit(value: number): number {
+  if (!Number.isFinite(value)) return 0
+  const rounded = Math.round(value * 1_000_000) / 1_000_000
+  return rounded === 0 ? 0 : rounded
+}
+
+function toFiniteNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback
+}
+
+function toNonNegInt(value: unknown, fallback = 0): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.trunc(value)) : fallback
+}
+
+/**
+ * 写入单条请求日志，并按 `maxRows` 轻量裁剪当前 `realm` 最老的溢出记录。
+ *
+ * 使用 `INSERT OR REPLACE` 保证同 `id` 幂等覆盖；溢出时利用
+ * `idx_reqlogs_realm_time` 反向定位最老记录精准删除，避免全表扫描与体积膨胀。
+ */
+export function insertRequestLog(
+  sql: SqlStorage,
+  realm: string,
+  entry: RequestLogInput,
+  maxRows = 10_000,
+): string {
+  const raw = entry as Record<string, unknown>
+  const time = Math.trunc(toFiniteNumber(raw.time, Date.now()))
+  const id =
+    typeof raw.id === 'string' && raw.id.length > 0
+      ? raw.id
+      : `${time.toString(36)}-${(++requestLogSeq).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+  const status = Math.trunc(toFiniteNumber(raw.status, 200))
+  const type =
+    typeof raw.type === 'string' && raw.type.length > 0
+      ? raw.type
+      : status >= 400
+        ? 'error'
+        : 'api'
+  const model = typeof raw.model === 'string' ? raw.model : ''
+  const provider = typeof raw.provider === 'string' ? raw.provider : ''
+  const uid = typeof raw.uid === 'string' ? raw.uid : ''
+  const durationMs = toNonNegInt(raw.durationMs ?? raw.duration_ms, 0)
+
+  const tokensObj =
+    raw.tokens !== null && typeof raw.tokens === 'object' && !Array.isArray(raw.tokens)
+      ? (raw.tokens as Record<string, unknown>)
+      : undefined
+  const inputTokens = toNonNegInt(tokensObj?.input ?? raw.inputTokens ?? raw.input_tokens, 0)
+  const outputTokens = toNonNegInt(tokensObj?.output ?? raw.outputTokens ?? raw.output_tokens, 0)
+  const credit = toFiniteNumber(raw.credit, 0)
+  const fallbackFrom =
+    typeof raw.fallbackFrom === 'string'
+      ? raw.fallbackFrom
+      : typeof raw.fallback_from === 'string'
+        ? raw.fallback_from
+        : ''
+  const error = typeof raw.error === 'string' ? raw.error : ''
+
+  // 将 stream 与其他非核心扩展字段紧凑落入 payload JSON，保证查询反序列化无损兼容。
+  const extra: Record<string, unknown> = { stream: Boolean(raw.stream) }
+  for (const [k, v] of Object.entries(raw)) {
+    if (REQUEST_LOG_CORE_KEYS.has(k) || k === 'stream' || v === undefined) continue
+    extra[k] = v
+  }
+  let payload = '{}'
+  try {
+    payload = JSON.stringify(extra)
+  } catch {
+    payload = JSON.stringify({ stream: Boolean(raw.stream) })
+  }
+
+  sql.exec(
+    `INSERT OR REPLACE INTO request_logs (
+       id, realm, time, type, model, provider, uid, status,
+       duration_ms, input_tokens, output_tokens, credit, fallback_from, error, payload
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    id,
+    realm,
+    time,
+    type,
+    model,
+    provider,
+    uid,
+    status,
+    durationMs,
+    inputTokens,
+    outputTokens,
+    credit,
+    fallbackFrom,
+    error,
+    payload,
+  )
+
+  const cap = Number.isFinite(maxRows) ? Math.max(0, Math.trunc(maxRows)) : 10_000
+  if (cap === 0) {
+    sql.exec('DELETE FROM request_logs WHERE realm = ?', realm)
+  } else {
+    const total =
+      firstRow(sql.exec<{ n: number }>('SELECT COUNT(*) AS n FROM request_logs WHERE realm = ?', realm))?.n ?? 0
+    if (total > cap) {
+      const excess = total - cap
+      sql.exec(
+        `DELETE FROM request_logs
+         WHERE id IN (
+           SELECT id FROM request_logs
+           WHERE realm = ?
+           ORDER BY time ASC, rowid ASC
+           LIMIT ?
+         )`,
+        realm,
+        excess,
+      )
+    }
+  }
+
+  return id
+}
+
+/**
+ * 多维参数化分页查询请求日志（全走 `?` 绑定防 SQL 注入）。
+ *
+ * 返回条目结构与既有 `/admin/logs` 保持完全向后兼容。
+ */
+export function queryRequestLogs(
+  sql: SqlStorage,
+  realm: string,
+  filter?: RequestLogFilter,
+): RequestLogQueryResult {
+  const conditions: string[] = ['realm = ?']
+  const params: SqlStorageValue[] = [realm]
+
+  if (typeof filter?.model === 'string' && filter.model.length > 0) {
+    conditions.push('model = ?')
+    params.push(filter.model)
+  }
+  if (typeof filter?.uid === 'string' && filter.uid.length > 0) {
+    conditions.push('uid = ?')
+    params.push(filter.uid)
+  }
+  if (typeof filter?.type === 'string' && filter.type.length > 0) {
+    conditions.push('type = ?')
+    params.push(filter.type)
+  }
+  if (filter?.status === 'ok') {
+    conditions.push('status >= 200 AND status < 400')
+  } else if (filter?.status === 'error') {
+    conditions.push('(status < 200 OR status >= 400)')
+  } else if (typeof filter?.status === 'number' && Number.isFinite(filter.status)) {
+    conditions.push('status = ?')
+    params.push(Math.trunc(filter.status))
+  }
+  if (typeof filter?.since === 'number' && Number.isFinite(filter.since)) {
+    conditions.push('time >= ?')
+    params.push(Math.trunc(filter.since))
+  }
+  if (typeof filter?.until === 'number' && Number.isFinite(filter.until)) {
+    conditions.push('time <= ?')
+    params.push(Math.trunc(filter.until))
+  }
+
+  const q = typeof filter?.q === 'string' ? filter.q.trim() : ''
+  if (q.length > 0) {
+    // 转义 LIKE 通配符，防止用户输入 `%` / `_` 改变匹配语义。
+    const escaped = q.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+    const pattern = `%${escaped}%`
+    conditions.push(
+      `(model LIKE ? ESCAPE '\\' OR provider LIKE ? ESCAPE '\\' OR uid LIKE ? ESCAPE '\\' OR error LIKE ? ESCAPE '\\' OR fallback_from LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\' OR payload LIKE ? ESCAPE '\\')`,
+    )
+    params.push(pattern, pattern, pattern, pattern, pattern, pattern, pattern)
+  }
+
+  const whereClause = conditions.join(' AND ')
+  const total =
+    firstRow(sql.exec<{ n: number }>(`SELECT COUNT(*) AS n FROM request_logs WHERE ${whereClause}`, ...params))?.n ?? 0
+
+  const rawLimit = filter?.limit
+  const limit =
+    typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit >= 0
+      ? Math.min(Math.trunc(rawLimit), 1000)
+      : 100
+  const rawOffset = filter?.offset
+  const offset =
+    typeof rawOffset === 'number' && Number.isFinite(rawOffset) ? Math.max(0, Math.trunc(rawOffset)) : 0
+
+  if (limit === 0 || total === 0) {
+    return { items: [], total }
+  }
+
+  type RequestLogRow = {
+    id: string
+    time: number
+    type: string
+    model: string
+    provider: string
+    uid: string
+    status: number
+    duration_ms: number
+    input_tokens: number
+    output_tokens: number
+    credit: number
+    fallback_from: string
+    error: string
+    payload: string
+  }
+
+  const rows = sql
+    .exec<RequestLogRow>(
+      `SELECT id, time, type, model, provider, uid, status, duration_ms,
+              input_tokens, output_tokens, credit, fallback_from, error, payload
+       FROM request_logs
+       WHERE ${whereClause}
+       ORDER BY time DESC, rowid DESC
+       LIMIT ? OFFSET ?`,
+      ...params,
+      limit,
+      offset,
+    )
+    .toArray()
+
+  const items = rows.map((row): Record<string, RequestLogJson> => {
+    let extra: Record<string, RequestLogJson> = {}
+    if (row.payload && row.payload !== '{}') {
+      try {
+        const parsed = JSON.parse(row.payload) as unknown
+        if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          extra = parsed as Record<string, RequestLogJson>
+        }
+      } catch {
+        extra = {}
+      }
+    }
+    const input = Number(row.input_tokens) || 0
+    const output = Number(row.output_tokens) || 0
+    return {
+      ...extra,
+      id: row.id,
+      time: row.time,
+      type: row.type,
+      model: row.model,
+      provider: row.provider,
+      uid: row.uid,
+      status: row.status,
+      durationMs: row.duration_ms,
+      tokens: {
+        input,
+        output,
+        total: input + output,
+      },
+      stream: Boolean(extra.stream),
+      error: row.error,
+      credit: row.credit,
+      fallbackFrom: row.fallback_from,
+    }
+  })
+
+  return { items, total }
+}
+
+/** 清空指定 `realm` 的请求日志（不影响其他 `realm`）。 */
+export function clearRequestLogs(sql: SqlStorage, realm: string): void {
+  sql.exec('DELETE FROM request_logs WHERE realm = ?', realm)
+}
+
+// ─────────────────────────── 积分快照与账本统计 ───────────────────────────
+
+/**
+ * 记录单次账号积分快照（带时间间隔 + 余额未变化节流去重，以及 30 天惰性淘汰）。
+ *
+ * 返回 `true` 表示实际落盘了新快照，`false` 表示命中节流跳过或入参非法。
+ */
+export function recordCreditSnapshot(
+  sql: SqlStorage,
+  input: CreditSnapshotInput,
+  minGapMs = 10 * 60 * 1000,
+): boolean {
+  if (
+    !input.uid ||
+    !Number.isFinite(input.credits) ||
+    !Number.isFinite(input.at)
+  ) {
+    return false
+  }
+
+  const at = Math.trunc(input.at)
+  const last = firstRow(
+    sql.exec<{ credits: number; at: number }>(
+      `SELECT credits, at FROM credit_snapshots
+       WHERE realm = ? AND uid = ?
+       ORDER BY at DESC, id DESC
+       LIMIT 1`,
+      input.realm,
+      input.uid,
+    ),
+  )
+
+  if (last !== undefined) {
+    const gapMs = Math.abs(at - last.at)
+    const unchanged = Math.abs(last.credits - input.credits) < 0.001
+    if (minGapMs > 0 && gapMs < minGapMs && unchanged) {
+      return false
+    }
+  }
+
+  const expiring =
+    typeof input.expiring === 'number' && Number.isFinite(input.expiring) ? input.expiring : 0
+  const provider = input.provider || 'buddy'
+
+  sql.exec(
+    `INSERT INTO credit_snapshots (realm, uid, provider, credits, expiring, at)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+    input.realm,
+    input.uid,
+    provider,
+    input.credits,
+    expiring,
+    at,
+  )
+
+  // 惰性淘汰超过 30 天的历史快照（走 idx_csnap_realm_at 范围定位，无过期行时近零开销）。
+  const cutoff = at - CREDIT_SNAPSHOT_RETENTION_MS
+  if (cutoff > 0) {
+    sql.exec('DELETE FROM credit_snapshots WHERE realm = ? AND at < ?', input.realm, cutoff)
+  }
+
+  return true
+}
+
+/**
+ * 汇总 `[sinceMs, untilMs]` 区间内各账号及全池的精确积分消耗与增量。
+ *
+ * 算法要点：
+ * - 对区间内出现的每个账号，若区间前（`at < sinceMs`）存在历史快照，取其最近一条作为基线；
+ * - 对相邻观测点逐段求差：`diff < 0` 计入 `burned`，`diff > 0` 计入 `gained`；
+ * - 即使区间内发生了签到/充值（`+100`），也不会把同日真实扣分抵消算少，同时恒满足 `netDelta = gained - burned`。
+ */
+export function summarizeCreditDeltas(
+  sql: SqlStorage,
+  realm: string,
+  sinceMs: number,
+  untilMs: number,
+): CreditDeltaSummary {
+  if (!Number.isFinite(sinceMs) || !Number.isFinite(untilMs) || sinceMs > untilMs) {
+    return { accounts: [], totalBurned: 0, totalGained: 0, totalNetDelta: 0 }
+  }
+
+  const since = Math.trunc(sinceMs)
+  const until = Math.trunc(untilMs)
+
+  const windowRows = sql
+    .exec<{ uid: string; provider: string; credits: number; at: number }>(
+      `SELECT uid, provider, credits, at
+       FROM credit_snapshots
+       WHERE realm = ? AND at >= ? AND at <= ?
+       ORDER BY uid ASC, at ASC, id ASC`,
+      realm,
+      since,
+      until,
+    )
+    .toArray()
+
+  if (windowRows.length === 0) {
+    return { accounts: [], totalBurned: 0, totalGained: 0, totalNetDelta: 0 }
+  }
+
+  const grouped = new Map<string, Array<{ provider: string; credits: number; at: number }>>()
+  for (const row of windowRows) {
+    let list = grouped.get(row.uid)
+    if (list === undefined) {
+      list = []
+      grouped.set(row.uid, list)
+    }
+    list.push({ provider: row.provider, credits: row.credits, at: row.at })
+  }
+
+  // 一次性取回该 realm 在 since 之前各账号的最近一条基线快照（无 N+1 查询）。
+  const baselineRows = sql
+    .exec<{ uid: string; credits: number }>(
+      `SELECT s.uid, s.credits
+       FROM credit_snapshots s
+       INNER JOIN (
+         SELECT uid, MAX(at) AS max_at
+         FROM credit_snapshots
+         WHERE realm = ? AND at < ?
+         GROUP BY uid
+       ) latest
+         ON s.uid = latest.uid AND s.at = latest.max_at
+       WHERE s.realm = ?
+       ORDER BY s.uid ASC, s.id DESC`,
+      realm,
+      since,
+      realm,
+    )
+    .toArray()
+
+  const baselineByUid = new Map<string, number>()
+  for (const row of baselineRows) {
+    if (!baselineByUid.has(row.uid)) {
+      baselineByUid.set(row.uid, row.credits)
+    }
+  }
+
+  const accounts: AccountCreditDelta[] = []
+  let totalBurned = 0
+  let totalGained = 0
+  let totalNetDelta = 0
+
+  for (const [uid, rows] of grouped.entries()) {
+    const baseline = baselineByUid.get(uid)
+    const series: number[] = baseline !== undefined ? [baseline] : []
+    for (const r of rows) series.push(r.credits)
+
+    const startCredits = roundCredit(series[0] ?? 0)
+    const endCredits = roundCredit(series[series.length - 1] ?? 0)
+    let burned = 0
+    let gained = 0
+    for (let i = 1; i < series.length; i += 1) {
+      const prev = series[i - 1]!
+      const curr = series[i]!
+      const diff = curr - prev
+      if (diff < 0) burned += -diff
+      else if (diff > 0) gained += diff
+    }
+
+    const roundedBurned = roundCredit(burned)
+    const roundedGained = roundCredit(gained)
+    const netDelta = roundCredit(endCredits - startCredits)
+    const lastRow = rows[rows.length - 1]!
+
+    accounts.push({
+      uid,
+      provider: lastRow.provider,
+      startCredits,
+      endCredits,
+      netDelta,
+      burned: roundedBurned,
+      gained: roundedGained,
+      samples: rows.length,
+    })
+
+    totalBurned += roundedBurned
+    totalGained += roundedGained
+    totalNetDelta += netDelta
+  }
+
+  accounts.sort((a, b) => (b.burned !== a.burned ? b.burned - a.burned : a.uid.localeCompare(b.uid)))
+
+  return {
+    accounts,
+    totalBurned: roundCredit(totalBurned),
+    totalGained: roundCredit(totalGained),
+    totalNetDelta: roundCredit(totalNetDelta),
+  }
+}
+
+/**
+ * 统计 `[sinceMs, untilMs]` 区间内各模型成功对话的烧分效率（按总消耗降序）。
+ *
+ * 仅计入 `type = 'api' AND status >= 200 AND status < 300 AND (input_tokens + output_tokens) > 0` 的请求，
+ * 换算标准为每 100M（1 亿）Token 的实际消耗积分。
+ */
+export function queryModelCreditRates(
+  sql: SqlStorage,
+  realm: string,
+  sinceMs: number,
+  untilMs: number,
+): ModelCreditRate[] {
+  if (!Number.isFinite(sinceMs) || !Number.isFinite(untilMs) || sinceMs > untilMs) {
+    return []
+  }
+
+  const rows = sql
+    .exec<{
+      model: string
+      requests: number
+      input_tokens: number | null
+      output_tokens: number | null
+      total_credits: number | null
+    }>(
+      `SELECT
+         model,
+         COUNT(*) AS requests,
+         SUM(input_tokens) AS input_tokens,
+         SUM(output_tokens) AS output_tokens,
+         SUM(credit) AS total_credits
+       FROM request_logs
+       WHERE realm = ?
+         AND time >= ?
+         AND time <= ?
+         AND type = 'api'
+         AND status >= 200
+         AND status < 300
+         AND (input_tokens + output_tokens) > 0
+       GROUP BY model
+       ORDER BY total_credits DESC, requests DESC, model ASC`,
+      realm,
+      Math.trunc(sinceMs),
+      Math.trunc(untilMs),
+    )
+    .toArray()
+
+  return rows.map((row) => {
+    const requests = Number(row.requests) || 0
+    const inputTokens = Number(row.input_tokens) || 0
+    const outputTokens = Number(row.output_tokens) || 0
+    const totalCredits = roundCredit(Number(row.total_credits) || 0)
+    const totalTokens = inputTokens + outputTokens
+    const creditsPer100MTokens =
+      totalTokens > 0 ? roundCredit((totalCredits / totalTokens) * 100_000_000) : 0
+    return {
+      model: row.model,
+      requests,
+      inputTokens,
+      outputTokens,
+      totalCredits,
+      creditsPer100MTokens,
+    }
+  })
 }

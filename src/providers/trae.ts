@@ -144,14 +144,26 @@ export const OPENAI_DONE = 'data: [DONE]\n\n'
 export const TRAE_MAX_COMPLETION_TOKENS = 64_000
 
 /**
- * 要拉取的**全部**对话通道（`trae-product.ts` 的 `TRAE.channels`）。
+ * 要拉取并参与对话路由的**全部**可用对话通道（顺序即合并同名模型时的优先级）。
  *
  * ⚠️ **同一模型只在列出它的通道里可调用**：实测 `glm-5.1` 在
- * `solo_agent_remote` 正常出流、在 `solo_work_lite` 回 `4001`
- * （`trae.ts:676-681`）。故 `listModels` 必须把通道归属记下来，`chat` 时用对。
- * 顺序即优先级（合并同名模型时取靠前者）。
+ * `solo_agent_remote` 正常出流、在 `solo_work_lite` 回 `4001`。
+ * 在原有 3 条主通道基础上扩展 `solo_coder` / `solo_builder` / `solo_work_remote` /
+ * `solo_agent_lite` / `chat_v3` / `chat` 等实测可用通道，解锁全量可用模型。
  */
-export const TRAE_CHANNELS: readonly string[] = ['solo_agent', 'solo_work_lite', 'solo_agent_remote']
+export const TRAE_CHANNELS: readonly string[] = [
+  'solo_agent',
+  'solo_work_lite',
+  'solo_agent_remote',
+  'solo_coder',
+  'solo_builder',
+  'solo_work_remote',
+  'solo_agent_lite',
+  'chat_v3',
+  'chat',
+]
+
+const TRAE_CHANNEL_SET: ReadonlySet<string> = new Set(TRAE_CHANNELS)
 
 /**
  * `batch_get_detail_param` 要传的全部 function。
@@ -611,6 +623,11 @@ export function transformToSOLOBody(
     function: channel !== undefined && channel.length > 0 ? channel : TRAE_FUNCTION,
   }
 
+  // 补写 session_id：新用户促销模型缺少 session_id 会触发上游 2001 报错
+  if (typeof body.session_id !== 'string' || body.session_id.trim().length === 0) {
+    body.session_id = uuidV4()
+  }
+
   const msgs = body.messages
   if (Array.isArray(msgs)) {
     body.messages = msgs.map((msg) =>
@@ -712,7 +729,44 @@ function normalizeToolChoice(body: Record<string, unknown>): void {
   delete body.tool_choice
 }
 
-/** `tools[].function.parameters` 序列化（`trae.ts:1687-1720` 的 `normalizeTools`）。 */
+/**
+ * 将 `tools[].function.parameters` 强归一为合法的根级 `{ type: 'object', properties: ..., ... }`。
+ *
+ * ⚠️ 修复 SOLO 流内 `4027` 隐藏错误：上游要求每个工具的 schema 根节点必须是
+ * `type: 'object'`（缺少 `type`、或根为 `anyOf`/`oneOf`/非 object/空值 均会被流内 4027 拒掉）。
+ */
+function normalizeSoloToolParameters(rawParams: unknown): string {
+  let obj: Record<string, unknown> | undefined
+  if (typeof rawParams === 'string') {
+    const trimmed = rawParams.trim()
+    if (trimmed.length > 0) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+          obj = { ...(parsed as Record<string, unknown>) }
+        }
+      } catch {
+        // 非法 JSON 字符串按空 object schema 兜底
+      }
+    }
+  } else if (typeof rawParams === 'object' && rawParams !== null && !Array.isArray(rawParams)) {
+    obj = { ...(rawParams as Record<string, unknown>) }
+  }
+
+  const normalized: Record<string, unknown> = obj ?? {}
+  // 强归一根级 type: 'object'
+  normalized.type = 'object'
+  if (
+    typeof normalized.properties !== 'object'
+    || normalized.properties === null
+    || Array.isArray(normalized.properties)
+  ) {
+    normalized.properties = {}
+  }
+  return JSON.stringify(normalized)
+}
+
+/** `tools[].function.parameters` 强归一并序列化为 SOLO 要求的 JSON 字符串（防 4027）。 */
 function normalizeTools(body: Record<string, unknown>): void {
   const raw = body.tools
   if (!Array.isArray(raw) || raw.length === 0) return
@@ -720,15 +774,13 @@ function normalizeTools(body: Record<string, unknown>): void {
   const out: unknown[] = []
   for (const item of raw) {
     if (typeof item !== 'object' || item === null) continue
-    const tool = item as Record<string, unknown>
+    const tool = { ...(item as Record<string, unknown>) }
     const fn = tool.function
     if (typeof fn !== 'object' || fn === null) continue
-    const fnRecord = fn as Record<string, unknown>
-    const params = fnRecord.parameters
-    // SOLO 要求 parameters 是 **string**（OpenAI 标准是 object）。
-    if (typeof params === 'object' && params !== null) {
-      fnRecord.parameters = JSON.stringify(params)
-    }
+    const fnRecord: Record<string, unknown> = { ...(fn as Record<string, unknown>) }
+    // SOLO 要求 parameters 是根级 `{ type: 'object', ... }` 序列化后的 JSON 字符串
+    fnRecord.parameters = normalizeSoloToolParameters(fnRecord.parameters)
+    tool.function = fnRecord
     out.push(tool)
   }
   if (out.length > 0) body.tools = out
@@ -1035,7 +1087,11 @@ export function traeStreamErrorMessage(code: number, message: string, model: str
       ? '（积分已耗尽，可先执行每日签到）'
       : code === 4001
         ? '（参数无效：通常是该模型不属于当前对话通道，可换一个模型试试）'
-        : ''
+        : code === 2001
+          ? '（会话上下文或促销模型校验失败，请确认 session_id 有效）'
+          : code === 4027
+            ? '（工具 Schema 校验失败：tools[].function.parameters 根节点须为 type=object）'
+            : ''
   return `trae: 模型 ${model} 返回错误 code=${code}：${message}${hint}`
 }
 
@@ -1390,6 +1446,7 @@ interface TraeRemoteModel {
   isCustomModel?: boolean
   isEnabled?: boolean
   isHidden?: boolean
+  isOffline?: boolean
   usage?: string
   /**
    * **计费倍率**（上游 `display_contact_config.consumption_rate.data.rate`，实测 `0.06`）。
@@ -1407,6 +1464,7 @@ interface TraeRemoteModel {
  *
  * 响应形状：`{ function_configs: [{ function, config_info_list: [...] }, …] }`
  * —— **每个 function 各自一套模型目录**。
+ * 仅保留 {@link TRAE_CHANNELS} 可用通道中的条目，并过滤下线、隐藏、自定义与非 `chat_completion` 模型。
  */
 export function parseBatchModelList(payload: unknown): TraeRemoteModel[] {
   if (typeof payload !== 'object' || payload === null) return []
@@ -1426,6 +1484,8 @@ export function parseBatchModelList(payload: unknown): TraeRemoteModel[] {
     if (typeof group !== 'object' || group === null) continue
     const g = group as Record<string, unknown>
     const channelName = readString(g, 'function')
+    // 仅采纳可用对话通道（排除 ui_builder_v2 / git_ai / multimodal / system_diagnosis 等非对话通道）
+    if (channelName.length > 0 && !TRAE_CHANNEL_SET.has(channelName)) continue
     const list = g.config_info_list
     if (!Array.isArray(list)) continue
 
@@ -1434,9 +1494,10 @@ export function parseBatchModelList(payload: unknown): TraeRemoteModel[] {
       const model = parseConfigEntry(item as Record<string, unknown>, channelName.length > 0 ? channelName : undefined)
       if (model === undefined) continue
 
-      // ── 三条硬性过滤（照抄 `trae.ts:1225-1228`） ──
+      // ── 硬性过滤：仅保留在役、可见、可调用的 chat_completion 模型 ──
       if (model.usage !== undefined && model.usage !== 'chat_completion') continue
       if (model.isEnabled === false) continue
+      if (model.isOffline === true) continue
       if (model.isHidden === true) continue
       // `is_custom_model === true` 的条目需用户在 IDE 内自行绑定供应商，
       // 本插件必然调不通（实测 5/5 全部回 4001）。
@@ -1498,6 +1559,20 @@ function parseConfigEntry(
   const contextWindow = readContextWindow(entry)
   const maxOutputTokens = readDetailMaxTokens(entry)
   const priceFactor = readConsumptionRate(entry)
+  const statusStr = readString(entry, 'status').toLowerCase()
+  const isHidden =
+    readBoolean(entry, 'is_invisible_to_user') === true
+    || readBoolean(entry, 'is_hidden') === true
+    || (display !== undefined && (readBoolean(display, 'is_hidden') === true || readBoolean(display, 'hidden') === true))
+  const isOffline =
+    readBoolean(entry, 'is_offline') === true
+    || readBoolean(entry, 'offline') === true
+    || readBoolean(entry, 'is_deprecated') === true
+    || readBoolean(entry, 'deprecated') === true
+    || (display !== undefined && (readBoolean(display, 'is_offline') === true || readBoolean(display, 'is_deprecated') === true))
+    || statusStr === 'offline'
+    || statusStr === 'disabled'
+    || statusStr === 'deprecated'
 
   return {
     id,
@@ -1512,9 +1587,8 @@ function parseConfigEntry(
     ...(readBoolean(entry, 'config_switch') === undefined
       ? {}
       : { isEnabled: readBoolean(entry, 'config_switch') }),
-    ...(readBoolean(entry, 'is_invisible_to_user') === undefined
-      ? {}
-      : { isHidden: readBoolean(entry, 'is_invisible_to_user') }),
+    ...(isHidden ? { isHidden: true } : {}),
+    ...(isOffline ? { isOffline: true } : {}),
     ...(readString(entry, 'usage').length > 0 ? { usage: readString(entry, 'usage') } : {}),
     // ⚠️ 只在**真的解析出正数**时才带上（0/缺失 = 上游没提供，
     // 不是「免费」）——`undefined` 与 `0` 在面板上是两种完全不同的展示。

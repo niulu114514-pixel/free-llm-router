@@ -286,7 +286,92 @@ export function parseReasoning(raw: unknown): Pick<OpenAiModel, 'reasoningEffort
 }
 
 /**
- * 思考档位快照（取自 workbuddy2api-hub `wb_catalog.py` 的内置目录，国内/国际两表一致处合并；
+ * 媒体生成与语音类非对话模型标签（用于从 `/v3/config` 对话模型目录中剔除非 chat 模型）。
+ *
+ * 为什么必须过滤：上游 `/v3/config` 会混入生图、生视频、TTS/STT 等多模态任务模型，
+ * 暴露到 `/v1/chat/completions` 目录后，客户端误选会触发上游协议不兼容或直接报错。
+ */
+export const MEDIA_TAGS: ReadonlySet<string> = new Set([
+  'text-to-image',
+  'image-to-image',
+  'text-to-video',
+  'image-to-video',
+  'text-to-speech',
+  'speech-to-text',
+])
+
+/** 已知非对话模型的精确 ID 黑名单（小写匹配）。 */
+export const NON_CHAT_MODEL_IDS: ReadonlySet<string> = new Set([
+  'wb-lite',
+  'hy-image-3.5',
+  'kling-video-v3',
+])
+
+/** 已知非对话模型的 ID 前缀黑名单（补全/内部路由占位模型）。 */
+export const NON_CHAT_MODEL_PREFIXES: readonly string[] = [
+  'codewise-',
+  'completion-',
+  'default-',
+]
+
+/** 已知非对话模型的 ID 后缀黑名单（图像与代码补全模型）。 */
+export const NON_CHAT_MODEL_SUFFIXES: readonly string[] = [
+  '-image-alpha',
+  '-image-alpha-edit',
+  '-taco-completion',
+]
+
+/** 提取模型元数据对象上的全部标签字符串（兼容 `tags` / `capabilities` / `modalities` / `type` / `category`）。 */
+function collectModelTags(raw: Record<string, unknown>): string[] {
+  const out: string[] = []
+  const pushStr = (v: unknown): void => {
+    if (typeof v === 'string' && v.trim() !== '') out.push(v.trim().toLowerCase())
+  }
+  for (const field of ['tags', 'capabilities', 'modalities'] as const) {
+    const val = raw[field]
+    if (!Array.isArray(val)) continue
+    for (const item of val) {
+      if (typeof item === 'string') {
+        pushStr(item)
+      } else if (item !== null && typeof item === 'object' && !Array.isArray(item)) {
+        const obj = item as Record<string, unknown>
+        pushStr(obj.name)
+        pushStr(obj.code)
+        pushStr(obj.id)
+      }
+    }
+  }
+  for (const field of ['tag', 'type', 'category', 'modelType', 'modality'] as const) {
+    pushStr(raw[field])
+  }
+  return out
+}
+
+/**
+ * 判断一条模型（ID 字符串或 `/v3/config` 原始对象）是否应从对话模型目录中过滤掉。
+ *
+ * - 命中 `MEDIA_TAGS` 任一媒体/语音标签 ⇒ 过滤；
+ * - 命中 `NON_CHAT_MODEL_IDS` / `NON_CHAT_MODEL_PREFIXES` / `NON_CHAT_MODEL_SUFFIXES` ⇒ 过滤；
+ * - 丢弃 `-x` 变体，**保留 `-sg` 变体**（国际版 `deepseek-v4.1-flash-sg` 属于有效对话模型）。
+ */
+export function isNonChatModel(raw: string | Record<string, unknown>): boolean {
+  const id = typeof raw === 'string' ? raw : typeof raw.id === 'string' ? raw.id : ''
+  const lower = id.trim().toLowerCase()
+  if (lower === '') return true
+  if (NON_CHAT_MODEL_IDS.has(lower)) return true
+  if (NON_CHAT_MODEL_PREFIXES.some((prefix) => lower.startsWith(prefix))) return true
+  if (NON_CHAT_MODEL_SUFFIXES.some((suffix) => lower.endsWith(suffix))) return true
+  // 仅丢 `-x` 内部实验变体，明确保留 `-sg` 区域变体
+  if (lower.endsWith('-x')) return true
+  if (typeof raw !== 'string') {
+    for (const tag of collectModelTags(raw)) {
+      if (MEDIA_TAGS.has(tag)) return true
+    }
+  }
+  return false
+}
+
+/** 思考档位快照（取自 workbuddy2api-hub `wb_catalog.py` 的内置目录，国内/国际两表一致处合并；
  * 只收录明确列出 `supportedEfforts` 的模型，默认档位均为 `high`）。
  *
  * ## 为什么需要快照
@@ -307,12 +392,9 @@ const REASONING_SNAPSHOT: Readonly<Record<string, string>> = {
   'glm-5.2': 'high,xhigh',
   'kimi-k3-1': 'low,high,xhigh',
   'kimi-k2.8-preview': 'low,high,max',
-  'hy3': 'low,high',
-  'hy3-x': 'low,high',
   'hy4-preview': 'high',
   'hy4-preview-dev': 'high',
   'hy4-preview-f': 'high',
-  'hy4-preview-x': 'high',
   'primary-model': 'low,high,max',
   'gpt-6-astra': 'low,medium,high,xhigh,max',
   'gpt-5.6-sol': 'low,medium,high,xhigh,max',
@@ -338,7 +420,9 @@ export function resolveReasoning(
 ): Pick<OpenAiModel, 'reasoningEfforts' | 'defaultEffort' | 'canDisableThinking'> {
   const live = parseReasoning(rawReasoning)
   if (live.reasoningEfforts !== undefined || supportsReasoning === false) return live
-  const snap = REASONING_SNAPSHOT[id.trim().toLowerCase()]
+  const lower = id.trim().toLowerCase()
+  // `-sg` 区域变体若实时目录缺失 reasoning，可复用去 `-sg` 基础模型的思考档位快照
+  const snap = REASONING_SNAPSHOT[lower] ?? (lower.endsWith('-sg') ? REASONING_SNAPSHOT[lower.slice(0, -3)] : undefined)
   if (snap === undefined) return live
   const efforts = snap.split(',')
   const def = live.defaultEffort !== undefined && efforts.includes(live.defaultEffort)
@@ -347,14 +431,14 @@ export function resolveReasoning(
   return { ...live, reasoningEfforts: efforts, ...(def === undefined ? {} : { defaultEffort: def }) }
 }
 
-/** 把上游模型条目映射成 OpenAI 形状（跳过无 id 的脏数据）。 */
+/** 把上游模型条目映射成 OpenAI 形状（跳过无 id、媒体类及非对话模型）。 */
 function mapModels(models: unknown[]): OpenAiModel[] {
   const out: OpenAiModel[] = []
   for (const raw of models) {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) continue
     const m = raw as Record<string, unknown>
     const id = typeof m.id === 'string' ? m.id : ''
-    if (id === '') continue
+    if (id === '' || isNonChatModel(m)) continue
 
     const str = (k: string): string | undefined => {
       const v = m[k]

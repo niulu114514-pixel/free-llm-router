@@ -312,6 +312,10 @@ export interface AccountState {
   nonRenewable?: boolean
   /** refresh token 明确遭遇 `invalid_grant` / `revoked`（多端并发刷新或异地重登导致）。 */
   refreshRevoked?: boolean
+  /** 最近一次持久化鉴权/续期失败诊断原文（上限 500 字符，成功刷新或请求恢复后清零）。 */
+  lastAuthError?: string
+  /** 最近一次持久化鉴权/续期失败时刻（epoch ms）。 */
+  lastAuthErrorAt?: number
 }
 
 /**
@@ -517,6 +521,12 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
       : {}),
     ...(o.nonRenewable === true ? { nonRenewable: true } : {}),
     ...(o.refreshRevoked === true ? { refreshRevoked: true } : {}),
+    ...(typeof o.lastAuthError === 'string' && o.lastAuthError.trim() !== ''
+      ? { lastAuthError: o.lastAuthError.trim().slice(0, 500) }
+      : {}),
+    ...(typeof o.lastAuthErrorAt === 'number' && Number.isFinite(o.lastAuthErrorAt) && o.lastAuthErrorAt > 0
+      ? { lastAuthErrorAt: o.lastAuthErrorAt }
+      : {}),
   }
 }
 
@@ -897,6 +907,7 @@ export function isConfirmedZeroCostModel(
   providerId: string,
   modelId: string,
   catalogPrice?: number | string | null,
+  extraFreeIds?: ReadonlySet<string>,
 ): boolean {
   if (typeof modelId !== 'string') return false
   let bare = modelId.trim().toLowerCase()
@@ -932,7 +943,7 @@ export function isConfirmedZeroCostModel(
     }
   }
 
-  return CONFIRMED_FREE_MODEL_IDS.has(bare)
+  return CONFIRMED_FREE_MODEL_IDS.has(bare) || (extraFreeIds?.has(bare) === true)
 }
 
 export interface PickAccountOptions {

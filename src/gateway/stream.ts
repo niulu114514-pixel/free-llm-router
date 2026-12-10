@@ -175,6 +175,45 @@ export function translateFrame(rawData: string): string {
  * ⚠️ 这也覆盖工具调用：buddy 的工具帧与普通帧来自同一个上游，
  * 首帧判为「需净化」后，后续的工具帧（空 `name`）同样会被净化。
  */
+/** 匹配空 `choices: []` 的快速提示正则（仅在疑似携带真实 `usage` 的尾部帧上执行）。 */
+const EMPTY_CHOICES_HINT_RE = /"choices"\s*:\s*\[\s*\]/
+
+/**
+ * 规范化纯 usage 壳帧：遇到 `choices: []` 且含有效 `usage` 对象、且无错误字段的帧，
+ * 补齐为 `choices: [{ index: 0, delta: {}, finish_reason: null }]`。
+ *
+ * ## 为什么必须做
+ * Google Antigravity 等严格流式客户端要求每条正常 chunk 的 `choices` 均非空，
+ * 透传 `choices: []` 会触发 `no choices in chunk` 导致整轮对话失败。
+ *
+ * ## 为什么不破坏 10ms CPU 预算
+ * 绝大多数常规内容帧末尾为 `"usage":null}`，经 O(1) `endsWith` 立即短路返回；
+ * 即使不含 `"usage":null}`，无 `"usage"` 字段的帧也会直接返回，整条流只在尾部 usage 帧
+ * 解析一次 JSON。绝不改写或吞掉任何携带 `error` / 业务错误码的错误帧。
+ */
+export function normalizeEmptyChoicesUsageFrame(rawData: string): string {
+  if (rawData.endsWith('"usage":null}')) return rawData
+  if (!rawData.includes('"usage"')) return rawData
+  if (!EMPTY_CHOICES_HINT_RE.test(rawData)) return rawData
+
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawData)
+  } catch {
+    return rawData
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return rawData
+  const frame = parsed as Record<string, unknown>
+
+  if (!Array.isArray(frame['choices']) || frame['choices'].length !== 0) return rawData
+  const usage = frame['usage']
+  if (usage === null || typeof usage !== 'object' || Array.isArray(usage)) return rawData
+  if (frame['error'] !== undefined || detectErrorFrame(frame) !== undefined) return rawData
+
+  frame['choices'] = [{ index: 0, delta: {}, finish_reason: null }]
+  return JSON.stringify(frame)
+}
+
 export function createFrameTranslator(): { translate: (rawData: string) => string } {
   // `undefined` = 还没遇到首帧；`true`/`false` = 已决定整条流的策略。
   let normalize: boolean | undefined
@@ -188,8 +227,8 @@ export function createFrameTranslator(): { translate: (rawData: string) => strin
         normalize = needsNormalize(rawData)
         if (normalize) learned = learnEmptyRun(rawData)
       }
-      if (!normalize) return `data: ${rawData}\n\n`
-      return `data: ${dropEmptyFields(rawData, learned)}\n\n`
+      const out = normalize ? dropEmptyFields(rawData, learned) : rawData
+      return `data: ${normalizeEmptyChoicesUsageFrame(out)}\n\n`
     },
   }
 }
@@ -480,6 +519,19 @@ export function mayHaveUsage(rawData: string): boolean {
 export function normalizeFrame(frame: Record<string, unknown>): void {
   const choices = frame['choices']
   if (!Array.isArray(choices)) return
+  if (choices.length === 0) {
+    const usage = frame['usage']
+    if (
+      usage !== null
+      && typeof usage === 'object'
+      && !Array.isArray(usage)
+      && frame['error'] === undefined
+      && detectErrorFrame(frame) === undefined
+    ) {
+      frame['choices'] = [{ index: 0, delta: {}, finish_reason: null }]
+    }
+    return
+  }
   for (const choice of choices) {
     if (choice === null || typeof choice !== 'object') continue
     const c = choice as Record<string, unknown>

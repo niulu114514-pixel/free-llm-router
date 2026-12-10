@@ -1,20 +1,37 @@
-import { Boxes, Copy, FlaskConical, Info, Loader2, MessageSquare, Search, Square, Trash2, X } from 'lucide-react'
-import { useMemo, useRef, useState } from 'react'
+import {
+  Boxes,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FlaskConical,
+  Info,
+  Layers,
+  List,
+  Loader2,
+  MessageSquare,
+  Search,
+  Sparkles,
+  Square,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { Fragment, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Dialog } from '@/components/ui/dialog'
-import { Input, Select } from '@/components/ui/input'
-import { Empty, Progress, Segmented, Skeleton } from '@/components/ui/misc'
+import { Input } from '@/components/ui/input'
+import { Empty, Progress, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
 import { Table, TD, TH, THead, TR } from '@/components/ui/table'
 import { type GatewayModel, isAggregate, isFreeModel, priceOf, probeModel, useModelCatalog, useProbeCache } from '@/lib/models'
 import { useProviders } from '@/lib/queries'
 import { navigateToPlayground } from '@/lib/router'
-import { fmtInt } from '@/lib/utils'
+import { cn, fmtInt } from '@/lib/utils'
 
 type Price = 'all' | 'free'
+type ViewMode = 'grouped' | 'flat'
 
 export async function copyText(text: string, ok = '已复制') {
   try {
@@ -25,6 +42,24 @@ export async function copyText(text: string, ok = '已复制') {
   }
 }
 
+function OwnerIcon({ id, name }: { id: string; name: string }) {
+  if (id === 'aggregate') {
+    return (
+      <span className="bg-primary/12 text-primary inline-flex size-6 shrink-0 items-center justify-center rounded-lg">
+        <Sparkles className="size-3.5" strokeWidth={1.75} />
+      </span>
+    )
+  }
+  if (id === 'unified') {
+    return (
+      <span className="inline-flex size-6 shrink-0 items-center justify-center rounded-lg bg-black/[0.06] text-foreground dark:bg-white/[0.1]">
+        <Layers className="size-3.5" strokeWidth={1.75} />
+      </span>
+    )
+  }
+  return <ProviderAvatar id={id} name={name} size="sm" />
+}
+
 export function ModelsPage() {
   const catalog = useModelCatalog()
   const providers = useProviders()
@@ -32,6 +67,8 @@ export function ModelsPage() {
   const [q, setQ] = useState('')
   const [price, setPrice] = useState<Price>('all')
   const [owner, setOwner] = useState('')
+  const [viewMode, setViewMode] = useState<ViewMode>('grouped')
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   const [probing, setProbing] = useState<Set<string>>(new Set())
   const [batch, setBatch] = useState<{ done: number; total: number } | null>(null)
   const [confirm, setConfirm] = useState(false)
@@ -41,24 +78,113 @@ export function ModelsPage() {
     const m = new Map<string, string>([
       ['aggregate', '聚合路由'],
       ['unified', '统一别名'],
+      ['web', '联网工具'],
+      ['audio', '混元语音'],
     ])
     for (const p of providers.data?.providers ?? []) m.set(p.id, p.name)
     return m
   }, [providers.data])
   const nameOf = (id: string) => names.get(id) ?? id
 
+  const providerRank = useMemo(() => {
+    const m = new Map<string, number>([
+      ['aggregate', -2],
+      ['unified', -1],
+    ])
+    ;(providers.data?.providers ?? []).forEach((p, idx) => m.set(p.id, idx))
+    return m
+  }, [providers.data])
+
   const all = catalog.data?.models ?? []
-  const owners = useMemo(() => {
-    const c = new Map<string, number>()
-    for (const m of all) c.set(m.owned_by, (c.get(m.owned_by) ?? 0) + 1)
-    return [...c.entries()]
-  }, [all])
-  const rows = all.filter(
-    (m) =>
-      (!owner || m.owned_by === owner) &&
-      (price === 'all' || isFreeModel(m, cache[m.id])) &&
-      (!q || m.id.toLowerCase().includes(q.toLowerCase()) || (m.name ?? '').toLowerCase().includes(q.toLowerCase())),
-  )
+
+  /** 按当前关键词与资费筛选统计每个供应商的模型数（供顶部供应商分类胶囊展示）。 */
+  const ownerTabs = useMemo(() => {
+    const kw = q.trim().toLowerCase()
+    const stats = new Map<string, { id: string; name: string; total: number; filtered: number; free: number }>()
+    for (const m of all) {
+      const id = m.owned_by || 'unknown'
+      const cur = stats.get(id) ?? {
+        id,
+        name: nameOf(id),
+        total: 0,
+        filtered: 0,
+        free: 0,
+      }
+      const free = isFreeModel(m, cache[m.id])
+      cur.total += 1
+      if (free) cur.free += 1
+      const matchPrice = price === 'all' || free
+      const matchQuery =
+        !kw ||
+        m.id.toLowerCase().includes(kw) ||
+        (m.name ?? '').toLowerCase().includes(kw) ||
+        cur.name.toLowerCase().includes(kw)
+      if (matchPrice && matchQuery) cur.filtered += 1
+      stats.set(id, cur)
+    }
+    return [...stats.values()].sort((a, b) => {
+      const ra = providerRank.get(a.id) ?? 999
+      const rb = providerRank.get(b.id) ?? 999
+      if (ra !== rb) return ra - rb
+      if (b.total !== a.total) return b.total - a.total
+      return a.name.localeCompare(b.name)
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [all, names, providerRank, price, q, cache])
+
+  const rows = useMemo(() => {
+    const kw = q.trim().toLowerCase()
+    return all.filter((m) => {
+      if (owner && m.owned_by !== owner) return false
+      if (price !== 'all' && !isFreeModel(m, cache[m.id])) return false
+      if (!kw) return true
+      return (
+        m.id.toLowerCase().includes(kw) ||
+        (m.name ?? '').toLowerCase().includes(kw) ||
+        nameOf(m.owned_by).toLowerCase().includes(kw)
+      )
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [all, owner, price, q, cache, names])
+
+  const grouped = useMemo(() => {
+    if (viewMode !== 'grouped' || owner !== '') return null
+    const buckets = new Map<string, GatewayModel[]>()
+    for (const m of rows) {
+      const id = m.owned_by || 'unknown'
+      const list = buckets.get(id)
+      if (list) list.push(m)
+      else buckets.set(id, [m])
+    }
+    return [...buckets.entries()]
+      .sort(([ka, la], [kb, lb]) => {
+        const ra = providerRank.get(ka) ?? 999
+        const rb = providerRank.get(kb) ?? 999
+        if (ra !== rb) return ra - rb
+        if (lb.length !== la.length) return lb.length - la.length
+        return ka.localeCompare(kb)
+      })
+      .map(([id, items]) => ({
+        id,
+        name: nameOf(id),
+        items,
+        freeCount: items.filter((m) => isFreeModel(m, cache[m.id])).length,
+      }))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, owner, rows, providerRank, names, cache])
+
+  const showOwnerCol = !grouped
+  const totalCols = showOwnerCol ? 4 : 3
+
+  const toggleGroup = (id: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
   const freeCount = all.filter((m) => isFreeModel(m, cache[m.id])).length
   const probeTargets = rows.filter((m) => !isAggregate(m.id))
   const cachedCount = Object.keys(cache).length
@@ -93,11 +219,81 @@ export function ModelsPage() {
     toast.success(stop.current ? `已停止，检测了 ${i} 个` : `检测完成：${i} 个模型`, { description: `免费 ${free} 个 · 不可用 ${failed} 个` })
   }
 
+  const renderModelRow = (m: GatewayModel) => {
+    const p = priceOf(m, cache[m.id])
+    const busy = probing.has(m.id)
+    return (
+      <TR key={m.id}>
+        <TD className="w-full max-w-0 min-w-0">
+          <button
+            type="button"
+            className="group block max-w-full cursor-pointer text-left"
+            onClick={() => copyText(m.id, `已复制 ${m.id}`)}
+            title="点击复制模型 ID"
+          >
+            <div className="truncate font-mono text-[12.5px] font-medium group-hover:underline">{m.id}</div>
+            {m.name && m.name !== m.id && <div className="text-muted-foreground truncate text-xs">{m.name}</div>}
+          </button>
+        </TD>
+        {showOwnerCol && (
+          <TD className="text-muted-foreground hidden whitespace-nowrap md:table-cell">{nameOf(m.owned_by)}</TD>
+        )}
+        <TD className="whitespace-nowrap">
+          {p ? (
+            <Badge tone={p.tone} title={p.title}>
+              {p.label}
+            </Badge>
+          ) : (
+            <span className="text-muted-foreground">—</span>
+          )}
+        </TD>
+        <TD className="whitespace-nowrap">
+          <div className="flex items-center justify-end gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              className="h-7 px-2 text-xs"
+              onClick={() => navigateToPlayground(m.id)}
+              aria-label={`试聊 ${m.id}`}
+              title="在对话试炼场测试该模型"
+            >
+              <MessageSquare strokeWidth={1.75} />
+              <span className="hidden sm:inline">试聊</span>
+            </Button>
+            {!isAggregate(m.id) && !catalog.data?.fallback && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-7 px-2 text-xs"
+                disabled={busy || !!batch}
+                onClick={() => probeOne(m)}
+                aria-label={`检测 ${m.id} 资费`}
+                title="发一次 1 token 请求，看实际扣多少积分"
+              >
+                {busy ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <FlaskConical strokeWidth={1.75} />}
+                <span className="hidden lg:inline">测资费</span>
+              </Button>
+            )}
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              onClick={() => copyText(m.id, `已复制 ${m.id}`)}
+              aria-label={`复制模型 ID ${m.id}`}
+              title="复制模型 ID"
+            >
+              <Copy strokeWidth={1.75} />
+            </Button>
+          </div>
+        </TD>
+      </TR>
+    )
+  }
+
   return (
     <>
       <PageHeader
         title="模型"
-        description="网关对外提供的模型目录，客户端把模型 ID 填进 model 字段即可，或点击「试聊」直接在试炼场验证。"
+        description="网关对外提供的模型目录，按供应商分类展示；点击模型 ID 即可复制，或点击「试聊」在试炼场验证。"
         actions={
           <>
             {cachedCount > 0 && !batch && (
@@ -145,6 +341,7 @@ export function ModelsPage() {
       )}
 
       <Card className="min-w-0 overflow-hidden">
+        {/* 第一层：搜索 + 免费/全部 + 分组/列表视图切换 */}
         <div className="flex flex-col gap-2 border-b px-4 py-3 sm:flex-row sm:items-center">
           <div className="relative min-w-0 flex-1">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" strokeWidth={1.75} />
@@ -153,7 +350,7 @@ export function ModelsPage() {
               autoComplete="off"
               value={q}
               onChange={(e) => setQ(e.target.value)}
-              placeholder="搜索模型 ID / 名称"
+              placeholder="搜索模型 ID / 名称 / 供应商"
               aria-label="搜索模型"
               className="h-8 pr-7 pl-8 text-[13px]"
             />
@@ -169,14 +366,6 @@ export function ModelsPage() {
             )}
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <Select value={owner} onChange={(e) => setOwner(e.target.value)} className="h-8 w-auto min-w-36 text-[13px]" aria-label="供应商">
-              <option value="">全部供应商（{all.length}）</option>
-              {owners.map(([id, n]) => (
-                <option key={id} value={id}>
-                  {nameOf(id)}（{n}）
-                </option>
-              ))}
-            </Select>
             <Segmented<Price>
               value={price}
               onChange={setPrice}
@@ -186,8 +375,104 @@ export function ModelsPage() {
                 { value: 'free', label: `免费 ${freeCount}` },
               ]}
             />
+            {ownerTabs.length > 1 && !owner && (
+              <Segmented<ViewMode>
+                value={viewMode}
+                onChange={setViewMode}
+                className="h-8 [&_button]:h-6 [&_button]:px-2 [&_button]:text-xs"
+                options={[
+                  {
+                    value: 'grouped',
+                    label: (
+                      <>
+                        <Layers strokeWidth={1.75} />
+                        <span>分组</span>
+                      </>
+                    ),
+                  },
+                  {
+                    value: 'flat',
+                    label: (
+                      <>
+                        <List strokeWidth={1.75} />
+                        <span>列表</span>
+                      </>
+                    ),
+                  },
+                ]}
+              />
+            )}
           </div>
         </div>
+
+        {/* 第二层：供应商分类胶囊栏（自然换行，无横向滚动条） */}
+        {ownerTabs.length > 0 && (
+          <div
+            className="flex flex-wrap items-center gap-1.5 border-b border-black/[0.05] bg-black/[0.015] px-4 py-2.5 dark:border-white/[0.06] dark:bg-white/[0.015]"
+            role="tablist"
+            aria-label="按供应商筛选模型"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={owner === ''}
+              onClick={() => setOwner('')}
+              className={cn(
+                'inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                owner === ''
+                  ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
+                  : 'border-transparent bg-black/[0.04] text-muted-foreground hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
+              )}
+            >
+              <span>全部供应商</span>
+              <span className={cn('font-sans text-[11px] tabular-nums', owner === '' ? 'opacity-80' : 'text-muted-foreground')}>
+                {ownerTabs.reduce((s, t) => s + t.filtered, 0)}
+              </span>
+            </button>
+            {ownerTabs.map((tab) => {
+              const active = owner === tab.id
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setOwner(active ? '' : tab.id)}
+                  className={cn(
+                    'inline-flex h-7 max-w-full cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium whitespace-nowrap transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                    active
+                      ? 'border-black/[0.12] bg-[#1D1D1F] text-white shadow-xs dark:border-white/[0.16] dark:bg-zinc-100 dark:text-[#09090B]'
+                      : 'border-transparent bg-black/[0.04] text-foreground/85 hover:bg-black/[0.07] hover:text-foreground dark:bg-white/[0.05] dark:hover:bg-white/[0.09]',
+                    !active && tab.filtered === 0 && 'opacity-45',
+                  )}
+                  title={`${tab.name}：共 ${tab.total} 个模型${tab.free > 0 ? `，免费 ${tab.free} 个` : ''}`}
+                >
+                  <span className="truncate">{tab.name}</span>
+                  <span className={cn('font-sans text-[11px] tabular-nums', active ? 'opacity-80' : 'text-muted-foreground')}>
+                    {tab.filtered}
+                  </span>
+                </button>
+              )
+            })}
+          </div>
+        )}
+
+        {/* 分组模式下提供快捷全部展开/折叠栏 */}
+        {grouped && grouped.length > 1 && (
+          <div className="flex items-center justify-between gap-2 border-b border-black/[0.05] px-4 py-1.5 text-xs dark:border-white/[0.06]">
+            <span className="text-muted-foreground font-sans tabular-nums">已按 {grouped.length} 个供应商分类展示</span>
+            <button
+              type="button"
+              className="text-muted-foreground hover:text-foreground cursor-pointer font-medium transition-colors"
+              onClick={() => {
+                const allCollapsed = grouped.every((g) => collapsed.has(g.id))
+                setCollapsed(allCollapsed ? new Set() : new Set(grouped.map((g) => g.id)))
+              }}
+            >
+              {grouped.every((g) => collapsed.has(g.id)) ? '全部展开' : '全部折叠'}
+            </button>
+          </div>
+        )}
 
         {catalog.isLoading ? (
           <div className="space-y-2 p-5">
@@ -200,89 +485,68 @@ export function ModelsPage() {
             {all.length ? '换个关键词或筛选条件试试。' : '添加账号后，各家可用模型会出现在这里。'}
           </Empty>
         ) : (
-          <Table containerClassName="max-h-[calc(100dvh-260px)] overflow-y-auto">
+          <Table containerClassName="max-h-[calc(100dvh-280px)] overflow-y-auto">
             <THead sticky className="border-t-0">
               <tr>
                 <TH className="w-full">模型</TH>
-                <TH className="hidden md:table-cell">供应商</TH>
+                {showOwnerCol && <TH className="hidden md:table-cell">供应商</TH>}
                 <TH>资费</TH>
                 <TH className="w-px text-right">操作</TH>
               </tr>
             </THead>
             <tbody>
-              {rows.map((m) => {
-                const p = priceOf(m, cache[m.id])
-                const busy = probing.has(m.id)
-                return (
-                  <TR key={m.id}>
-                    <TD className="w-full max-w-0 min-w-0">
-                      <button
-                        type="button"
-                        className="group block max-w-full cursor-pointer text-left"
-                        onClick={() => copyText(m.id, `已复制 ${m.id}`)}
-                        title="点击复制模型 ID"
-                      >
-                        <div className="truncate font-mono text-[12.5px] font-medium group-hover:underline">{m.id}</div>
-                        {m.name && m.name !== m.id && <div className="text-muted-foreground truncate text-xs">{m.name}</div>}
-                      </button>
-                    </TD>
-                    <TD className="text-muted-foreground hidden whitespace-nowrap md:table-cell">{nameOf(m.owned_by)}</TD>
-                    <TD className="whitespace-nowrap">
-                      {p ? (
-                        <Badge tone={p.tone} title={p.title}>
-                          {p.label}
-                        </Badge>
-                      ) : (
-                        <span className="text-muted-foreground">—</span>
-                      )}
-                    </TD>
-                    <TD className="whitespace-nowrap">
-                      <div className="flex items-center justify-end gap-1">
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          className="h-7 px-2 text-xs"
-                          onClick={() => navigateToPlayground(m.id)}
-                          aria-label={`试聊 ${m.id}`}
-                          title="在对话试炼场测试该模型"
-                        >
-                          <MessageSquare strokeWidth={1.75} />
-                          <span className="hidden sm:inline">试聊</span>
-                        </Button>
-                        {!isAggregate(m.id) && !catalog.data?.fallback && (
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className="h-7 px-2 text-xs"
-                            disabled={busy || !!batch}
-                            onClick={() => probeOne(m)}
-                            aria-label={`检测 ${m.id} 资费`}
-                            title="发一次 1 token 请求，看实际扣多少积分"
-                          >
-                            {busy ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <FlaskConical strokeWidth={1.75} />}
-                            <span className="hidden lg:inline">测资费</span>
-                          </Button>
-                        )}
-                        <Button
-                          variant="ghost"
-                          size="icon-sm"
-                          onClick={() => copyText(m.id, `已复制 ${m.id}`)}
-                          aria-label={`复制模型 ID ${m.id}`}
-                          title="复制模型 ID"
-                        >
-                          <Copy strokeWidth={1.75} />
-                        </Button>
-                      </div>
-                    </TD>
-                  </TR>
-                )
-              })}
+              {grouped
+                ? grouped.map((g) => {
+                    const isCollapsed = collapsed.has(g.id)
+                    return (
+                      <Fragment key={`mgrp:${g.id}`}>
+                        <tr className="border-b border-black/[0.06] bg-black/[0.025] dark:border-white/[0.07] dark:bg-white/[0.03]">
+                          <td colSpan={totalCols} className="px-4 py-2 align-middle">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => toggleGroup(g.id)}
+                                className="group/mgrp flex min-w-0 cursor-pointer items-center gap-2 text-left"
+                                aria-expanded={!isCollapsed}
+                              >
+                                {isCollapsed ? (
+                                  <ChevronRight className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                                ) : (
+                                  <ChevronDown className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+                                )}
+                                <OwnerIcon id={g.id} name={g.name} />
+                                <span className="truncate text-[13px] font-semibold group-hover/mgrp:underline">{g.name}</span>
+                                <span className="rounded-full border border-black/[0.06] bg-white/80 px-2 py-0.5 font-sans text-[11px] font-medium tabular-nums dark:border-white/[0.08] dark:bg-white/[0.06]">
+                                  {fmtInt(g.items.length)} 个模型
+                                </span>
+                                {g.freeCount > 0 && (
+                                  <Badge tone="success" className="font-sans tabular-nums">
+                                    免费 {fmtInt(g.freeCount)}
+                                  </Badge>
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setOwner(g.id)}
+                                className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+                              >
+                                <span>仅看此家</span>
+                                <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {!isCollapsed && g.items.map(renderModelRow)}
+                      </Fragment>
+                    )
+                  })
+                : rows.map(renderModelRow)}
             </tbody>
           </Table>
         )}
         {!!all.length && (
           <div className="text-muted-foreground border-t px-5 py-3 font-sans text-xs tabular-nums">
-            共 {fmtInt(all.length)} 个模型，当前显示 {fmtInt(rows.length)} 个
+            共 {fmtInt(all.length)} 个模型（{fmtInt(ownerTabs.length)} 个分类），当前显示 {fmtInt(rows.length)} 个
             {catalog.data?.disabledCount ? `；另有 ${fmtInt(catalog.data.disabledCount)} 个已在供应商详情里关闭` : ''}
             {cachedCount ? `；已检测 ${fmtInt(cachedCount)} 个` : ''}
           </div>

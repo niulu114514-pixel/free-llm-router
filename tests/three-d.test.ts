@@ -97,7 +97,7 @@ test('fetchClientTempKey：用国际版/企业版 accessToken 调 /v2/api-keys �
     )
   }
 
-  // 1. 国际版个人号：走 www.workbuddy.ai，绝不注入国内 X-Client-* 三头
+  // 1. 国际版个人号：走 www.workbuddy.ai，发送国际 5.11.7 / workbuddy-ai（绝不泄漏国内 5.11.3 / WorkBuddy）
   const r1 = await fetchClientTempKey(
     { uid: 'workbuddy:u-intl', accessToken: 'oauth_intl_token', realm: 'global' },
     dummyEnv,
@@ -108,7 +108,8 @@ test('fetchClientTempKey：用国际版/企业版 accessToken 调 /v2/api-keys �
   assert.equal(captured[0]?.url, `https://www.workbuddy.ai${THREE_D_KEY_PATH}`)
   assert.equal(captured[0]?.headers.get('authorization'), 'Bearer oauth_intl_token')
   assert.equal(captured[0]?.headers.get('x-enterprise-id'), null)
-  assert.equal(captured[0]?.headers.get('x-client-version'), null, '国际版不得泄漏 X-Client-Version')
+  assert.equal(captured[0]?.headers.get('x-client-version'), '5.11.7', '国际版应发 5.11.7（不得泄漏国内 5.11.3）')
+  assert.equal(captured[0]?.headers.get('x-client-product'), 'workbuddy-ai', '国际版应发 workbuddy-ai（不得泄漏国内 WorkBuddy）')
   assert.deepEqual(captured[0]?.body, {
     name: THREE_D_KEY_NAME,
     expire_in_seconds: THREE_D_KEY_TTL_SECONDS,

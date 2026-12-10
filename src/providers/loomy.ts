@@ -657,8 +657,30 @@ export function loomyDisplayName(rawName: string): string {
   return rate.length > 0 ? `${name} · ${rate}` : name
 }
 
+/** Loomy 已下线模型 ID 集合（小写比对，目录解析与判定时直接过滤）。 */
+export const LOOMY_RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
+  'qwen-image-3.0-pro',
+  'mimo-v2.5',
+])
+
 /**
- * 是否为可对话的 chat 模型。
+ * Loomy 上游推理 wire id 对齐表（小写键 → 上游真实 wire id）。
+ *
+ * 将无日期后缀的 `DeepSeek-V4.1-Flash` / `deepseek-v4.1-flash` 对齐至实测在役的 `deepseek-v4.1-flash-1017`。
+ */
+export const LOOMY_WIRE_MODEL_ALIASES: Readonly<Record<string, string>> = {
+  'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1017',
+  'deepseek-v4-1-flash': 'deepseek-v4.1-flash-1017',
+}
+
+/** 将请求模型名归一化为 Loomy 上游实际接受的 wire id。 */
+export function resolveLoomyWireModel(model: string): string {
+  const mapped = LOOMY_WIRE_MODEL_ALIASES[model.trim().toLowerCase()]
+  return mapped ?? model
+}
+
+/**
+ * 是否为可对话的在役 chat 模型（同时剔除已下线的 `qwen-image-3.0-pro` / `mimo-v2.5`）。
  *
  * ⚠️ 判据是 `type === 'chat'`。**不要**改用 `input_modalities` ——
  * 实测 5 个 chat 模型的输入模态含 `image`（能看图），那是输入多模态，
@@ -668,7 +690,8 @@ export function isLoomyChatModel(entry: unknown): boolean {
   if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) return false
   const record = entry as Record<string, unknown>
   const id = typeof record.id === 'string' ? record.id.trim() : ''
-  return id.length > 0 && record.type === 'chat'
+  if (id.length === 0 || LOOMY_RETIRED_MODEL_IDS.has(id.toLowerCase())) return false
+  return record.type === 'chat'
 }
 
 /** 把 `capabilities.input_modalities` 读成小写字符串数组。 */
@@ -728,9 +751,13 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
   for (const item of list) {
     if (!isLoomyChatModel(item)) continue
     const entry = item as Record<string, unknown>
-    const id = String(entry.id)
+    const id = resolveLoomyWireModel(String(entry.id))
+    if (LOOMY_RETIRED_MODEL_IDS.has(id.toLowerCase())) continue
     const rawName = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id
     const contextWindow = Number(entry.context_length)
+    const { rate } = splitLoomyRate(rawName)
+    const parsedFactor = rate.length > 0 ? Number(rate.replace(/^[x×]/i, '')) : Number.NaN
+    const priceFactor = Number.isFinite(parsedFactor) && parsedFactor >= 0 ? parsedFactor : undefined
     models.push({
       id,
       name: loomyDisplayName(rawName),
@@ -739,9 +766,9 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
       // 编造数值会让客户端算出错误的预算。
       maxOutput: 0,
       supportsImage: readInputModalities(entry).includes('image'),
-      // ⚠️ 恒 false：Loomy 没有「免费模型」概念，只有**倍率**
-      //（`GLM 5.3 Flash · x0.8` 是便宜，不是免费）。编造 isFree 会误导面板。
-      isFree: false,
+      // 仅当上游显式标 x0 时视为免费，其余保留真实倍率（如 x0.8 是低倍率而非免费）。
+      isFree: priceFactor === 0,
+      ...(priceFactor !== undefined ? { priceFactor } : {}),
     })
   }
   return models
@@ -789,7 +816,8 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
  * 很容易产生它们。这是 OpenAI 规范层面的合法性修复，与供应商无关。
  */
 export function prepareLoomyBody(body: Record<string, unknown>, model: string): string {
-  const out: Record<string, unknown> = { ...body, model, stream: true }
+  const wireModel = resolveLoomyWireModel(model)
+  const out: Record<string, unknown> = { ...body, model: wireModel, stream: true }
   if (Array.isArray(out.messages)) {
     out.messages = cleanupToolPairing(out.messages)
   }

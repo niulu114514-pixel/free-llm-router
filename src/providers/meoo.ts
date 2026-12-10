@@ -67,7 +67,10 @@ export const MEOO_DEFAULT_MODEL = 'qwen3.6-plus'
 export const MEOO_DAILY_GRANT_AMOUNT = 2000
 
 /**
- * Meoo 官方支持的核心模型列表。
+ * Meoo 兼容网关实测可用的核心模型列表。
+ *
+ * ⚠️ 已剔除上游兼容网关明确拒绝的 `kimi-k2.5`、`glm-5`、`MiniMax-M2.5`，
+ * 仅保留实测可正常响应的模型，避免误导面板与聚合路由。
  */
 export const MEOO_MODELS: readonly ProviderModel[] = [
   {
@@ -81,30 +84,6 @@ export const MEOO_MODELS: readonly ProviderModel[] = [
   {
     id: 'deepseek-v3.2',
     name: 'DeepSeek V3.2',
-    contextWindow: 131_072,
-    maxOutput: 8192,
-    supportsImage: false,
-    isFree: true,
-  },
-  {
-    id: 'kimi-k2.5',
-    name: 'Kimi K2.5',
-    contextWindow: 131_072,
-    maxOutput: 8192,
-    supportsImage: false,
-    isFree: true,
-  },
-  {
-    id: 'glm-5',
-    name: 'GLM-5',
-    contextWindow: 131_072,
-    maxOutput: 8192,
-    supportsImage: false,
-    isFree: true,
-  },
-  {
-    id: 'MiniMax-M2.5',
-    name: 'MiniMax M2.5',
     contextWindow: 131_072,
     maxOutput: 8192,
     supportsImage: false,
@@ -375,6 +354,15 @@ export function parseCredential(input: unknown): ProviderCredential {
     extras['edition'] = source['edition'].trim()
   }
 
+  // 规整可选的网页 Cookie（仅当凭据含网页 cookie 时才允许调 /api/mc/entitlement/init）
+  const cookieCandidates = [source['cookie'], source['cookies'], source['MEOO_COOKIE'], source['meoo_cookie']]
+  for (const cand of cookieCandidates) {
+    if (typeof cand === 'string' && cand.trim().length > 0) {
+      extras['cookie'] = cand.trim()
+      break
+    }
+  }
+
   const credentialType = typeof source['credentialType'] === 'string' && source['credentialType'].trim()
     ? source['credentialType'].trim()
     : (source['apiKey'] || source['api_key'] || source['MEOO_PROJECT_API_KEY'] || token.startsWith('meoo_ak_') || token.startsWith('sk-')
@@ -536,21 +524,160 @@ export async function balance(
   }
 }
 
+/** 获取当前北京自然日键（YYYY-MM-DD），用于检查今日 `DAILY_LOGIN` 记录。 */
+function meooTodayDateKey(nowMs = Date.now()): string {
+  const shifted = new Date(nowMs + 8 * 3600_000)
+  const y = shifted.getUTCFullYear()
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(shifted.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+/** 从 `/open/v1/cli-compat/account/points` 只读响应中提取今日 `DAILY_LOGIN` 签到状态。 */
+function inspectMeooDailyLoginFromPoints(
+  json: Record<string, unknown>,
+  nowMs = Date.now(),
+): { grantedToday: boolean; amount: number } {
+  const data = (json['data'] && typeof json['data'] === 'object' ? json['data'] : json) as Record<string, unknown>
+  const account = (data['account'] && typeof data['account'] === 'object' ? data['account'] : data) as Record<string, unknown>
+
+  if (
+    data['dailyLoginGranted'] === true
+    || account['dailyLoginGranted'] === true
+    || data['daily_login_granted'] === true
+    || account['daily_login_granted'] === true
+  ) {
+    const rawAmt = data['dailyLoginGrantAmount'] ?? account['dailyLoginGrantAmount']
+    const amount = typeof rawAmt === 'number' && Number.isFinite(rawAmt) && rawAmt > 0
+      ? rawAmt
+      : MEOO_DAILY_GRANT_AMOUNT
+    return { grantedToday: true, amount }
+  }
+
+  const todayKey = meooTodayDateKey(nowMs)
+  const listCandidates = [
+    data['records'],
+    data['transactions'],
+    data['recentTransactions'],
+    data['pointRecords'],
+    data['ledger'],
+    data['items'],
+    account['records'],
+    account['transactions'],
+    account['recentTransactions'],
+  ]
+  for (const list of listCandidates) {
+    if (!Array.isArray(list)) continue
+    for (const rawItem of list) {
+      if (typeof rawItem !== 'object' || rawItem === null || Array.isArray(rawItem)) continue
+      const item = rawItem as Record<string, unknown>
+      const typeVal = String(
+        item['type'] ?? item['bizType'] ?? item['biz_type'] ?? item['source'] ?? item['eventType'] ?? item['reason'] ?? '',
+      ).toUpperCase()
+      if (!typeVal.includes('DAILY_LOGIN')) continue
+
+      const rawTime = item['createdAt'] ?? item['created_at'] ?? item['createTime'] ?? item['time'] ?? item['date']
+      if (rawTime !== undefined && rawTime !== null && rawTime !== '') {
+        let tsMs: number | undefined
+        if (typeof rawTime === 'number' && Number.isFinite(rawTime) && rawTime > 0) {
+          tsMs = rawTime < 1e12 ? rawTime * 1000 : rawTime
+        } else if (typeof rawTime === 'string') {
+          const trimmed = rawTime.trim()
+          if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+            if (trimmed !== todayKey) continue
+          } else {
+            const parsed = Date.parse(trimmed)
+            if (Number.isFinite(parsed) && parsed > 0) tsMs = parsed
+          }
+        }
+        if (tsMs !== undefined && meooTodayDateKey(tsMs) !== todayKey) continue
+      }
+
+      const rawAmt = item['amount'] ?? item['points'] ?? item['delta'] ?? item['change']
+      const amtNum = typeof rawAmt === 'number' ? rawAmt : Number(rawAmt)
+      return {
+        grantedToday: true,
+        amount: Number.isFinite(amtNum) && amtNum > 0 ? amtNum : MEOO_DAILY_GRANT_AMOUNT,
+      }
+    }
+  }
+
+  return { grantedToday: false, amount: 0 }
+}
+
 /**
- * 执行每日登录签到。
- * 调用 GET https://meoo.com/api/mc/entitlement/init
+ * 执行每日登录签到（或纯 AK 模式下只读检查 `DAILY_LOGIN` 状态）。
+ *
+ * ⚠️ 上游 `/api/mc/entitlement/init` 是网页会话端点，纯 API Key 访问会恒报
+ * `403 API_KEY_ROUTE_FORBIDDEN`。因此：
+ * - 凭据携带网页 `cookie` 时：带 `Cookie` 头调用 `GET /api/mc/entitlement/init` 触发每日签到；
+ * - 纯 AK（无 `cookie`）时：走只读 `GET /open/v1/cli-compat/account/points` 检查 `DAILY_LOGIN` 状态，
+ *   避免触发 403 误报。
  */
 export async function checkin(
   credential: ProviderCredential,
   signal: AbortSignal,
 ): Promise<CheckinResult> {
-  const headers: Record<string, string> = {
+  const cookie = (credential.extras['cookie'] ?? '').trim()
+  const baseHeaders: Record<string, string> = {
     'Authorization': `Bearer ${credential.accessToken}`,
     'X-Meoo-Client': 'cli',
     'Accept': 'application/json',
   }
   if (credential.extras['projectUrlId']) {
-    headers['OneDay-App-Id'] = credential.extras['projectUrlId']
+    baseHeaders['OneDay-App-Id'] = credential.extras['projectUrlId']
+  }
+
+  // 分支 1：无网页 Cookie（纯 AK / CLI Token）→ 改走只读 /open/v1/cli-compat/account/points 核对 DAILY_LOGIN 状态
+  if (cookie.length === 0) {
+    let res: Response
+    try {
+      res = await fetch(MEOO_POINTS_URL, {
+        method: 'GET',
+        headers: baseHeaders,
+        signal,
+      })
+    } catch (error) {
+      if (signal.aborted) {
+        throw new ProviderError({ provider: MEOO_PROVIDER_ID, message: '请求已被客户端取消' })
+      }
+      throw new ProviderError({
+        provider: MEOO_PROVIDER_ID,
+        message: `Meoo 每日签到状态查询网络异常：${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+      })
+    }
+
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      throw new ProviderError({
+        provider: MEOO_PROVIDER_ID,
+        httpStatus: res.status,
+        message: `Meoo 每日签到状态查询失败（http=${res.status}）：${detailOf(text)}`,
+        retryable: res.status === 429 || res.status === 502 || res.status === 503,
+      })
+    }
+
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>
+    const status = inspectMeooDailyLoginFromPoints(json)
+    if (status.grantedToday) {
+      return {
+        alreadyDone: true,
+        gained: 0,
+        detail: `今日 DAILY_LOGIN（+${status.amount} 积分）已到账（纯 AK 模式通过 points 只读核对）`,
+      }
+    }
+    return {
+      alreadyDone: false,
+      gained: 0,
+      detail: '纯 API Key 凭据仅支持只读查询 points 中的 DAILY_LOGIN 状态（今日尚未入账）；如需主动触发签到请补充网页 cookie',
+    }
+  }
+
+  // 分支 2：凭据含网页 Cookie → 调用 /api/mc/entitlement/init 触发每日 2000 积分签到
+  const headers: Record<string, string> = {
+    ...baseHeaders,
+    Cookie: cookie,
   }
 
   let res: Response

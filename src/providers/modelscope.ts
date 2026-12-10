@@ -23,6 +23,8 @@ import type {
 
 export const MODELSCOPE_PROVIDER_ID = 'modelscope'
 export const MODELSCOPE_BASE_URL = 'https://api-inference.modelscope.cn/v1'
+/** 魔搭国际站推理端点（`region === 'intl'` 时自动切换）。 */
+export const MODELSCOPE_INTL_BASE_URL = 'https://api-inference.modelscope.ai/v1'
 export const MODELSCOPE_BALANCE_URL = 'https://www.modelscope.cn/openapi/v1/magicubes/balance'
 export const MODELSCOPE_REQUEST_TIMEOUT_MS = 120_000
 export const MODELSCOPE_META_TIMEOUT_MS = 25_000
@@ -34,14 +36,21 @@ export const MODELSCOPE_DEFAULT_MODEL = 'deepseek-ai/DeepSeek-V4.1-Flash-1017'
 export const MODELSCOPE_BARE_TOKEN_PATTERN = /^(?:modelscope:)?ms-[A-Za-z0-9_-]{16,}$/
 
 const EXTRA_BASE_URL = 'baseUrl'
+const EXTRA_REGION = 'region'
 
 /**
- * 魔搭 `/v1/models` 仍会返回、但推理端实际已下线的僵尸模型 ID（小写比对）。
+ * 魔搭 `/v1/models` 仍会返回、但推理端实际已下线/不可用的全部 8 条实测僵尸模型 ID（小写比对）。
  * 必须过滤，保留带日期后缀的在役版本（如 `-1017` / `-0813`），防止聚合路由误挑死模型。
  */
 export const MODELSCOPE_RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
-  'deepseek-ai/deepseek-v4.1-flash',
+  'deepseek-ai/deepseek-v4-flash-0731',
   'deepseek-ai/deepseek-v4-pro',
+  'deepseek-ai/deepseek-v4.1-flash',
+  'minimax/minimax-m3',
+  'moonshotai/kimi-k3.1-pro',
+  'stepfun-ai/step-3.5-flash',
+  'stepfun-ai/step-3.7-flash',
+  'stepfun-ai/step-5-preview',
 ])
 
 /**
@@ -219,7 +228,7 @@ export function looksLikeModelscopeCredential(input: Record<string, unknown>): b
     readString(source, ['baseUrl', 'base_url', 'endpoint', 'domain']) ??
     readString(input, ['baseUrl', 'base_url', 'endpoint', 'domain']) ??
     ''
-  if (domainHint.toLowerCase().includes('modelscope.cn')) {
+  if (domainHint.toLowerCase().includes('modelscope.cn') || domainHint.toLowerCase().includes('modelscope.ai')) {
     return (
       readString(source, ['accessToken', 'access_token', 'apiKey', 'api_key', 'token', 'key']) !== undefined
     )
@@ -297,6 +306,10 @@ export function parseCredential(input: unknown): ProviderCredential {
       readString(source, ['baseUrl', 'base_url', 'endpoint']) ??
       readString(root, ['baseUrl', 'base_url', 'endpoint'])
     const baseUrl = rawBaseUrl !== undefined ? rawBaseUrl.replace(/\/+$/, '') : ''
+    const rawRegion =
+      readString(source, ['region', 'site']) ??
+      readString(root, ['region', 'site'])
+    const region = rawRegion !== undefined ? rawRegion.trim().toLowerCase() : ''
     const customUid =
       readString(source, ['uid', 'user_id', 'userId', 'id']) ??
       readString(root, ['uid', 'user_id', 'userId', 'id']) ??
@@ -316,6 +329,7 @@ export function parseCredential(input: unknown): ProviderCredential {
       nickname,
       extras: {
         ...(baseUrl !== '' ? { [EXTRA_BASE_URL]: baseUrl } : {}),
+        ...(region !== '' ? { [EXTRA_REGION]: region } : {}),
       },
     }
   }
@@ -326,12 +340,23 @@ export function parseCredential(input: unknown): ProviderCredential {
   })
 }
 
-function modelscopeBaseUrl(credential: ProviderCredential): string {
+/**
+ * 解析 ModelScope 实际推理基址：自定义 `baseUrl` 优先，其次 `region === 'intl'` 切国际站 `api-inference.modelscope.ai/v1`。
+ */
+export function resolveModelscopeBaseUrl(credential: ProviderCredential): string {
   const custom = credential.extras[EXTRA_BASE_URL]
   if (typeof custom === 'string' && custom.trim() !== '') {
     return custom.trim().replace(/\/+$/, '')
   }
+  const region = (credential.extras[EXTRA_REGION] ?? '').trim().toLowerCase()
+  if (region === 'intl') {
+    return MODELSCOPE_INTL_BASE_URL
+  }
   return MODELSCOPE_BASE_URL
+}
+
+function modelscopeBaseUrl(credential: ProviderCredential): string {
+  return resolveModelscopeBaseUrl(credential)
 }
 
 function stripModelscopePrefix(rawModel: string): string {

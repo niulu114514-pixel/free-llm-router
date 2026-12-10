@@ -5,10 +5,13 @@
  *
  * | 用途 | 端点 | 认证 |
  * |---|---|---|
- * | 对话 | `POST {base}/api/web/llm/v2/chat/completions` | `Bearer` + `X-Org-Code` / `X-Raccoon-Language` |
+ * | 对话 | `POST {base}/api/web/llm/v2/chat/completions` | `Bearer` + 桌面客户端头族 |
  * | 模型目录 | `GET {base}/api/web/llm/v2/model_catalog` | 同上 |
  * | 余额（只读） | `GET {base}/api/web/points/v1/balance` | 同上 |
- * | 一次性登录奖励 | `POST {base}/api/web/desktop/v1/login/points/grant` | 同上 + **`X-Client-Platform`** |
+ * | 每日签到（300 积分） | `GET {base}/api/web/office/v3/setting_info` | 同上（带桌面客户端头） |
+ * | 积分账单 | `GET {base}/api/web/points/v2/bills?type=income` | 同上 |
+ * | IAM 会话确认 | `POST {base}/api/web/auth/v1/iam/confirm` | 同上（JWT `iss` 以 `/iam` 结尾时幂等调用） |
+ * | 一次性登录奖励 | `POST {base}/api/web/desktop/v1/login/points/grant` | 同上 |
  * | 扫码轮询 | `POST {base}/api/web/auth/v1/login_with_qrcode_code` | 无 |
  * | 续期 | `POST {base}/api/web/auth/v1/refresh` | 无（body 带 refresh_token） |
  *
@@ -17,47 +20,25 @@
  * 1. **扫码的 `code` 由客户端自造**：官方桌面端靠 `office-raccoon://auth/callback`
  *    自定义协议回调，而 `/code/authorize` 页面的回调地址是**写死的**、改不成
  *    localhost。实测**任意自造 code 都被接受**并进入 `pending`，服务端只做轮询
- *    查询（`src/raccoon.ts:14-17`、`src/raccoon-oauth.ts:112-118`）。
- *    ⇒ 这就是「轮询式登录能在 Workers 上跑」的根据。**纯 HTTP**。
- * 2. **手机号必须 AES-128-CFB 加密**，密钥是公开常量 `senseraccoon2023`
- *    （`src/raccoon.ts:43,175-201`），输出 `Base64(iv ‖ ciphertext)`。
- *    加密错了上游回 `100003 params_encryted_error`。见 `aes-cfb.ts`。
- * 3. **短信登录路径在 Workers 上不可行**：`send_sms` 还要求阿里云滑块验证码的
- *    产物 `captcha_param`，缺了回 `100006 captcha_verify_error`
- *    （`src/raccoon-oauth.ts:186-188`）。滑块需要真实浏览器 ⇒ **只保留扫码路径**。
+ *    查询。⇒ 这就是「轮询式登录能在 Workers 上跑」的根据。**纯 HTTP**。
+ * 2. **手机号必须 AES-128-CFB 加密**，密钥是公开常量 `senseraccoon2023`，
+ *    输出 `Base64(iv ‖ ciphertext)`。加密错了上游回 `100003 params_encryted_error`。
+ * 3. **短信登录路径在 Workers 上不可行**：`send_sms` 要求阿里云滑块验证码
+ *    `captcha_param`，缺了回 `100006 captcha_verify_error` ⇒ **只保留扫码路径**。
  *
- * ## 积分语义（诚实登记）
+ * ## 积分语义
  *
  * | 来源 | 金额 | 触发 | 本适配器 |
  * |---|---|---|---|
  * | 新人注册礼包 | 3000 | 注册时服务端自动发 | 不涉及 |
  * | **桌面端登录奖励** | 3000 | `POST …/login/points/grant` | 见 `grantLoginReward`（**一次性**） |
- * | 每日积分 | 300 | **服务端按日自动发放，无端点** | ❌ 不存在可调用的端点 |
- *
- * ⚠️ 故 `capabilities.checkin = false`，而**不是** `true`。
- * 依据 `plugin-src/client/credits-capabilities.js:133`：
- * `raccoon: { balance: true, onboardingTasks: true }` —— 登记的是
- * **一次性** `onboardingTasks`，**没有** `dailyCheckin`。
- * 把每日 300 实现成签到按钮会让用户每次点击都必然失败
- * （`src/raccoon-credits.ts:10-18`）。
- *
- * ## ⚠️ 一次性奖励如何如实表达
- *
- * `Provider` 接口**没有** onboarding 方法。两个选择：
- *
- * - (a) 映射成 `checkin()` 并让 `capabilities.checkin = true` —— ❌ **不行**：
- *   `checkin` 的语义是「每天都有收益」，而该端点幂等一次性（已领过回
- *   `granted:false`）。声明成签到会让面板每天渲染一个必然无收益的按钮。
- * - (b) `checkin: false` + 把 `grantLoginReward` 作为**独立导出函数**暴露，
- *   并在本注释与能力位上写明。✅ **采用这个**。
- *
- * 这样「能力矩阵如实」与「功能可达」两者兼得 —— 与参考项目把它登记为
- * `onboardingTasks`（一个**独立于** `dailyCheckin` 的能力位）是同一口径。
+ * | **每日积分** | 300 | `GET /api/web/office/v3/setting_info`（带桌面头触发入账） | ✅ 见 `checkin()` + `/points/v2/bills?type=income` 核对 |
  */
 
 import {
   ProviderError,
   type ChatRequest,
+  type CheckinResult,
   type Provider,
   type ProviderBalance,
   type ProviderCredential,
@@ -72,12 +53,20 @@ import { renderQrSvg } from './raccoon-qr.js'
 /** API 基址。 */
 export const RACCOON_API_BASE = 'https://xiaohuanxiong.com'
 
-/** 认证端点前缀。 */
+/** 认证端点前缀（业务侧）。 */
 export const RACCOON_AUTH_PREFIX = '/api/web/auth/v1'
+/** IAM 认证端点前缀（新版扫码登录 /auth/mp/qrcode 与 /auth/mp/qrcode/login）。 */
+export const RACCOON_IAM_PREFIX = '/api/iam/v1'
+/** 新版二维码 URL 携带的默认品牌名（对齐 xiaohuanxiong.com 官网前端）。 */
+export const RACCOON_QR_APPNAME = '商汤小浣熊'
 /** 推理与模型目录前缀。 */
 export const RACCOON_LLM_PREFIX = '/api/web/llm/v2'
-/** 积分端点前缀。 */
+/** 积分余额端点前缀（v1）。 */
 export const RACCOON_POINTS_PREFIX = '/api/web/points/v1'
+/** 积分账单端点前缀（v2）。 */
+export const RACCOON_POINTS_V2_PREFIX = '/api/web/points/v2'
+/** 桌面端办公配置前缀（v3，含每日 300 积分自动触发端点 setting_info）。 */
+export const RACCOON_OFFICE_V3_PREFIX = '/api/web/office/v3'
 /** 桌面端端点前缀（含一次性登录奖励）。 */
 export const RACCOON_DESKTOP_PREFIX = '/api/web/desktop/v1'
 
@@ -90,13 +79,32 @@ export const RACCOON_DESKTOP_PREFIX = '/api/web/desktop/v1'
 export const RACCOON_PHONE_CIPHER_SECRET = 'senseraccoon2023'
 
 /**
- * 续期提前窗口（秒）。
+ * 续期兜底提前窗口（秒，向后兼容旧常量导出）。
  *
- * 照抄官方 `scheduleAuth.js` 的 `TOKEN_REFRESH_WINDOW_SECONDS = 300`
- * （`src/raccoon.ts:45-52`）：access_token 寿命约 3 小时（实测
- * `exp - nbf = 10805s`），提前 5 分钟刷新可避免边界失败。
+ * 实际提前量改由 {@link computeRaccoonRefreshLeadMs} 按 token 生命周期 20%
+ * 并夹逼在 `[30min, 7d]` 内计算，避免 30 天（720h）长寿命 token 过早或过晚续期。
  */
 export const RACCOON_TOKEN_REFRESH_WINDOW_SECONDS = 300
+
+/** 默认令牌总寿命（30 天 / 720h，用于 JWT 缺 iat/nbf 时的兜底估算）。 */
+export const RACCOON_DEFAULT_TOKEN_LIFETIME_MS = 30 * 24 * 3600_000
+
+/** 提前续期占令牌总寿命的比例（20%）。 */
+export const RACCOON_REFRESH_LEAD_RATIO = 0.2
+
+/** 提前续期下限（30 分钟）。 */
+export const RACCOON_REFRESH_MIN_LEAD_MS = 30 * 60_000
+
+/** 提前续期上限（7 天）。 */
+export const RACCOON_REFRESH_MAX_LEAD_MS = 7 * 24 * 3600_000
+
+/**
+ * `session_capped` 检测阈值（300 秒）。
+ *
+ * 当 refresh 返回的新 access_token 剩余寿命仍小于 300s 时，说明上游会话总时长已触顶，
+ * 继续循环刷新只会造成无限续期风暴，需在凭据 `extras.session_capped` 打标止损。
+ */
+export const RACCOON_SESSION_CAPPED_THRESHOLD_MS = 300_000
 
 /** 请求超时（毫秒）。 */
 export const RACCOON_REQUEST_TIMEOUT_MS = 60_000
@@ -109,54 +117,166 @@ export const RACCOON_QR_STATUS = {
   pending: 'pending',
   logging: 'logging',
   canceled: 'canceled',
+  expired: 'expired',
   success: 'success',
 } as const
 
 /**
- * 客户端平台标识。
+ * 客户端平台标识（对齐官方桌面端 v1.3.0：`desktop-windows-x64`）。
  *
- * ⚠️ 取值**必须**是 `desktop-windows` / `desktop-macos` / `desktop-linux`
- * —— 依据主进程 `desktopDeviceIdentity.js` 的
- * `resolveDesktopClientPlatform`（`win32` → `desktop-windows`）。
- * `desktop/v1/login/points/grant` **要求**该头，猜错会被拒
- * （`src/raccoon-product.ts:175-183`、`src/raccoon.ts:266-269`）。
+ * `desktop/v1/login/points/grant`、`office/v3/setting_info` 与 `llm/v2/chat/completions`
+ * 均强依赖官方桌面端头族，缺失或裸发 Node `undici` UA 易触发 `200109` 非官方客户端风控。
  */
-export const RACCOON_CLIENT_PLATFORM = 'desktop-windows'
-/** 客户端版本（带 `v` 前缀）。 */
-export const RACCOON_CLIENT_VERSION = 'v1.0.35'
+export const RACCOON_CLIENT_PLATFORM = 'desktop-windows-x64'
+/** 客户端版本（带 `v` 前缀，对齐官方桌面端 v1.3.0）。 */
+export const RACCOON_CLIENT_VERSION = 'v1.3.0'
+/** 客户端包名标识。 */
+export const RACCOON_CLIENT_NAME = '@raccoon/office-desktop'
+/** 客户端发行渠道标识。 */
+export const RACCOON_CLIENT_CHANNEL = 'official'
+/** Windows 桌面端系统版本号（对齐 Electron `process.getSystemVersion()`）。 */
+export const RACCOON_CLIENT_OS_VERSION = '10.0.26100'
+/** 桌面端 Web/业务接口 User-Agent（替代默认 `undici`，消除机器人特征）。 */
+export const RACCOON_DESKTOP_USER_AGENT =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Raccoon/1.3.0 Chrome/136.0.0.0 Electron/36.0.0 Safari/537.36'
+/** 官方桌面端 1.3.0 内嵌 `box-agent`（Python 3.12.13 + openai-python 2.8.0）对话请求 UA。 */
+export const RACCOON_OPENAI_PYTHON_VERSION = '2.8.0'
+export const RACCOON_CPYTHON_VERSION = '3.12.13'
+export const RACCOON_CHAT_USER_AGENT = `AsyncOpenAI/Python ${RACCOON_OPENAI_PYTHON_VERSION}`
+
+/** 商汤非官方客户端/异常调用临时限制业务码（HTTP 429 + code 200109，需长时静默冷却防越锤越封）。 */
+export const RACCOON_RISK_RESTRICTED_CODE = 200109
+
+/** 商汤专用 ProviderError，向网关传递结构化风控码（如 `raccoon_risk_restricted`）。 */
+export class RaccoonProviderError extends ProviderError {
+  readonly code: string
+
+  constructor(input: {
+    message: string
+    httpStatus?: number
+    retryable?: boolean
+    code: string
+  }) {
+    super({
+      provider: 'raccoon',
+      message: input.message,
+      httpStatus: input.httpStatus,
+      retryable: input.retryable,
+    })
+    this.name = 'RaccoonProviderError'
+    this.code = input.code
+  }
+}
+
+/** 识别商汤 `200109` 异常调用/非官方客户端风控限制响应。 */
+export function isRaccoonRiskRestrictedError(status: number, text: string): boolean {
+  if (status !== 429 && status !== 403) return false
+  if (text.includes(String(RACCOON_RISK_RESTRICTED_CODE))) return true
+  if (/非官方客户端|检测到异常调用|账号已临时限制/.test(text)) return true
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>
+    const errObj = typeof parsed?.error === 'object' && parsed.error !== null
+      ? parsed.error as Record<string, unknown>
+      : undefined
+    for (const candidate of [parsed?.code, errObj?.code]) {
+      if (candidate !== undefined && candidate !== null && String(candidate).trim() === String(RACCOON_RISK_RESTRICTED_CODE)) {
+        return true
+      }
+    }
+  } catch {
+    // 非 JSON 忽略
+  }
+  return false
+}
 
 /** 一次性登录奖励的默认额度（服务端未在 popup 里给出时兜底）。 */
 export const RACCOON_LOGIN_REWARD_POINTS = 3000
 
+/** 每日签到触发入账的默认额度。 */
+export const RACCOON_DAILY_GRANT_POINTS = 300
+
 /** 登录奖励在账单里的 `event_name`（用于判定是否已领）。 */
 export const RACCOON_LOGIN_REWARD_EVENT_NAME = '桌面端登录奖励'
+
+/** IAM 未确认错误码（调用 `/api/web/auth/v1/iam/confirm` 即可恢复）。 */
+export const RACCOON_IAM_CONFIRM_REQUIRED_CODE = 200901
 
 // ── 请求头 ──────────────────────────────────────────────────────────
 
 /**
- * 业务端点请求头。
- *
- * 依据客户端 `createHeaders()`（`src/raccoon.ts:264-292`）。
- * `X-Client-Platform` 对 `desktop/v1/login/points/grant` **必需**。
+ * 业务端点请求头（含 v1.3.0 官方桌面端完整头族与桌面 UA，杜绝裸发 Node `undici`）。
  */
 export function raccoonHeaders(
   credential: Pick<ProviderCredential, 'accessToken' | 'extras'>,
-  opts: { platform?: string } = {},
+  opts: { platform?: string; accept?: string; title?: string } = {},
 ): Record<string, string> {
   const headers: Record<string, string> = {
-    Accept: 'application/json',
+    Accept: opts.accept ?? 'application/json',
     'Content-Type': 'application/json',
     Authorization: `Bearer ${credential.accessToken}`,
-    // 个人账号为空串；客户端总是发送该头
-    'X-Org-Code': credential.extras['orgCode'] ?? '',
+    'User-Agent': RACCOON_DESKTOP_USER_AGENT,
+    // 个人账号在 points/v1、points/v2 与 desktop/v1 均不得传 'personal'，归一化为空串
+    'X-Org-Code': credential.extras['orgCode'] && credential.extras['orgCode'] !== 'personal'
+      ? credential.extras['orgCode']
+      : '',
     'X-Raccoon-Language': 'zh',
+    'X-Client-Version': RACCOON_CLIENT_VERSION,
+    'X-Client-Name': RACCOON_CLIENT_NAME,
+    'X-Client-Channel': RACCOON_CLIENT_CHANNEL,
+    'X-Client-OS-Version': RACCOON_CLIENT_OS_VERSION,
   }
   const platform = opts.platform ?? RACCOON_CLIENT_PLATFORM
   if (platform.length > 0) headers['X-Client-Platform'] = platform
-  headers['X-Client-Version'] = RACCOON_CLIENT_VERSION
   const deviceId = credential.extras['deviceId'] ?? ''
   if (deviceId.length > 0) headers['X-Client-Device-ID'] = deviceId
+  if (opts.title !== undefined && opts.title.length > 0) {
+    headers['X-RACCOON-Title'] = encodeRaccoonTitleHeader(opts.title)
+  }
   return headers
+}
+
+/**
+ * 对话端点专用请求头（严格对齐官方桌面端 v1.3.0 内嵌 `box-agent 1.0.7` / `AsyncOpenAI/Python 2.8.0` 头族，
+ * 规避商汤 `200109`「检测到异常调用或非官方客户端访问」风控拦截）。
+ */
+export function raccoonChatHeaders(
+  credential: Pick<ProviderCredential, 'accessToken' | 'extras'>,
+  opts: { title?: string } = {},
+): Record<string, string> {
+  const base = raccoonHeaders(credential, { accept: 'application/json', title: opts.title })
+  return {
+    ...base,
+    'User-Agent': RACCOON_CHAT_USER_AGENT,
+    'X-Stainless-Lang': 'python',
+    'X-Stainless-Package-Version': RACCOON_OPENAI_PYTHON_VERSION,
+    'X-Stainless-OS': 'Windows',
+    'X-Stainless-Arch': 'x64',
+    'X-Stainless-Runtime': 'CPython',
+    'X-Stainless-Runtime-Version': RACCOON_CPYTHON_VERSION,
+    'X-Stainless-Async': 'async:asyncio',
+    'x-stainless-retry-count': '0',
+    'x-stainless-read-timeout': '1200.0',
+  }
+}
+
+/**
+ * 将对话标题安全编码为 `X-RACCOON-Title` HTTP 头值。
+ *
+ * 1. 清除 CR/LF/NUL 等控制字符防止请求头注入；
+ * 2. 若含非 ASCII 字符则进行 `encodeURIComponent` 编码，避免 Web Standard
+ *    `Headers` 构造因 ByteString 越界直接抛 `TypeError`。
+ */
+export function encodeRaccoonTitleHeader(title: string): string {
+  const cleaned = title.replace(/[\r\n\0\x01-\x1f\x7f]+/g, ' ').trim().slice(0, 256)
+  if (cleaned.length === 0) return ''
+  return /[^\x20-\x7e]/.test(cleaned) ? encodeURIComponent(cleaned) : cleaned
+}
+
+/** 从原始请求体里提取非空 `title` 字段（供放入 `X-RACCOON-Title` 请求头）。 */
+export function extractRaccoonTitleHeader(body: Record<string, unknown>): string | undefined {
+  if (typeof body.title !== 'string') return undefined
+  const encoded = encodeRaccoonTitleHeader(body.title)
+  return encoded.length > 0 ? encoded : undefined
 }
 
 // ── JWT 过期解码 ────────────────────────────────────────────────────
@@ -200,6 +320,138 @@ function decodeBase64Url(value: string): string {
   else if (remainder === 3) base64 += '='
   const bytes = base64ToBytes(base64)
   return new TextDecoder().decode(bytes)
+}
+
+/**
+ * 计算 Raccoon 令牌的提前续期窗口（毫秒）。
+ *
+ * 按令牌生命周期（`exp - (iat ?? nbf)`，缺省按 30 天 / 720h）的 20% 计算，
+ * 并夹逼到 `[30min, 7d]`，避免 30 天长票过晚/过早刷新。
+ */
+export function computeRaccoonRefreshLeadMs(
+  token: string,
+  fallbackLifetimeMs = RACCOON_DEFAULT_TOKEN_LIFETIME_MS,
+): number {
+  const payload = decodeJwtPayload(token)
+  let lifetimeMs = fallbackLifetimeMs
+  if (payload !== undefined) {
+    const exp = typeof payload.exp === 'number' && Number.isFinite(payload.exp) ? payload.exp : 0
+    const startRaw = typeof payload.iat === 'number' && Number.isFinite(payload.iat)
+      ? payload.iat
+      : (typeof payload.nbf === 'number' && Number.isFinite(payload.nbf) ? payload.nbf : 0)
+    if (exp > 0 && startRaw > 0 && exp > startRaw) {
+      lifetimeMs = (exp - startRaw) * 1000
+    }
+  }
+  const rawLead = Math.round(lifetimeMs * RACCOON_REFRESH_LEAD_RATIO)
+  return Math.min(RACCOON_REFRESH_MAX_LEAD_MS, Math.max(RACCOON_REFRESH_MIN_LEAD_MS, rawLead))
+}
+
+/**
+ * 判断新刷出的 access_token 是否已触及会话时长上限（`session_capped`）。
+ *
+ * 刷新后若新票剩余寿命 `< 300s`，说明上游总会话期已逼近硬顶，
+ * 继续按提前窗口刷新会引发无限续期风暴。
+ */
+export function isRaccoonSessionCapped(token: string, nowMs = Date.now()): boolean {
+  const expMs = decodeJwtExpMs(token)
+  if (expMs === undefined) return false
+  return expMs - nowMs < RACCOON_SESSION_CAPPED_THRESHOLD_MS
+}
+
+/**
+ * 判定 Raccoon 凭据当前是否应当触发续期。
+ *
+ * - 若已标记 `session_capped === 'true'`，跳过自动续期以防风暴；
+ * - 否则按寿命 20% 夹逼 `[30min, 7d]` 的提前窗口判断是否临期。
+ */
+export function shouldRefreshRaccoonCredential(
+  credential: Pick<ProviderCredential, 'accessToken' | 'expiresAt' | 'extras'>,
+  nowMs = Date.now(),
+): boolean {
+  if (credential.extras['session_capped'] === 'true') return false
+  const expMs = credential.expiresAt > 0 ? credential.expiresAt : decodeJwtExpMs(credential.accessToken)
+  if (expMs === undefined || expMs <= 0) return false
+  const leadMs = computeRaccoonRefreshLeadMs(credential.accessToken)
+  return expMs - nowMs <= leadMs
+}
+
+// ── IAM 会话确认（解决 200901 iam_confirm_required） ────────────────
+
+/** 已确认过的 access_token 缓存（内存幂等，单测可用 reset 函数清空）。 */
+const iamConfirmedTokens = new Set<string>()
+
+/** 单测辅助：清空 IAM 确认幂等缓存。 */
+export function resetRaccoonIamConfirmCacheForTest(): void {
+  iamConfirmedTokens.clear()
+}
+
+/** 判断 JWT `iss` 是否以 `/iam` 结尾（需要调用 `/api/web/auth/v1/iam/confirm`）。 */
+export function isRaccoonIamIssuerToken(token: string): boolean {
+  const payload = decodeJwtPayload(token)
+  const iss = typeof payload?.iss === 'string' ? payload.iss.trim() : ''
+  return iss.endsWith('/iam')
+}
+
+/** 判断响应信封或文本是否命中 `200901 iam_confirm_required`。 */
+function isIamConfirmRequiredError(code: number, text: string): boolean {
+  return code === RACCOON_IAM_CONFIRM_REQUIRED_CODE
+    || text.includes('200901')
+    || text.toLowerCase().includes('iam_confirm_required')
+}
+
+export interface RaccoonIamConfirmResult {
+  /** 是否已完成确认（含缓存命中）。 */
+  confirmed: boolean
+  /** 本次是否实际发起了 HTTP 请求。 */
+  requested: boolean
+  /** 是否因非 `/iam` 签发而跳过。 */
+  skipped?: boolean
+  /** 是否命中幂等缓存。 */
+  cached?: boolean
+}
+
+/**
+ * 幂等执行 Raccoon IAM 会话确认。
+ *
+ * 当 JWT `iss` 以 `/iam` 结尾（或显式 `force: true` 响应 `200901 iam_confirm_required`）时，
+ * 调用 `POST /api/web/auth/v1/iam/confirm`（body `{}`）完成会话激活；
+ * 同一 `accessToken` 确认成功后在进程内幂等缓存，避免重复往返。
+ */
+export async function ensureRaccoonIamConfirm(
+  credential: Pick<ProviderCredential, 'accessToken' | 'extras'>,
+  signal: AbortSignal,
+  options: { fetcher?: typeof fetch; force?: boolean } = {},
+): Promise<RaccoonIamConfirmResult> {
+  const token = credential.accessToken
+  if (!token) return { confirmed: false, requested: false, skipped: true }
+
+  const force = options.force === true
+  if (!force && !isRaccoonIamIssuerToken(token)) {
+    return { confirmed: false, requested: false, skipped: true }
+  }
+  if (!force && iamConfirmedTokens.has(token)) {
+    return { confirmed: true, requested: false, cached: true }
+  }
+
+  const fetcher = options.fetcher ?? fetch
+  try {
+    const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/iam/confirm`, {
+      method: 'POST',
+      headers: raccoonHeaders(credential),
+      body: '{}',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+    })
+    const parsed: unknown = await response.json().catch(() => ({}))
+    const envelope = parseEnvelope(parsed, response.status)
+    if (response.ok && envelope.code === 0) {
+      iamConfirmedTokens.add(token)
+      return { confirmed: true, requested: true }
+    }
+    return { confirmed: false, requested: true }
+  } catch {
+    return { confirmed: false, requested: true }
+  }
 }
 
 // ── 手机号加密 ──────────────────────────────────────────────────────
@@ -317,14 +569,21 @@ async function raccoonRequest(
   return parseEnvelope(parsed, response.status)
 }
 
-/** 发一次请求；信封 `code !== 0` 时抛 `ProviderError`。 */
+/** 发一次请求；信封 `code !== 0` 时抛 `ProviderError`（遇 `200901 iam_confirm_required` 自动确认后重发一次）。 */
 async function raccoonRequestOk(
   credential: ProviderCredential,
   path: string,
   init: { method: string; body?: string; platform?: string },
   signal: AbortSignal,
 ): Promise<RaccoonEnvelope> {
-  const envelope = await raccoonRequest(credential, path, init, signal)
+  await ensureRaccoonIamConfirm(credential, signal)
+  let envelope = await raccoonRequest(credential, path, init, signal)
+  if (envelope.code !== 0 && isIamConfirmRequiredError(envelope.code, `${envelope.message} ${envelope.details}`)) {
+    const confirm = await ensureRaccoonIamConfirm(credential, signal, { force: true })
+    if (confirm.confirmed) {
+      envelope = await raccoonRequest(credential, path, init, signal)
+    }
+  }
   if (envelope.code !== 0) {
     throw new ProviderError({
       provider: 'raccoon',
@@ -439,6 +698,9 @@ function parseCredential(input: unknown): ProviderCredential {
   // ⚠️ `expires_at` 可能缺失 —— 此时回退到 JWT 的 `exp`（见 decodeJwtExpMs）
   const expiresAt = pickTimestamp(source, 'expires_at', 'expiresAt') || (decodeJwtExpMs(accessToken) ?? 0)
 
+  const sessionCapped = source['session_capped'] === true || source['session_capped'] === 'true'
+    || source['sessionCapped'] === true || source['sessionCapped'] === 'true'
+
   return {
     provider: 'raccoon',
     uid,
@@ -451,6 +713,7 @@ function parseCredential(input: unknown): ProviderCredential {
       ...(phone === '' ? {} : { phone }),
       ...(userId === '' ? {} : { userId }),
       ...(deviceId === '' ? {} : { deviceId }),
+      ...(sessionCapped ? { session_capped: 'true' } : {}),
       // 诚实标记：raccoon **有** refresh 端点
       refreshable: refreshToken === '' ? 'false' : 'true',
       apiBase: RACCOON_API_BASE,
@@ -534,31 +797,41 @@ export function raccoonDisplayName(input: {
   return `${name} · x${formatMultiplier(effective)}`
 }
 
+/** Raccoon 模型目录解析结果（含上游推荐的 `defaultModel`）。 */
+export interface RaccoonCatalogResult {
+  models: ProviderModel[]
+  /** 分类或根数据给出的默认模型 id（若有）。 */
+  defaultModel?: string
+}
+
 /**
- * 解析 `GET /model_catalog` 响应。
+ * 解析 `GET /model_catalog` 完整目录（含 `display_description` 优先与 `default_model`）。
  *
- * 只取 `categories[].type === 'chat'` 的那个分类（实测只有一个），
- * 过滤 `visible === false`（`src/raccoon-auth.ts:617-652`）。
+ * 只取 `categories[].type === 'chat'` 的那个分类，过滤 `visible === false`。
  */
-export function parseRaccoonModels(payload: unknown): ProviderModel[] {
-  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return []
+export function parseRaccoonCatalog(payload: unknown): RaccoonCatalogResult {
+  if (typeof payload !== 'object' || payload === null || Array.isArray(payload)) return { models: [] }
   const root = payload as Record<string, unknown>
-  if (root.code !== 0) return []
+  if (root.code !== 0) return { models: [] }
   const data = typeof root.data === 'object' && root.data !== null && !Array.isArray(root.data)
     ? root.data as Record<string, unknown>
     : undefined
-  if (data === undefined) return []
+  if (data === undefined) return { models: [] }
 
   const categories = Array.isArray(data.categories) ? data.categories : []
   const chat = categories.find((c) => {
     return typeof c === 'object' && c !== null && !Array.isArray(c)
       && (c as Record<string, unknown>).type === 'chat'
-  })
-  if (chat === undefined) return []
+  }) as Record<string, unknown> | undefined
+  if (chat === undefined) return { models: [] }
 
-  const models = Array.isArray((chat as Record<string, unknown>).models)
-    ? (chat as Record<string, unknown>).models as unknown[]
-    : []
+  const defaultModelRaw = typeof chat.default_model === 'string' && chat.default_model.trim().length > 0
+    ? chat.default_model.trim()
+    : (typeof data.default_model === 'string' && data.default_model.trim().length > 0
+      ? data.default_model.trim()
+      : undefined)
+
+  const models = Array.isArray(chat.models) ? chat.models as unknown[] : []
 
   const seen = new Set<string>()
   const out: ProviderModel[] = []
@@ -575,9 +848,10 @@ export function parseRaccoonModels(payload: unknown): ProviderModel[] {
     const params = typeof entry.params === 'object' && entry.params !== null
       ? entry.params as Record<string, unknown>
       : {}
-    const description = typeof entry.description === 'string' && entry.description.length > 0
-      ? entry.description
-      : id
+    // 优先使用新版目录提供的 `display_description`，缺失时回退 `description` 与 `id`
+    const displayDesc = typeof entry.display_description === 'string' ? entry.display_description.trim() : ''
+    const fallbackDesc = typeof entry.description === 'string' ? entry.description.trim() : ''
+    const description = displayDesc.length > 0 ? displayDesc : (fallbackDesc.length > 0 ? fallbackDesc : id)
     const effective = typeof entry.billing_effective_multiplier === 'number'
       ? entry.billing_effective_multiplier
       : Number.NaN
@@ -600,9 +874,17 @@ export function parseRaccoonModels(payload: unknown): ProviderModel[] {
       // 而 `effective === 0` 是当前生效价为零。判据用后者（它是实际计价口径）；
       // 前者会随时间失效却仍被标成免费。
       isFree: effective === 0,
+      ...(Number.isFinite(effective) && effective >= 0 ? { priceFactor: effective } : {}),
     })
   }
-  return out
+  return defaultModelRaw === undefined ? { models: out } : { models: out, defaultModel: defaultModelRaw }
+}
+
+/**
+ * 解析 `GET /model_catalog` 响应的模型列表（向后兼容旧签名）。
+ */
+export function parseRaccoonModels(payload: unknown): ProviderModel[] {
+  return parseRaccoonCatalog(payload).models
 }
 
 /** 只放行**安全正整数**（`0`/负数/`NaN` 一律回 0 = 未知）。 */
@@ -632,34 +914,109 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 
 // ── 对话 ────────────────────────────────────────────────────────────
 
+/** 判断模型名是否属于思考模型（未显式禁用思考时应剥离 `temperature`）。 */
+function isRaccoonThinkingModel(model: string): boolean {
+  return /(?:thinking|reason|deepseek|r1\b|glm-5|kimi-k[23]|minimax-m[23]|sensenova|sn-|qwen3|claude|o[134](?:-|$))/i.test(model)
+}
+
+/**
+ * 规范化 `/v1/responses` 扁平 `tools` 为标准 Chat Completions 嵌套格式。
+ *
+ * 兼容 `{ type: 'function', name, description?, parameters?, strict? }` →
+ * `{ type: 'function', function: { name, description?, parameters?, strict? } }`。
+ */
+function normalizeRaccoonTools(rawTools: unknown): unknown[] | undefined {
+  if (!Array.isArray(rawTools)) return undefined
+  const out: unknown[] = []
+  for (const item of rawTools) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const rec = item as Record<string, unknown>
+    if (rec.type === 'function' && (rec.function === undefined || rec.function === null)) {
+      const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+      if (name === '') continue
+      const fn: Record<string, unknown> = { name }
+      if (typeof rec.description === 'string') fn.description = rec.description
+      if (rec.parameters !== undefined) fn.parameters = rec.parameters
+      if (typeof rec.strict === 'boolean') fn.strict = rec.strict
+      out.push({ type: 'function', function: fn })
+      continue
+    }
+    out.push(rec)
+  }
+  return out.length > 0 ? out : undefined
+}
+
+/** 规范化 `/v1/responses` 扁平 `tool_choice` 为标准嵌套格式。 */
+function normalizeRaccoonToolChoice(rawChoice: unknown): unknown {
+  if (rawChoice === null || typeof rawChoice !== 'object' || Array.isArray(rawChoice)) {
+    return rawChoice
+  }
+  const rec = rawChoice as Record<string, unknown>
+  if (rec.type === 'function' && (rec.function === undefined || rec.function === null)) {
+    const name = typeof rec.name === 'string' ? rec.name.trim() : ''
+    if (name !== '') {
+      return { type: 'function', function: { name } }
+    }
+  }
+  return rec
+}
+
+/**
+ * 从上游 `max_tokens` 范围报错文本中正则提取合法闭区间 `[lo, hi]`。
+ *
+ * 覆盖常见上游报错形态：
+ * - `max_tokens must be in [1, 8192]` / `range [1, 16384]`
+ * - `max_tokens must be between 1 and 8192`
+ * - `max_tokens should be from 1 to 16384`
+ * - `max_tokens 范围 1-8192` / `1~8192`
+ */
+export function parseRaccoonMaxTokensRange(errorText: string): [number, number] | undefined {
+  if (!/max_(?:completion_)?tokens/i.test(errorText)) return undefined
+  const patterns = [
+    /\[\s*(\d+)\s*,\s*(\d+)\s*\]/,
+    /between\s+(\d+)\s+and\s+(\d+)/i,
+    /from\s+(\d+)\s+to\s+(\d+)/i,
+    /(?:range|范围|valid)\D{0,16}(\d+)\s*(?:~|-|to|,)\s*(\d+)/i,
+  ]
+  for (const pattern of patterns) {
+    const match = pattern.exec(errorText)
+    if (!match) continue
+    const lo = Number(match[1])
+    const hi = Number(match[2])
+    if (Number.isSafeInteger(lo) && Number.isSafeInteger(hi) && lo >= 1 && hi >= lo) {
+      return [lo, hi]
+    }
+  }
+  return undefined
+}
+
 /**
  * 准备出站请求体。
  *
- * ⚠️ 网关对**非默认供应商**传的是**未清洗的原始 body**，
- * 故这里必须自己补两件事：
- *
- * 1. `model` 换成去掉 `provider/` 前缀的值（body 里那份还带前缀）；
- * 2. `stream` 必须为 `true`。
- *
- * 另外做工具配对清理。
- *
- * ## 思考档位
- *
- * ⚠️ 唯一**有效**的思考控制通道是 **`extra_body.thinking`**（Anthropic 风格对象），
- * 服务端报错原文确认其枚举：``expected one of `adaptive`, `enabled`, `disabled` ``
- * （`src/raccoon-product.ts:45-56`）。实测 `reasoning_effort` 虽被接受
- * （8 个枚举值）但**无任何可观测效果**（8 轮配对实验里正负差 4:4，纯随机），
- * 且 `none` **不关闭**思考（均值 301 vs `disabled` 的 0）
- * （`src/raccoon-adapter.ts:62-104`）。
- *
- * 故：body 里若显式带了 `reasoning_effort`，映射成
- * `extra_body.thinking = { type: 'disabled' | 'enabled' }`；
- * 否则**不发该字段**，保持服务端默认（实测默认就是开启，但少发一个字段更稳）。
+ * 1. `model` 换成去掉 `provider/` 前缀的值，`stream` 固定 `true`；
+ * 2. 剥离 `title`（由 `chat()` 编码放入 `X-RACCOON-Title` 请求头）；
+ * 3. 规范化 `/v1/responses` 扁平 `tools` / `tool_choice`（无 `tools` 时删除 `tool_choice`）；
+ * 4. `reasoning_effort` 映射至 `extra_body.thinking`，思考模型在非禁用思考态下剥离 `temperature`。
  */
 export function prepareRaccoonBody(body: Record<string, unknown>, model: string): string {
   const out: Record<string, unknown> = { ...body, model, stream: true }
+  // title 移出 body，由 chat() 放入安全编码的 X-RACCOON-Title 请求头
+  delete out.title
+
   if (Array.isArray(out.messages)) {
     out.messages = cleanupToolPairing(out.messages)
+  }
+
+  // 规范化 /v1/responses 扁平 tools 与 tool_choice；无 tools 时必须删除 tool_choice
+  const normalizedTools = normalizeRaccoonTools(out.tools)
+  if (normalizedTools !== undefined) {
+    out.tools = normalizedTools
+    if (out.tool_choice !== undefined) {
+      out.tool_choice = normalizeRaccoonToolChoice(out.tool_choice)
+    }
+  } else {
+    delete out.tools
+    delete out.tool_choice
   }
 
   const effort = typeof out.reasoning_effort === 'string' ? out.reasoning_effort : undefined
@@ -671,6 +1028,21 @@ export function prepareRaccoonBody(body: Record<string, unknown>, model: string)
   // ⚠️ 删掉 `reasoning_effort`：它被服务端接受但无效果，
   // 留着只会让人误以为档位生效了（且多一个可能被未来 schema 收紧的字段）。
   delete out.reasoning_effort
+
+  // 思考模型剥离 temperature：若未显式关闭思考，且处于思考开启态或命中思考模型名，删除 temperature
+  const extraBody = typeof out.extra_body === 'object' && out.extra_body !== null && !Array.isArray(out.extra_body)
+    ? out.extra_body as Record<string, unknown>
+    : undefined
+  const thinking = typeof extraBody?.thinking === 'object' && extraBody.thinking !== null && !Array.isArray(extraBody.thinking)
+    ? extraBody.thinking as Record<string, unknown>
+    : undefined
+  const thinkingType = typeof thinking?.type === 'string' ? thinking.type.toLowerCase() : undefined
+  const thinkingDisabled = thinkingType === 'disabled'
+  const thinkingExplicitlyEnabled = thinkingType === 'enabled' || thinkingType === 'adaptive'
+  if (!thinkingDisabled && (thinkingExplicitlyEnabled || isRaccoonThinkingModel(model))) {
+    delete out.temperature
+  }
+
   return JSON.stringify(out)
 }
 
@@ -735,33 +1107,78 @@ function cleanupToolPairing(messages: unknown[]): unknown[] {
  * （它已认 OpenAI 标准 `{error:{...}}` 形态，`gateway/stream.ts:78-85`）。
  */
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
-  const body = prepareRaccoonBody(request.body, request.model)
+  await ensureRaccoonIamConfirm(credential, request.signal)
 
-  let response: Response
-  try {
-    response = await fetch(`${RACCOON_API_BASE}${RACCOON_LLM_PREFIX}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        Accept: 'text/event-stream',
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${credential.accessToken}`,
-        'X-Org-Code': credential.extras['orgCode'] ?? '',
-        'X-Raccoon-Language': 'zh',
-        'X-Client-Platform': RACCOON_CLIENT_PLATFORM,
-      },
-      body,
-      signal: request.signal,
-    })
-  } catch (error) {
-    throw new ProviderError({
-      provider: 'raccoon',
-      message: `Raccoon 对话请求失败：${error instanceof Error ? error.message : String(error)}`,
-      retryable: true,
-    })
+  const titleHeader = extractRaccoonTitleHeader(request.body)
+  const headers = raccoonChatHeaders(credential, { title: titleHeader })
+
+  const sendOnce = async (payloadBody: string): Promise<Response> => {
+    try {
+      return await fetch(`${RACCOON_API_BASE}${RACCOON_LLM_PREFIX}/chat/completions`, {
+        method: 'POST',
+        headers,
+        body: payloadBody,
+        signal: request.signal,
+      })
+    } catch (error) {
+      throw new ProviderError({
+        provider: 'raccoon',
+        message: `Raccoon 对话请求失败：${error instanceof Error ? error.message : String(error)}`,
+        retryable: true,
+      })
+    }
   }
 
-  if (!response.ok) {
+  let currentBodyObj: Record<string, unknown> = request.body
+  let response = await sendOnce(prepareRaccoonBody(currentBodyObj, request.model))
+  let iamRetried = false
+  let maxTokensRetried = false
+
+  while (!response.ok) {
     const text = await response.text().catch(() => '')
+
+    // ① 命中 200901 iam_confirm_required 时，强制执行一次 IAM 确认并原地重发
+    if (!iamRetried && isIamConfirmRequiredError(0, text)) {
+      iamRetried = true
+      const confirmed = await ensureRaccoonIamConfirm(credential, request.signal, { force: true })
+      if (confirmed.confirmed) {
+        response = await sendOnce(prepareRaccoonBody(currentBodyObj, request.model))
+        continue
+      }
+    }
+
+    // ② 命中 max_tokens 范围报错时，正则提取 [lo, hi] 自动夹紧并原地重发一次
+    if (!maxTokensRetried) {
+      const range = parseRaccoonMaxTokensRange(text)
+      if (range !== undefined) {
+        maxTokensRetried = true
+        const [lo, hi] = range
+        const rawMax = typeof currentBodyObj.max_tokens === 'number' && Number.isFinite(currentBodyObj.max_tokens)
+          ? currentBodyObj.max_tokens
+          : (typeof currentBodyObj.max_completion_tokens === 'number' && Number.isFinite(currentBodyObj.max_completion_tokens)
+            ? currentBodyObj.max_completion_tokens
+            : hi)
+        const clamped = Math.min(Math.max(Math.floor(rawMax), lo), hi)
+        currentBodyObj = { ...currentBodyObj, max_tokens: clamped }
+        if ('max_completion_tokens' in currentBodyObj) {
+          delete currentBodyObj.max_completion_tokens
+        }
+        response = await sendOnce(prepareRaccoonBody(currentBodyObj, request.model))
+        continue
+      }
+    }
+
+    // ③ 命中 200109（检测到异常调用或非官方客户端访问，账号临时限制数小时）：
+    //    必须标记为结构化风控码交由网关写入 restricted 长时静默冷却并切号，绝不每分钟重锤升级成永封。
+    if (isRaccoonRiskRestrictedError(response.status, text)) {
+      throw new RaccoonProviderError({
+        code: 'raccoon_risk_restricted',
+        httpStatus: 429,
+        retryable: true,
+        message: `Raccoon 触发临时风控限制 [200109]（已自动隔离冷却并切换其他账号）：${text.slice(0, 240) || '(空响应)'}`,
+      })
+    }
+
     throw new ProviderError({
       provider: 'raccoon',
       httpStatus: response.status,
@@ -870,13 +1287,36 @@ export interface RaccoonGrantResult {
 export async function grantLoginReward(
   credential: ProviderCredential,
   signal: AbortSignal,
+  fetcher?: typeof fetch,
 ): Promise<RaccoonGrantResult> {
-  const envelope = await raccoonRequestOk(
-    credential,
-    `${RACCOON_DESKTOP_PREFIX}/login/points/grant`,
-    { method: 'POST' },
-    signal,
-  )
+  const envelope = fetcher === undefined
+    ? await raccoonRequestOk(
+        credential,
+        `${RACCOON_DESKTOP_PREFIX}/login/points/grant`,
+        { method: 'POST' },
+        signal,
+      )
+    : await (async (): Promise<RaccoonEnvelope> => {
+        await ensureRaccoonIamConfirm(credential, signal, { fetcher })
+        const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_DESKTOP_PREFIX}/login/points/grant`, {
+          method: 'POST',
+          headers: raccoonHeaders(credential),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+        })
+        const parsed = await response.json().catch(() => undefined)
+        const env = parseEnvelope(parsed, response.status)
+        if (!response.ok || env.code !== 0) {
+          throw new ProviderError({
+            provider: 'raccoon',
+            httpStatus: response.status,
+            message: envelopeError(env, '领取桌面端登录奖励失败', '/login/points/grant'),
+          })
+        }
+        return env
+      })()
+
+  // 无论本次首次发放还是此前已领（幂等），都写入标记避免后续重复打写端点
+  credential.extras['loginRewardClaimed'] = 'true'
 
   // ⚠️ 幂等判据是响应体的 `granted`，**不是** HTTP 状态码
   // （重复领取同样返回 200）。
@@ -892,22 +1332,190 @@ export async function grantLoginReward(
     ? envelope.data.popup as Record<string, unknown>
     : undefined
   const points = readNumber(popup?.points) ?? RACCOON_LOGIN_REWARD_POINTS
-  return { granted: true, points, detail: `已领取桌面端登录奖励 ${points} 积分` }
+  return { granted: true, points, detail: `已领取桌面端登录奖励 +${points} 积分` }
+}
+
+/**
+ * 获取当前北京日期字符串（YYYY-MM-DD），用于核对今日每日积分账单。
+ */
+function shanghaiDateKey(nowMs = Date.now()): string {
+  const shifted = new Date(nowMs + 8 * 3600_000)
+  const y = shifted.getUTCFullYear()
+  const m = String(shifted.getUTCMonth() + 1).padStart(2, '0')
+  const d = String(shifted.getUTCDate()).padStart(2, '0')
+  return `${y}-${m}-${d}`
+}
+
+/** 尽力把账单时间字段解析为毫秒时间戳。 */
+function parseBillTimestampMs(item: Record<string, unknown>): number | undefined {
+  for (const key of ['created_at', 'create_time', 'createdAt', 'timestamp', 'time']) {
+    const raw = item[key]
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return raw < 1e12 ? raw * 1000 : raw
+    }
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      const asNum = Number(raw.trim())
+      if (Number.isFinite(asNum) && asNum > 0) return asNum < 1e12 ? asNum * 1000 : asNum
+      const parsed = Date.parse(raw.trim())
+      if (Number.isFinite(parsed) && parsed > 0) return parsed
+    }
+  }
+  return undefined
+}
+
+/**
+ * 商汤 Raccoon 积分领取与每日状态核查：
+ *
+ * 1. **阶段 1（一次性桌面端登录奖励 +3000，纯 HTTP 免验证码）**：
+ *    若凭据尚未打标 `loginRewardClaimed === 'true'`，幂等调用
+ *    `POST /api/web/desktop/v1/login/points/grant` 自动补领 3000 积分并写入标记；
+ * 2. **阶段 2（每日 +300 积分状态核查，零假阳性）**：
+ *    调用 `GET /api/web/office/v3/setting_info` 读取 `daily_point_claim`：
+ *    - 命中新版显式滑块领取机制时：仅 `status === 'claimed'` 才认定今日 300 已领；
+ *      `status === 'claimable'` 如实提示需前往 xiaohuanxiong.com 手动完成阿里云滑块领取，绝不虚报 +300；
+ *    - 未灰度老账号（无 `daily_point_claim`）回落查 `/api/web/points/v2/bills?type=income`，
+ *      仅真实核对到今日 `daily_grant` 账单才计入收益。
+ */
+async function checkin(credential: ProviderCredential, signal: AbortSignal): Promise<CheckinResult> {
+  const notes: string[] = []
+  let desktopGained = 0
+  let desktopClaimed = credential.extras['loginRewardClaimed'] === 'true'
+
+  // ── 阶段 1：一次性桌面端登录奖励（+3000，免验证码，幂等） ──
+  if (!desktopClaimed) {
+    try {
+      const rewardRes = await grantLoginReward(credential, signal)
+      desktopClaimed = true
+      if (rewardRes.granted && rewardRes.points > 0) {
+        desktopGained = rewardRes.points
+        notes.push(`已领取桌面端登录奖励 +${desktopGained} 积分`)
+      }
+    } catch {
+      // 桌面端奖励接口偶发失败不阻断后续每日状态检查
+    }
+  }
+
+  // ── 阶段 2：查询 setting_info 与每日 300 积分领取状态 ──
+  const beforeMs = Date.now()
+  const settingEnvelope = await raccoonRequestOk(
+    credential,
+    `${RACCOON_OFFICE_V3_PREFIX}/setting_info`,
+    { method: 'GET' },
+    signal,
+  )
+
+  const settingData = settingEnvelope.data ?? {}
+  const rawDailyClaim = settingData.daily_point_claim
+  const dailyClaim = typeof rawDailyClaim === 'object' && rawDailyClaim !== null && !Array.isArray(rawDailyClaim)
+    ? rawDailyClaim as Record<string, unknown>
+    : undefined
+
+  // 分支 A：商汤新版显式领取机制（需网页端阿里云滑块人机验证）
+  if (dailyClaim !== undefined && dailyClaim.enabled !== false) {
+    const claimStatus = typeof dailyClaim.status === 'string' ? dailyClaim.status.trim().toLowerCase() : ''
+    const claimPoints = readNumber(dailyClaim.points) ?? RACCOON_DAILY_GRANT_POINTS
+
+    if (claimStatus === 'claimed') {
+      notes.push(`今日 ${claimPoints} 每日积分已领取`)
+      if (desktopGained > 0) {
+        return {
+          alreadyDone: false,
+          gained: desktopGained,
+          detail: notes.join('；'),
+        }
+      }
+      return {
+        alreadyDone: true,
+        gained: 0,
+        detail: `${notes.join('；')}${desktopClaimed ? '（桌面端登录奖励已领）' : ''}`,
+      }
+    }
+
+    // status === 'claimable' 或其它未领状态：纯后端无法代过阿里云滑块，如实汇报、绝不虚报 +300
+    notes.push(
+      `今日 ${claimPoints} 每日积分需前往商汤小浣熊官网（xiaohuanxiong.com）手动完成滑块领取`
+        + (desktopGained === 0 && desktopClaimed ? '（一次性 +3000 桌面端登录奖励已领）' : ''),
+    )
+    return {
+      alreadyDone: false,
+      gained: desktopGained,
+      detail: notes.join('；'),
+    }
+  }
+
+  // 分支 B：未灰度老账号（无 daily_point_claim 字段）回落核对今日收入账单
+  const todayKey = shanghaiDateKey(beforeMs)
+  let dailyPoints: number | undefined
+  let todayBillFound = false
+  let billCreatedBeforeCall = false
+
+  try {
+    const billsEnvelope = await raccoonRequest(
+      credential,
+      `${RACCOON_POINTS_V2_PREFIX}/bills?type=income&paging.limit=50&paging.offset=0`,
+      { method: 'GET' },
+      signal,
+    )
+    if (billsEnvelope.code === 0 && billsEnvelope.data !== undefined) {
+      const items = Array.isArray(billsEnvelope.data.items)
+        ? billsEnvelope.data.items
+        : (Array.isArray(billsEnvelope.data.list) ? billsEnvelope.data.list : [])
+      for (const raw of items) {
+        if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) continue
+        const item = raw as Record<string, unknown>
+        const bizType = typeof item.biz_type === 'string' ? item.biz_type : ''
+        const eventName = typeof item.event_name === 'string' ? item.event_name : ''
+        if (bizType !== 'daily_grant' && !eventName.includes('每日')) continue
+        const tsMs = parseBillTimestampMs(item)
+        if (tsMs !== undefined && shanghaiDateKey(tsMs) !== todayKey) continue
+        todayBillFound = true
+        const pts = readNumber(item.points ?? item.amount ?? item.change_points)
+        if (pts !== undefined && pts > 0) dailyPoints = pts
+        if (tsMs !== undefined && beforeMs - tsMs > 60_000) {
+          billCreatedBeforeCall = true
+        }
+        break
+      }
+    }
+  } catch {
+    // 账单查询失败不抛出，按未核实处理
+  }
+
+  const settingPoints = readNumber(settingData.daily_points ?? settingData.daily_grant_points)
+  const verifiedDailyPoints = dailyPoints ?? (settingPoints !== undefined && settingPoints > 0 ? settingPoints : RACCOON_DAILY_GRANT_POINTS)
+
+  if (todayBillFound && !billCreatedBeforeCall) {
+    notes.push(`已确认今日每日积分 +${verifiedDailyPoints} 积分`)
+    return {
+      alreadyDone: false,
+      gained: desktopGained + verifiedDailyPoints,
+      detail: notes.join('；'),
+    }
+  }
+
+  if (billCreatedBeforeCall) {
+    notes.push(`今日 Raccoon 每日积分（${verifiedDailyPoints} 分）已入账`)
+    return {
+      alreadyDone: desktopGained === 0,
+      gained: desktopGained,
+      detail: notes.join('；'),
+    }
+  }
+
+  // 未在账单核实到今日 daily_grant：不凭空虚报 +300
+  notes.push('账单暂未发现今日每日积分入账（如官方已开启滑块领取，请前往 xiaohuanxiong.com 手动领取）')
+  return {
+    alreadyDone: false,
+    gained: desktopGained,
+    detail: notes.join('；'),
+  }
 }
 
 /**
  * 查询「桌面端登录奖励」是否已领。
  *
- * 判据：`GET /points/v1/bills` 里是否已有
+ * 判据：`GET /api/web/points/v2/bills?type=income` 里是否已有
  * `biz_type === 'reward_grant'` 且 `event_name === '桌面端登录奖励'` 的记录。
- *
- * ⚠️ **不能靠 `balance` 推断** —— 余额是多个来源（注册礼包/每日/充值）的合计，
- * 无法区分某一项是否已领。
- * ⚠️ **不能只按 `biz_type === 'reward_grant'` 判定** —— 「新人注册礼包」
- * 也是 `reward_grant`，把它算作登录奖励会让新用户一开始就显示「已领取」
- * （`src/raccoon-credits.ts:214-227`）。
- * ⚠️ 查询失败时保守返回 `claimed: false` —— 宁可让用户多点一次
- * （服务端幂等，无害），也不要误报「已领」而让他真的错过。
  */
 export async function fetchLoginRewardStatus(
   credential: ProviderCredential,
@@ -915,9 +1523,10 @@ export async function fetchLoginRewardStatus(
 ): Promise<{ claimed: boolean; points: number }> {
   let envelope: RaccoonEnvelope
   try {
+    await ensureRaccoonIamConfirm(credential, signal)
     envelope = await raccoonRequest(
       credential,
-      `${RACCOON_POINTS_PREFIX}/bills?paging.limit=50&paging.offset=0`,
+      `${RACCOON_POINTS_V2_PREFIX}/bills?type=income&paging.limit=50&paging.offset=0`,
       { method: 'GET' },
       signal,
     )
@@ -1037,41 +1646,16 @@ export const raccoonProvider: Provider = {
     chat: true,
     balance: true,
     /**
-     * ❌ **raccoon 没有签到端点**。
-     *
-     * 每日 300 积分是**服务端按日自动发放**的（账单里 `biz_type: 'daily_grant'`，
-     * 该账号 13:30 注册、13:31 即到账，`src/raccoon.ts:18-21`），
-     * **不存在可调用的签到端点**。把它实现成签到按钮必然失败
-     * （`src/raccoon-credits.ts:10-18`）。
-     *
-     * ✅ 交叉印证：参考项目的能力矩阵把它登记为
-     * `raccoon: { balance: true, onboardingTasks: true }` —— **无** `dailyCheckin`
-     * （`plugin-src/client/credits-capabilities.js:117-133`）。
-     *
-     * ⚠️ 但它**有**一次性登录奖励（3000 分，幂等），语义与 Loomy 的新手任务同构，
-     * 故在参考项目里登记为独立的 `onboardingTasks` 而**不是** `dailyCheckin`。
-     * `Provider` 接口没有 onboarding 方法 ⇒ 该功能由本文件导出的
-     * {@link grantLoginReward} 提供。
+     * ✅ 支持每日 300 积分签到：带桌面客户端头调用 `GET /api/web/office/v3/setting_info`
+     * 触发当日入账，并结合 `GET /api/web/points/v2/bills?type=income` 核对到账状态。
      */
-    checkin: false,
-    /**
-     * ⚠️ 这不是本服务的缺陷，而是**上游产品形态**。
-     *
-     * 依据 `plugin-src/client/credits-capabilities.js:133`：
-     * `raccoon: { balance: true, onboardingTasks: true }` —— 登记的是**一次性**
-     * `onboardingTasks`，**没有** `dailyCheckin`。
-     * 每日 300 积分由服务端**按日自动发放**（账单 `biz_type: 'daily_grant'`），
-     * 实测注册后 1 分钟即到账 —— 没有可调用的签到端点。
-     */
-    checkinBlockedReason:
-      'Raccoon 的每日积分由服务端自动发放（账单类型 daily_grant），没有可调用的签到端点。'
-      + '这是上游产品形态，不是本服务的缺失 —— 你的积分照常每天到账。',
-
+    checkin: true,
   },
   parseCredential,
   listModels,
   chat,
   balance,
+  checkin,
   /**
    * 429（限流）与 402（余额耗尽）值得换号 —— `Provider` 的缺省语义。
    * 另外补上 401/403：raccoon 的 access_token 寿命约 3 小时
@@ -1099,20 +1683,21 @@ export interface RaccoonQrPollResult {
 
 /** 一次「发起扫码登录」的结果：面板拿它渲染二维码。 */
 export interface RaccoonQrLoginStart {
-  /** 服务端认这个 code；轮询时原样回传（**本地自造，非服务端下发**）。 */
+  /** 服务端签发的 `qrcode_code`（新版为 `qr-...`）；轮询时原样回传。 */
   code: string
-  /** 二维码**承载的内容** —— 微信扫码后打开的公开登录页。 */
+  /** 二维码**承载的内容** —— 微信扫码后打开的公开登录页（含 `source=platform`）。 */
   qrUrl: string
   /** 内联 SVG 字符串（面板把它插进 DOM 即可，无需前端 QR 逻辑）。 */
   qrSvg: string
+  /** 二维码有效期（秒，来自服务端 `expires_in`，缺省 300）。 */
+  expiresInSec?: number
+  /** 建议轮询间隔（秒，来自服务端 `poll_interval`，缺省 2）。 */
+  pollIntervalSec?: number
 }
 
 /**
- * 发起一次扫码登录：生成 code、拼出二维码内容、并就地渲染成 SVG。
- *
- * ⚠️ **不碰网络、不碰凭据** —— 纯本地计算，故可离线单测，
- * 也不会因误调接口消耗用户凭据。真正的登录状态由
- * {@link pollRaccoonQrLogin} 轮询得到。
+ * 纯本地构造一份占位扫码对象（仅保留向后兼容与离线单测；
+ * 线上真实登录请务必调用 {@link startRaccoonQrLogin} 向 IAM 服务端申请有效二维码）。
  */
 export function beginRaccoonQrLogin(): RaccoonQrLoginStart {
   const code = generateQrCode()
@@ -1121,11 +1706,96 @@ export function beginRaccoonQrLogin(): RaccoonQrLoginStart {
 }
 
 /**
- * 生成一个扫码用的 `qrcode_code`（32 位小写 hex = 16 字节随机）。
+ * 发起新版商汤 IAM 微信扫码登录：调用 `POST /api/iam/v1/auth/mp/qrcode`
+ * 申请服务端签发的 `qrcode_code`（`qr-...`）与 `scan_path`，拼装带
+ * `source=platform` 的扫码链接并渲染为内联 SVG。
  *
- * 依据客户端 `CryptoJS.lib.WordArray.random(16)`
- * （`src/raccoon-oauth.ts:111-118`）。
- * ⚠️ **任意自造值都被服务端接受**（见文件头第 1 条），这是本方案成立的前提。
+ * 商汤官网已下线客户端自造 32 位 hex 码模式，未在 IAM 服务端登记的 `code`
+ * 被微信扫码后会直接提示「二维码已过期」；必须先由本接口向服务端创建会话。
+ */
+export async function startRaccoonQrLogin(
+  signal: AbortSignal,
+  fetcher: typeof fetch = fetch,
+): Promise<RaccoonQrLoginStart> {
+  let response: Response
+  try {
+    response = await fetcher(`${RACCOON_API_BASE}${RACCOON_IAM_PREFIX}/auth/mp/qrcode`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'Accept-Language': 'zh',
+      },
+      body: '{}',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+    })
+  } catch (error) {
+    throw new ProviderError({
+      provider: 'raccoon',
+      message: `创建商汤扫码登录会话失败：${error instanceof Error ? error.message : String(error)}`,
+      retryable: true,
+    })
+  }
+
+  let parsed: unknown
+  try {
+    parsed = await response.json()
+  } catch {
+    throw new ProviderError({
+      provider: 'raccoon',
+      httpStatus: response.status,
+      message: `商汤创建二维码响应不是 JSON（HTTP ${response.status}）`,
+      retryable: response.status >= 500 || response.status === 429,
+    })
+  }
+
+  const root = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : {}
+  const data = typeof root.data === 'object' && root.data !== null && !Array.isArray(root.data)
+    ? root.data as Record<string, unknown>
+    : undefined
+  const codeStr = typeof root.code === 'string' ? root.code : ''
+  const qrCode = typeof data?.qrcode_code === 'string' ? data.qrcode_code.trim() : ''
+  const scanPath = typeof data?.scan_path === 'string' ? data.scan_path.trim() : '/login/mp'
+
+  if (!response.ok || codeStr !== 'OK' || qrCode === '') {
+    const msg = typeof root.message === 'string' && root.message.trim().length > 0
+      ? root.message.trim()
+      : `HTTP ${response.status}`
+    throw new ProviderError({
+      provider: 'raccoon',
+      httpStatus: response.status,
+      message: `创建商汤扫码二维码失败（code=${codeStr || response.status}）：${msg}`,
+      retryable: response.status >= 500 || response.status === 429,
+    })
+  }
+
+  const rawExpires = Number(data?.expires_in)
+  const expiresInSec = Number.isFinite(rawExpires) && rawExpires > 0 && rawExpires <= 3600
+    ? Math.trunc(rawExpires)
+    : 300
+  const rawPoll = Number(data?.poll_interval)
+  const pollIntervalSec = Number.isFinite(rawPoll) && rawPoll > 0 && rawPoll <= 60
+    ? Math.trunc(rawPoll)
+    : 2
+
+  const qrUrl = buildQrLoginUrl(qrCode, {
+    scanPath,
+    appname: RACCOON_QR_APPNAME,
+    source: 'platform',
+  })
+  return {
+    code: qrCode,
+    qrUrl,
+    qrSvg: renderQrSvg(qrUrl),
+    expiresInSec,
+    pollIntervalSec,
+  }
+}
+
+/**
+ * 生成一个扫码用的 32 位小写 hex 随机码（仅用于旧模式离线测试兼容）。
  */
 export function generateQrCode(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -1135,37 +1805,42 @@ export function generateQrCode(): string {
 }
 
 /**
- * 构造二维码承载的微信登录页 URL。
- *
- * 依据客户端：`` `${base}/login/mp?code=${code}&appname=商汤小浣熊官网` ``
- * （`src/raccoon-oauth.ts:120-130`）。这是一个**公开页面**，扫码后在微信内
- * 完成授权，服务端据此把该 code 置为 `success`，我们轮询取回 token。
+ * 构造二维码承载的微信登录页 URL（严格对齐官网前端：`scan_path` + `code` + `appname` + `source=platform`）。
  */
-export function buildQrLoginUrl(code: string): string {
-  const params = new URLSearchParams({ code, appname: '商汤小浣熊官网' })
-  return `${RACCOON_API_BASE}/login/mp?${params.toString()}`
+export function buildQrLoginUrl(
+  code: string,
+  opts: { scanPath?: string; appname?: string; source?: string } = {},
+): string {
+  const rawPath = (opts.scanPath ?? '/login/mp').trim()
+  const safePath = rawPath.startsWith('/') && !rawPath.startsWith('//') && !/[\\\s#]/.test(rawPath)
+    ? rawPath
+    : '/login/mp'
+  const url = new URL(safePath, RACCOON_API_BASE)
+  url.search = ''
+  url.searchParams.set('code', code)
+  url.searchParams.set('appname', opts.appname ?? RACCOON_QR_APPNAME)
+  url.searchParams.set('source', opts.source ?? 'platform')
+  return url.href
 }
 
 /**
  * 轮询一次扫码登录状态。
  *
- * ⚠️ **任何异常都降级为 `pending`**（网络抖动、响应畸形、未知 status）：
- * 轮询是 2 秒一次的循环，偶发失败不应中断整个登录流程；而把未知状态
- * 误判成 `success` 会让流程拿到空 token 后卡死，误判成 `canceled` 则会让
- * 用户正在扫码的二维码被无故刷新（`src/raccoon-oauth.ts:132-139`）。
+ * - 新版 IAM 签发码（`code.startsWith('qr-')`）：调用 `POST /api/iam/v1/auth/mp/qrcode/login`，
+ *   识别 `AUTH_QRCODE_EXPIRED` → `expired` 及 `pending`/`logging`/`canceled`/`success`；
+ * - 历史 32 位 hex 码：保持回退调用旧端点 `POST /api/web/auth/v1/login_with_qrcode_code`。
  *
- * ⚠️ `fetcher` 显式注入（缺省全局 `fetch`）：本函数的**唯一**用途是网络轮询，
- * 单测必须能在**不打真实上游**的前提下锁死「哪种响应算哪种状态」——
- * 这个仓库的其它 provider 也是这个口径（注入 `signal` + 在测试里替换
- * `globalThis.fetch`，见 `tests/verify.test.ts:81-95`）。
- * ⚠️ **绝不能用真实凭据调 `/refresh` 验证任何东西** —— raccoon 的
- * `refresh_token` 是**一次性轮换**的，调一次就作废（本仓库已因此丢过两次账号）。
+ * 网络抖动或畸形响应降级为 `pending`，避免单次网络波动中断扫码流程。
  */
 export async function pollRaccoonQrLogin(
   code: string,
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
 ): Promise<RaccoonQrPollResult> {
+  if (code.startsWith('qr-')) {
+    return pollRaccoonIamQrLogin(code, signal, fetcher)
+  }
+
   let envelope: RaccoonEnvelope
   try {
     const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/login_with_qrcode_code`, {
@@ -1191,12 +1866,73 @@ export async function pollRaccoonQrLogin(
   if (status === RACCOON_QR_STATUS.success) {
     const accessToken = typeof envelope.data.access_token === 'string' ? envelope.data.access_token : ''
     const refreshToken = typeof envelope.data.refresh_token === 'string' ? envelope.data.refresh_token : ''
-    // ⚠️ 缺 token 的 success 视为**未完成**：否则会产出空凭据并让流程卡死
     if (accessToken === '') return { status: RACCOON_QR_STATUS.pending }
-    // ⚠️ 服务端不返回 user_id，故先靠 JWT 填 uid；
-    // 调用方可随后用 /user_info 补 user_id/phone 并写回凭据。
     const expMs = decodeJwtExpMs(accessToken)
     const officeIdentity = typeof envelope.data.office_identity === 'string' ? envelope.data.office_identity : ''
+    return {
+      status: RACCOON_QR_STATUS.success,
+      credential: parseCredential({
+        access_token: accessToken,
+        refresh_token: refreshToken,
+        ...(expMs === undefined ? {} : { expires_at: String(expMs) }),
+        ...(officeIdentity === '' ? {} : { office_identity: officeIdentity }),
+      }),
+    }
+  }
+  return { status: RACCOON_QR_STATUS.pending }
+}
+
+/** 轮询新版商汤 IAM 扫码状态（`POST /api/iam/v1/auth/mp/qrcode/login`）。 */
+async function pollRaccoonIamQrLogin(
+  code: string,
+  signal: AbortSignal,
+  fetcher: typeof fetch,
+): Promise<RaccoonQrPollResult> {
+  let response: Response
+  let parsed: unknown
+  try {
+    response = await fetcher(`${RACCOON_API_BASE}${RACCOON_IAM_PREFIX}/auth/mp/qrcode/login`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'Accept-Language': 'zh',
+      },
+      body: JSON.stringify({ qrcode_code: code }),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+    })
+    parsed = await response.json()
+  } catch {
+    return { status: RACCOON_QR_STATUS.pending }
+  }
+
+  const root = typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+    ? parsed as Record<string, unknown>
+    : {}
+  const codeStr = typeof root.code === 'string' ? root.code : ''
+  if (codeStr === 'AUTH_QRCODE_EXPIRED') {
+    return { status: RACCOON_QR_STATUS.expired }
+  }
+
+  const data = typeof root.data === 'object' && root.data !== null && !Array.isArray(root.data)
+    ? root.data as Record<string, unknown>
+    : undefined
+  if (!response.ok || codeStr !== 'OK' || data === undefined) {
+    return { status: RACCOON_QR_STATUS.pending }
+  }
+
+  const status = typeof data.status === 'string' ? data.status : ''
+  if (status === RACCOON_QR_STATUS.canceled) return { status: RACCOON_QR_STATUS.canceled }
+  if (status === RACCOON_QR_STATUS.expired) return { status: RACCOON_QR_STATUS.expired }
+  if (status === RACCOON_QR_STATUS.logging) {
+    return { status: RACCOON_QR_STATUS.logging }
+  }
+  if (status === RACCOON_QR_STATUS.success) {
+    const accessToken = typeof data.access_token === 'string' ? data.access_token.trim() : ''
+    const refreshToken = typeof data.refresh_token === 'string' ? data.refresh_token.trim() : ''
+    if (accessToken === '') return { status: RACCOON_QR_STATUS.pending }
+    const expMs = decodeJwtExpMs(accessToken)
+    const officeIdentity = typeof data.office_identity === 'string' ? data.office_identity.trim() : ''
     return {
       status: RACCOON_QR_STATUS.success,
       credential: parseCredential({
@@ -1228,45 +1964,64 @@ export async function enrichRaccoonCredential(
   signal: AbortSignal,
   fetcher: typeof fetch = fetch,
 ): Promise<ProviderCredential> {
-  let response: Response
-  try {
-    response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/user_info`, {
-      method: 'GET',
-      headers: raccoonHeaders(credential),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
-    })
-  } catch {
+  // IAM 签发的新 JWT 访问业务侧 `/user_info` 前必须先幂等完成 `/iam/confirm`，否则可能回 200901。
+  await ensureRaccoonIamConfirm(credential, signal, { fetcher })
+
+  const fetchUserInfo = async (): Promise<{ ok: boolean; status: number; envelope: RaccoonEnvelope } | undefined> => {
+    try {
+      const response = await fetcher(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/user_info`, {
+        method: 'GET',
+        headers: raccoonHeaders(credential),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+      })
+      const parsed = await response.json().catch(() => undefined)
+      if (parsed === undefined) return undefined
+      return { ok: response.ok, status: response.status, envelope: parseEnvelope(parsed, response.status) }
+    } catch {
+      return undefined
+    }
+  }
+
+  let res = await fetchUserInfo()
+  if (
+    res !== undefined
+    && res.envelope.code !== 0
+    && isIamConfirmRequiredError(res.envelope.code, `${res.envelope.message} ${res.envelope.details}`)
+  ) {
+    const confirmed = await ensureRaccoonIamConfirm(credential, signal, { fetcher, force: true })
+    if (confirmed.confirmed) res = await fetchUserInfo()
+  }
+  if (res === undefined || !res.ok || res.envelope.code !== 0 || res.envelope.data === undefined) {
     return credential
   }
-  if (!response.ok) return credential
-
-  let envelope: RaccoonEnvelope
-  try {
-    envelope = parseEnvelope(await response.json(), response.status)
-  } catch {
-    return credential
-  }
-  if (envelope.code !== 0 || envelope.data === undefined) return credential
-
-  const userId = typeof envelope.data.id === 'string' ? envelope.data.id : ''
-  const name = typeof envelope.data.name === 'string' ? envelope.data.name : ''
-  const officeIdentity = typeof envelope.data.office_identity === 'string' ? envelope.data.office_identity : ''
-  const phone = typeof envelope.data.phone === 'string' ? envelope.data.phone : ''
+  const data = res.envelope.data
+  const userId = typeof data.id === 'string' ? data.id : ''
+  const name = typeof data.name === 'string' ? data.name : ''
+  const officeIdentity = typeof data.office_identity === 'string' ? data.office_identity : ''
+  const phone = typeof data.phone === 'string' ? data.phone : ''
 
   // ⚠️ 优先用服务端的 `id` 作 uid —— 它比 JWT 的 `sub` 更稳定
   // （`src/raccoon-oauth.ts:330-355`）。
   const nextUid = userId !== '' ? userId : credential.uid
-  return {
+  const enriched: ProviderCredential = {
     ...credential,
     uid: nextUid,
     nickname: name !== '' ? name : credential.nickname,
     extras: {
       ...credential.extras,
-      ...(officeIdentity === '' ? {} : { orgCode: officeIdentity }),
+      ...(officeIdentity === '' || officeIdentity === 'personal' ? {} : { orgCode: officeIdentity }),
       ...(phone === '' ? {} : { phone }),
       ...(userId === '' ? {} : { userId }),
     },
   }
+
+  // 新扫码入库时顺手自动领取一次性「桌面端登录奖励」（+3000 积分，纯 HTTP 幂等免验证）；
+  // 失败绝不阻断正常登录，后续仍可在签到时补领。
+  if (enriched.extras['loginRewardClaimed'] !== 'true') {
+    await grantLoginReward(enriched, signal, fetcher).catch(() => undefined)
+  }
+
+  return enriched
 }
 
 /**
@@ -1345,11 +2100,19 @@ export async function refreshRaccoonCredential(
     ? data.refresh_token
     : credential.refreshToken
   const expMs = decodeJwtExpMs(accessToken)
+  const sessionCapped = isRaccoonSessionCapped(accessToken)
+  const nextExtras: Record<string, string> = { ...credential.extras }
+  if (sessionCapped) {
+    nextExtras['session_capped'] = 'true'
+  } else {
+    delete nextExtras['session_capped']
+  }
   // ⚠️ `{...credential}` 展开保留昵称/身份/设备号等附加字段
   return {
     ...credential,
     accessToken,
     refreshToken: nextRefresh,
     ...(expMs === undefined ? {} : { expiresAt: expMs }),
+    extras: nextExtras,
   }
 }

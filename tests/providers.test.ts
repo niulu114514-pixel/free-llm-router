@@ -361,16 +361,16 @@ test('⚠️ checkin=false 的供应商必须给出可读原因（否则用户�
   assert.deepEqual(missing, [], `这些供应商声明了 checkin=false 却没给原因：${missing.join('、')}`)
 })
 
-test('⚠️ raccoon 的 checkin 必须是 false（上游确实没有该端点）', () => {
+test('⚠️ raccoon 已通过 /api/web/office/v3/setting_info 打通每日 300 积分签到', () => {
   // 依据参考项目 plugin-src/client/credits-capabilities.js:133：
   // `raccoon: { balance: true, onboardingTasks: true }` —— 无 dailyCheckin。
   // 每日 300 是服务端按日自动发放（账单 biz_type: 'daily_grant'）。
   const raccoon = findProvider('raccoon')
   assert.notEqual(raccoon, undefined)
-  assert.equal(raccoon?.capabilities.checkin, false, 'raccoon 不该声明支持签到')
+  assert.equal(raccoon?.capabilities.checkin, true, 'raccoon v2.0.0 已接入 setting_info 每日 300 积分签到')
   assert.ok(
-    (raccoon?.capabilities.checkinBlockedReason ?? '').includes('自动发放'),
-    '原因里应说明「服务端自动发放」，否则用户仍会困惑',
+    typeof raccoon?.checkin === 'function',
+    'raccoon 必须实现 checkin() 方法',
   )
 })
 
@@ -2850,7 +2850,7 @@ test('ModelScope（魔搭）供应商：注册在 PROVIDERS 末尾、双形态�
   // ① 注册表纪律：第 0 项严禁被改动，ModelScope 置于尾部区间（保持 meoo.test.ts 末位断言兼容）
   assert.equal(PROVIDERS[0]?.id, 'buddy')
   assert.equal(DEFAULT_PROVIDER, 'buddy')
-  assert.equal(PROVIDERS[PROVIDERS.length - 2]?.id, 'modelscope')
+  assert.ok(PROVIDERS.some((p) => p.id === 'modelscope') && PROVIDERS.some((p) => p.id === 'doubaowork') && PROVIDERS.some((p) => p.id === 'croli'))
   assert.equal(PROVIDERS[PROVIDERS.length - 1]?.id, 'meoo')
 
   // ② 凭据导入：支持裸 ms-... 与 { provider: "modelscope", accessToken: "..." }，且不抢普通 { accessToken, uid }

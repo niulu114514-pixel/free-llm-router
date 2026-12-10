@@ -65,11 +65,26 @@ import { prepareQoderInfer, resetQoderWasm, type QoderInferMessage, type QoderIn
 
 // ─────────────────────────── 产品配置 ───────────────────────────
 
+/**
+ * Qoder 客户端 COSY 协议版本号（升级至 `1.1.79`，取代 `qoder-wasm.ts` 旧默认 `1.1.49`）。
+ */
+export const DEFAULT_COSY_VERSION = '1.1.79'
+
+/** 出站请求默认 `Cosy-MachineOS` 操作系统标识（桌面端抓包实证为 `win32`）。 */
+export const DEFAULT_COSY_MACHINE_OS = 'win32'
+
 /** 兜底模型目录中的一个条目。 */
 export interface QoderFallbackModel {
   /** 模型目录 **key**（如 `qfmodel`）—— 只能走加密端点。 */
   id: string
   name: string
+  /**
+   * 模型在远端目录中的来源场景（`chat` 或 `app`）。
+   *
+   * 来源于 `app` 场景的模型（如 `HungerG` / `hmodel` / `QoDuck`）在出站推理时
+   * 需自动切换为桌面 `app` 身份参数隔离，避免 CLI 身份被拒或串扰。
+   */
+  scene?: 'chat' | 'app'
   /**
    * 上下文窗口（**总上下文**）。
    *
@@ -315,6 +330,8 @@ const EXTRA_MACHINE_TYPE = 'machineType'
 const EXTRA_MACHINE_CODE = 'machineCode'
 /** 可选的计算机主机名（`Cosy-MachineHostname`），Windows 中文系统常见非 ASCII 字符（`88lin` `43d8960`）。 */
 const EXTRA_MACHINE_HOSTNAME = 'machineHostname'
+/** 可选的操作系统标识（`Cosy-MachineOS`，缺省回退 {@link DEFAULT_COSY_MACHINE_OS}）。 */
+const EXTRA_MACHINE_OS = 'machineOs'
 /** 可选的设备身份来源标记（`real` | `derived`，参考 `xu20060420fan-cell` `6e453f3`）。 */
 const EXTRA_MACHINE_IDENTITY_SOURCE = 'machineIdentitySource'
 
@@ -518,6 +535,8 @@ export function parseCredential(input: unknown): ProviderCredential {
     'computer_name',
   ])
   if (machineHostname !== undefined) extras[EXTRA_MACHINE_HOSTNAME] = machineHostname
+  const machineOs = readString(source, ['machineOs', 'machine_os', 'cosyMachineOs'])
+  if (machineOs !== undefined) extras[EXTRA_MACHINE_OS] = machineOs
   const identitySource = readString(source, ['machineIdentitySource', 'identity_source', 'identitySource'])
   if (identitySource !== undefined) extras[EXTRA_MACHINE_IDENTITY_SOURCE] = identitySource
 
@@ -655,96 +674,129 @@ export function isNonChatQoderModel(key: string): boolean {
 /**
  * 解析远端 `GET /algo/api/v2/model/list` 的响应。
  *
- * 响应形如 `{chat:[{key, display_name, enable, price_factor, is_free, is_vl,
- * is_reasoning, max_input_tokens, context_config:{"1M":{token_count}}, …}], …}`。
- *
- * - 上下文取 `context_config` 的**最大档**（与静态表同一口径，见
- *   {@link QoderFallbackModel.contextWindow}），没有档位表才用 `max_input_tokens`；
- * - `price_factor` 是**拉取时刻的生效价**（含错峰促销），0 = 免费；
- * - `enable:false` 是「当前账号套餐不可用」（国际版免费号只有两个 Qwen 可用），
- *   **过滤掉**以免列出点了就报错的模型；若过滤后为空（目录口径异常）则全保留。
+ * 合并 `chat` + `app` 两个场景的条目并按 `key` 去重（`chat` 优先、`app` 补充，
+ * 解锁 `QoDuck` / `HungerG` 等桌面端模型），同时记录来源 `scene` 供推理出站隔离。
  */
 export function parseQoderModelCatalog(raw: unknown): QoderFallbackModel[] {
   const root = typeof raw === 'object' && raw !== null ? raw as Record<string, unknown> : {}
-  const list = Array.isArray(root.chat) ? root.chat : []
+  const sources: Array<{ scene: 'chat' | 'app'; items: unknown[] }> = [
+    { scene: 'chat', items: Array.isArray(root.chat) ? root.chat : [] },
+    { scene: 'app', items: Array.isArray(root.app) ? root.app : [] },
+  ]
   const enabled: QoderFallbackModel[] = []
   const all: QoderFallbackModel[] = []
   const seen = new Set<string>()
-  for (const item of list) {
-    if (typeof item !== 'object' || item === null) continue
-    const entry = item as Record<string, unknown>
-    const key = typeof entry.key === 'string' ? entry.key.trim() : ''
-    if (key === '' || seen.has(key) || isNonChatQoderModel(key)) continue
-    seen.add(key)
+  for (const { scene, items } of sources) {
+    for (const item of items) {
+      if (typeof item !== 'object' || item === null) continue
+      const entry = item as Record<string, unknown>
+      const key = typeof entry.key === 'string' ? entry.key.trim() : ''
+      if (key === '' || seen.has(key) || isNonChatQoderModel(key)) continue
+      seen.add(key)
 
-    let contextWindow = 0
-    const tiers = entry.context_config
-    if (typeof tiers === 'object' && tiers !== null) {
-      for (const tier of Object.values(tiers as Record<string, unknown>)) {
-        const count = typeof tier === 'object' && tier !== null
-          ? (tier as Record<string, unknown>).token_count
-          : undefined
-        if (typeof count === 'number' && Number.isFinite(count) && count > contextWindow) contextWindow = count
-      }
-    }
-    if (contextWindow === 0 && typeof entry.max_input_tokens === 'number' && entry.max_input_tokens > 0) {
-      contextWindow = entry.max_input_tokens
-    }
-
-    const price = entry.price_factor
-    const priceFactor = typeof price === 'number' && Number.isFinite(price) && price >= 0 ? price : undefined
-    const displayName = typeof entry.display_name === 'string' && entry.display_name.trim() !== ''
-      ? entry.display_name.trim()
-      : key
-    // 思考档位：远端 `thinking_config.enabled.efforts` 的**键名**即档位 id。
-    //
-    // ⚠️ 取键不取值（值是 `{}` 或 `{is_default:true}`）；且必须过滤到客户端白名单内，
-    // 不在白名单的档位会被**静默丢弃**（等于没生效）。
-    // ⚠️ 「关闭思考」**不**塞进 efforts —— 它由 supportsDisable 单独表达，
-    // 客户端自己会追加 `none`；这里塞会造成语义重复。
-    const thinkingConfig = typeof entry.thinking_config === 'object' && entry.thinking_config !== null
-      ? entry.thinking_config as Record<string, unknown>
-      : undefined
-    const enabledBranch = thinkingConfig !== undefined && typeof thinkingConfig.enabled === 'object' && thinkingConfig.enabled !== null
-      ? thinkingConfig.enabled as Record<string, unknown>
-      : undefined
-    const rawEfforts = enabledBranch !== undefined && typeof enabledBranch.efforts === 'object' && enabledBranch.efforts !== null
-      ? enabledBranch.efforts as Record<string, unknown>
-      : undefined
-    const efforts: string[] = []
-    let defaultEffort: string | undefined
-    if (rawEfforts !== undefined) {
-      for (const [effortKey, meta] of Object.entries(rawEfforts)) {
-        const id = effortKey.trim().toLowerCase()
-        if (!EFFORT_WHITELIST.has(id) || efforts.includes(id)) continue
-        efforts.push(id)
-        // `is_default` 是「默认选中」，取第一个命中的即可。
-        if (defaultEffort === undefined && typeof meta === 'object' && meta !== null
-          && (meta as Record<string, unknown>).is_default === true) {
-          defaultEffort = id
+      let contextWindow = 0
+      const tiers = entry.context_config
+      if (typeof tiers === 'object' && tiers !== null) {
+        for (const tier of Object.values(tiers as Record<string, unknown>)) {
+          const count = typeof tier === 'object' && tier !== null
+            ? (tier as Record<string, unknown>).token_count
+            : undefined
+          if (typeof count === 'number' && Number.isFinite(count) && count > contextWindow) contextWindow = count
         }
       }
-    }
-    // 默认档位必须落在 efforts 内（否则客户端会发一个不存在的档位）。
-    if (defaultEffort !== undefined && !efforts.includes(defaultEffort)) defaultEffort = undefined
+      if (contextWindow === 0 && typeof entry.max_input_tokens === 'number' && entry.max_input_tokens > 0) {
+        contextWindow = entry.max_input_tokens
+      }
 
-    const model: QoderFallbackModel = {
-      id: key,
-      name: displayName,
-      contextWindow,
-      supportsImage: entry.is_vl === true,
-      supportsThinking: entry.is_reasoning === true,
-      ...(entry.is_free === true ? { isFree: true } : {}),
-      ...(priceFactor === undefined ? {} : { priceFactor }),
-      ...(efforts.length === 0 ? {} : { efforts }),
-      ...(defaultEffort === undefined ? {} : { defaultEffort }),
-      // 目录存在 `thinking_config.disabled` 分支 ⇒ 可关闭思考（与 efforts 独立）。
-      ...(thinkingConfig !== undefined && thinkingConfig.disabled !== undefined ? { supportsDisable: true } : {}),
+      const price = entry.price_factor
+      const priceFactor = typeof price === 'number' && Number.isFinite(price) && price >= 0 ? price : undefined
+      const displayName = typeof entry.display_name === 'string' && entry.display_name.trim() !== ''
+        ? entry.display_name.trim()
+        : key
+      const thinkingConfig = typeof entry.thinking_config === 'object' && entry.thinking_config !== null
+        ? entry.thinking_config as Record<string, unknown>
+        : undefined
+      const enabledBranch = thinkingConfig !== undefined && typeof thinkingConfig.enabled === 'object' && thinkingConfig.enabled !== null
+        ? thinkingConfig.enabled as Record<string, unknown>
+        : undefined
+      const rawEfforts = enabledBranch !== undefined && typeof enabledBranch.efforts === 'object' && enabledBranch.efforts !== null
+        ? enabledBranch.efforts as Record<string, unknown>
+        : undefined
+      const efforts: string[] = []
+      let defaultEffort: string | undefined
+      if (rawEfforts !== undefined) {
+        for (const [effortKey, meta] of Object.entries(rawEfforts)) {
+          const id = effortKey.trim().toLowerCase()
+          if (!EFFORT_WHITELIST.has(id) || efforts.includes(id)) continue
+          efforts.push(id)
+          if (defaultEffort === undefined && typeof meta === 'object' && meta !== null
+            && (meta as Record<string, unknown>).is_default === true) {
+            defaultEffort = id
+          }
+        }
+      }
+      if (defaultEffort !== undefined && !efforts.includes(defaultEffort)) defaultEffort = undefined
+
+      const model: QoderFallbackModel = {
+        id: key,
+        name: displayName,
+        scene,
+        contextWindow,
+        supportsImage: entry.is_vl === true,
+        supportsThinking: entry.is_reasoning === true,
+        ...(entry.is_free === true ? { isFree: true } : {}),
+        ...(priceFactor === undefined ? {} : { priceFactor }),
+        ...(efforts.length === 0 ? {} : { efforts }),
+        ...(defaultEffort === undefined ? {} : { defaultEffort }),
+        ...(thinkingConfig !== undefined && thinkingConfig.disabled !== undefined ? { supportsDisable: true } : {}),
+      }
+      all.push(model)
+      if (entry.enable !== false) enabled.push(model)
     }
-    all.push(model)
-    if (entry.enable !== false) enabled.push(model)
   }
   return enabled.length > 0 ? enabled : all
+}
+
+/**
+ * 判断模型是否属于桌面 `app` 场景（如 `HungerG` / `hmodel` / `QoDuck`）。
+ *
+ * 命中后出站需自动切换为桌面 `app` 身份参数隔离，避免 CLI 身份被拒或串扰。
+ */
+export function isQoderAppSceneModel(modelKey: string, catalogEntry?: QoderFallbackModel): boolean {
+  if (catalogEntry?.scene === 'app') return true
+  const keyLower = modelKey.trim().toLowerCase()
+  if (keyLower === 'hmodel' || keyLower === 'hungerg' || keyLower === 'qoduck') return true
+  if (catalogEntry !== undefined && /(?:hungerg|qoduck)/i.test(catalogEntry.name)) return true
+  return false
+}
+
+/** 按模型归属场景生成出站 `metadata`（普通模型走 CLI 身份，`HungerG`/`hmodel`/`app` 场景切桌面 `app` 隔离）。 */
+export function resolveQoderInferMetadata(
+  product: QoderProduct,
+  modelKey: string,
+  catalogEntry?: QoderFallbackModel,
+): QoderProduct['clientMetadata'] {
+  if (isQoderAppSceneModel(modelKey, catalogEntry)) {
+    return {
+      client_type: product.sashClientType,
+      business_product: 'app',
+      business_type: 'agent',
+      scene: 'app',
+    }
+  }
+  return { ...product.clientMetadata }
+}
+
+/** 为推理与目录请求头补齐 `Cosy-MachineOS`（若 WASM 未带）。 */
+function withCosyMachineOsHeader(
+  headers: Record<string, string>,
+  credential: ProviderCredential,
+): Record<string, string> {
+  if (findHeaderName(headers, 'Cosy-MachineOS') !== undefined) return headers
+  return {
+    ...headers,
+    'Cosy-MachineOS': credential.extras[EXTRA_MACHINE_OS] ?? DEFAULT_COSY_MACHINE_OS,
+  }
 }
 
 /**
@@ -772,9 +824,13 @@ export async function fetchQoderModelCatalog(
     machineId: credential.extras[EXTRA_MACHINE_ID] ?? credential.uid,
     metadata: { ...product.clientMetadata },
     host: product.encryptedInferBase,
+    clientVersion: DEFAULT_COSY_VERSION,
     ask: { modelKey: 'auto', userText: '', history: [], tools: [] },
   })
-  const headers = resignQoderHeaders(prepared.headers, QODER_MODEL_LIST_PATH, '')
+  const headers = withCosyMachineOsHeader(
+    resignQoderHeaders(prepared.headers, QODER_MODEL_LIST_PATH, ''),
+    credential,
+  )
   for (const name of ['Accept', 'X-Model-Key', 'X-Model-Source', 'Cache-Control', 'Connection']) {
     const found = findHeaderName(headers, name)
     if (found !== undefined) delete headers[found]
@@ -839,15 +895,76 @@ function findQoderModel(product: QoderProduct, id: string): QoderFallbackModel |
  * 3. **纯文本仍输出字符串**：上游对字符串兼容性最好。
  * 4. 判空必须把**图片**算作内容，否则「只发一张图、不带文字」的消息会被吃掉。
  */
+/**
+ * 第三方 Harness / 客户端身份特征句正则。
+ *
+ * 上游会检测 `system` prompt 中的第三方 Agent/CLI 身份声明并将命中请求丢入无限排队；
+ * 此正则精准匹配身份特征句，同时在 {@link sanitizeQoderSystemPrompt} 中豁免含 `Qoder` 自身品牌的文本以保留官方缓存前缀。
+ */
+const THIRD_PARTY_HARNESS_IDENTITY_PATTERNS: readonly RegExp[] = [
+  /\b(?:you are|i am|acting as|running inside|powered by)\b[^.\n!?;。！？；]{0,120}\b(?:claude\s*code|anthropic'?s\s+official\s+cli|opencode|cursor(?:\s+(?:ide|ai|agent))?|windsurf|codeium\s+cascade|cline|roo\s*code|aider|kiro|deepseek\s*harness|workbuddy|codearts|trae|zcode|antigravity)\b/i,
+  /\b(?:claude\s*code|anthropic'?s\s+official\s+cli|opencode|deepseek\s*harness|workbuddy|codearts|roo\s*code)\b[^.\n!?;。！？；]{0,100}\b(?:cli|agent|harness|assistant|coding\s+tool|ide)\b/i,
+  /(?:你是|我是|当前运行在|本助手是)[^。\n！？；]{0,60}(?:Claude\s*Code|OpenCode|Cursor|Windsurf|Cline|Roo\s*Code|DeepSeek\s*Harness|WorkBuddy|CodeArts|TRAE|ZCode|Antigravity)/i,
+]
+
+/**
+ * 清洗出站 `system` prompt 中的第三方 Harness / 客户端身份特征句。
+ *
+ * - **严格豁免包含 `Qoder` 自身品牌词的段落/句子**，确保官方缓存前缀字节不变；
+ * - 对不含 `Qoder` 且命中第三方 Harness 身份特征的句子予以移除，避免触发上游无限排队风控；
+ * - 其余业务指令原样保留。
+ */
+export function sanitizeQoderSystemPrompt(text: string): string {
+  if (text.length === 0) return ''
+  const lines = text.split('\n')
+  const keptLines: string[] = []
+  for (const line of lines) {
+    // 豁免含 Qoder 自身品牌的行，保护官方缓存前缀
+    if (/\bqoder\b/i.test(line)) {
+      keptLines.push(line)
+      continue
+    }
+    if (!THIRD_PARTY_HARNESS_IDENTITY_PATTERNS.some((re) => re.test(line))) {
+      keptLines.push(line)
+      continue
+    }
+    // 尝试按句切分，仅剔除命中的身份特征句，保留同行其余有效指令
+    const sentences = line.split(/(?<=[.!?。！？])\s+/)
+    const keptSentences = sentences.filter((sentence) => {
+      if (/\bqoder\b/i.test(sentence)) return true
+      return !THIRD_PARTY_HARNESS_IDENTITY_PATTERNS.some((re) => re.test(sentence))
+    })
+    const joined = keptSentences.join(' ').trim()
+    if (joined.length > 0) keptLines.push(joined)
+  }
+  return keptLines.join('\n').replace(/\n{3,}/g, '\n\n').trim()
+}
+
 export function buildQoderHistory(
   messages: readonly Record<string, unknown>[],
 ): QoderInferMessage[] {
   const history: QoderInferMessage[] = []
   for (const message of messages) {
     if (typeof message.role !== 'string') continue
-    const parts = qoderContentParts(message.content)
-    const content: string | ReadonlyArray<Record<string, unknown>> =
-      parts ?? qoderContentText(message.content)
+    const isSystemLike = message.role === 'system' || message.role === 'developer'
+    let parts = qoderContentParts(message.content)
+    let textContent = parts === undefined ? qoderContentText(message.content) : ''
+    if (isSystemLike) {
+      if (parts !== undefined) {
+        parts = parts
+          .map((part) => {
+            if (part.type === 'text' && typeof part.text === 'string') {
+              const cleaned = sanitizeQoderSystemPrompt(part.text)
+              return cleaned.length > 0 ? { ...part, text: cleaned } : null
+            }
+            return part
+          })
+          .filter((part): part is Record<string, unknown> => part !== null)
+      } else {
+        textContent = sanitizeQoderSystemPrompt(textContent)
+      }
+    }
+    const content: string | ReadonlyArray<Record<string, unknown>> = parts ?? textContent
     const toolCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
       ? (message.tool_calls as QoderInferMessage['tool_calls'])
       : undefined
@@ -1312,7 +1429,8 @@ async function postQoderInfer(
   /** 最后一条 user 消息即本轮提问（其余作为历史）。 */
   const lastUser = [...messages].reverse().find((m) => m.role === 'user')
   const userText = qoderContentText(lastUser?.content)
-  const systemText = qoderContentText(lastUser === undefined ? '' : body.system ?? body.system_prompt)
+  const rawSystemText = qoderContentText(lastUser === undefined ? '' : body.system ?? body.system_prompt)
+  const systemText = sanitizeQoderSystemPrompt(rawSystemText)
 
   const model = findQoderModel(product, request.model)
   const maxTokens = typeof body.max_tokens === 'number' && Number.isSafeInteger(body.max_tokens) && body.max_tokens > 0
@@ -1346,8 +1464,9 @@ async function postQoderInfer(
   const prepared = await prepareQoderInfer({
     user: { uid: credential.uid, securityOauthToken: credential.accessToken },
     machineId: credential.extras[EXTRA_MACHINE_ID] ?? credential.uid,
-    metadata: { ...product.clientMetadata },
+    metadata: resolveQoderInferMetadata(product, request.model, model),
     host: product.encryptedInferBase,
+    clientVersion: DEFAULT_COSY_VERSION,
     ask: {
       modelKey: request.model,
       userText,
@@ -1373,11 +1492,10 @@ async function postQoderInfer(
   })
 
   // ⚠️ `prepared.headers` **必须原样透传**：其中的 `Authorization` 是 WASM 生成的
-  // `Bearer COSY.<载荷>.<签名>`。用普通 `Bearer <token>` 覆盖会导致
-  // `403 Signature invalid`（参考实现 `src/qoder-wasm.ts:649-655`）。
+  // `Bearer COSY.<载荷>.<签名>`。在此基础上补齐 `Cosy-MachineOS` 头。
   return await fetch(prepared.url, {
     method: 'POST',
-    headers: sanitizeQoderHeaders(prepared.headers),
+    headers: sanitizeQoderHeaders(withCosyMachineOsHeader(prepared.headers, credential)),
     body: prepared.body,
     // ⚠️ 超时由调用方的 `signal` 承担（见 `chat()` 的「首帧超时」说明）——
     // **不能**在这里挂 `AbortSignal.timeout`：fetch 的 signal 同样管着响应体，
@@ -1774,6 +1892,7 @@ function sashHeaders(
   if (useMachine && token !== undefined && type !== undefined) {
     headers['Cosy-MachineToken'] = token
     headers['Cosy-MachineType'] = type
+    headers['Cosy-MachineOS'] = credential.extras[EXTRA_MACHINE_OS] ?? DEFAULT_COSY_MACHINE_OS
     const code = credential.extras[EXTRA_MACHINE_CODE]
     if (code !== undefined) headers['Cosy-MachineCode'] = code
     const hostname = credential.extras[EXTRA_MACHINE_HOSTNAME]

@@ -1,4 +1,4 @@
-import { AlertTriangle, Boxes, Check, Coins, KeyRound, Loader2, Pin, PinOff, Search, Shuffle, Users, X } from 'lucide-react'
+import { AlertTriangle, Boxes, Check, Coins, KeyRound, Loader2, Lock, Pin, PinOff, Search, Shuffle, Users, X } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { PIN_META } from '@/components/PinBadge'
 import { Badge } from '@/components/ui/badge'
@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Sheet } from '@/components/ui/dialog'
 import { Input, Switch } from '@/components/ui/input'
 import { Empty, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
-import { useSetProviderDisabled } from '@/lib/config'
+import { usePermanentLocks, useSetPermanentLock, useSetProviderDisabled } from '@/lib/config'
 import { useProviderModels, useProviders, usePins, useSetPin, useToggleProviderModels } from '@/lib/queries'
 import { accountStatus, STATUS_META } from '@/lib/status'
 import type { Account, PinMode, Provider } from '@/lib/types'
@@ -143,6 +143,7 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
         {tab === 'accounts' && (
           <>
             <PinSection provider={provider} accounts={accounts} />
+            {provider.id === 'croli' && <CroliFreeTrialLockSection provider={provider} />}
             {reasons.length > 0 && (
               <div className="space-y-2 px-6 pt-5">
                 {reasons.map((r) => (
@@ -381,6 +382,49 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
             </span>
           </div>
         )}
+      </div>
+    </div>
+  )
+}
+
+/**
+ * Croli 专属直达开关：与「配置 → 安全与跨域 → 永久积分锁 → Croli」共享同一后端开关（permLocks['croli']），
+ * 避免维护两套互斥配置。开启后仅消耗每个账号每日 1,000 免费试用额度，耗尽即自动切换下一个账号并保护永久积分。
+ */
+function CroliFreeTrialLockSection({ provider }: { provider: Provider }) {
+  const locks = usePermanentLocks()
+  const setLock = useSetPermanentLock()
+  const on = Boolean(locks.data?.['croli'])
+
+  return (
+    <div className="px-6 pt-4">
+      <div className="flex items-start justify-between gap-3 rounded-xl border border-black/[0.06] bg-white px-4 py-3 shadow-xs dark:border-white/[0.07] dark:bg-[#121215]">
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="flex items-center gap-2">
+            <Lock className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+            <span className="text-[13px] font-medium">仅用今日免费额度（保护永久积分）</span>
+            {on && <Badge tone="success" dot>已开启</Badge>}
+          </div>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            {on
+              ? '已联动「永久积分锁」：单号每日 1,000 免费额度耗尽后自动切换下一个可用账号，绝不静默扣除永久积分；次日 08:00 补满后自动恢复。'
+              : '默认关闭：单号每日 1,000 免费额度用完后将继续扣除永久积分。多号池建议开启，优先轮流消耗每天免费额度。'}
+          </p>
+        </div>
+        <div className="pt-0.5">
+          <Switch
+            label="Croli 仅用今日免费额度"
+            checked={on}
+            disabled={!locks.data || setLock.isPending}
+            onCheckedChange={(locked) =>
+              setLock.mutate({
+                provider: 'croli',
+                name: provider.name,
+                locked,
+              })
+            }
+          />
+        </div>
       </div>
     </div>
   )
