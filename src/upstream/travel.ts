@@ -533,7 +533,8 @@ export async function useMakeupCard(
     env,
     'POST',
     '/activity/growth/makeup-cards/use',
-    JSON.stringify({ date: day, client_token: clientToken() }),
+    // 上游补登接口校验 `target_date`（`YYYY-MM-DD`），缺失会报 `invalid target_date format`；同时保留 `date` 兼容旧协议
+    JSON.stringify({ target_date: day, date: day, client_token: clientToken() }),
   )
   if (r.ok) return { used: true, detail: `已补登 ${day}` }
   if (/no.*card|card.*empty|没有|已用完|used/i.test(r.msg) || r.code === 10001) {

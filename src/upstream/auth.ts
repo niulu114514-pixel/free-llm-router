@@ -23,7 +23,7 @@
  * 表现为「轮询永远说 state 未知」（Go 侧进程内 map 在多实例下就是这个问题）。
  */
 
-import { callUpstream, classify, UpstreamError } from './client.js'
+import { callUpstream, classify, isGatewayAuthRejection, UpstreamError } from './client.js'
 import { cliCommonHeaders, type HeaderMap } from './headers.js'
 
 /** CLI 登录用的 UA（与 Go 侧 `panel/login.go:29` 一致）。 */
@@ -288,6 +288,22 @@ export async function refreshCredential(input: {
 
   const code = res.envelope?.code
   const msg = res.envelope?.msg ?? ''
+
+  // 防误杀（同步 workbuddy2api-hub v2.6.1 #92）：边缘网关/CDN 瞬时返回裸 HTML 401/403（无业务 JSON 信封、
+  // 无 invalid_grant/revoked）属于路由/网关抖动，按临时 waf_blocked 重试，绝不误判为 refreshToken 吊销。
+  const isBareHtmlAuthEdge =
+    res.envelope === undefined
+    && (res.httpStatus === 401 || res.httpStatus === 403)
+    && !/invalid_grant|revoked|refresh_token_expired/i.test(res.raw)
+    && (isGatewayAuthRejection(res.httpStatus, res.raw) || /^\s*(?:<!doctype\s+html|<html\b)/i.test(res.raw))
+  if (isBareHtmlAuthEdge) {
+    throw new UpstreamError({
+      kind: 'waf_blocked',
+      httpStatus: res.httpStatus,
+      message: `续期命中网关边缘 HTML ${res.httpStatus} 拦截（暂不标记需重登，稍后重试）：${res.raw.slice(0, 120)}`,
+      detail: res.raw.slice(0, 400),
+    })
+  }
 
   // 终态：refresh token 本身失效或被吊销（invalid_grant / revoked）→ 停止重试
   const isRevoked = /invalid_grant|revoked|refresh_token_expired/i.test(`${msg} ${res.raw}`)

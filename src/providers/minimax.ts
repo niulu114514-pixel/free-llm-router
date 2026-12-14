@@ -605,12 +605,18 @@ function parseMinimaxTokenGrant(
 ): ProviderCredential | undefined {
   const accessToken = mmString(record, 'access_token')
   if (accessToken === '') return undefined
-  const tokenType = mmString(record, 'token_type')
-  if (tokenType.toLowerCase() !== 'bearer') return undefined
+  // 容错（同步 XuexGao `2bf5ff2`）：只强要求 access_token，其余可选字段「有就校验、缺失容忍」，
+  // 避免国际站/部分响应省略 token_type / scope / expires_in 时被误判为无法登录。
+  const tokenType = mmString(record, 'token_type').toLowerCase()
+  if (tokenType !== '' && tokenType !== 'bearer') return undefined
   const scope = mmString(record, 'scope')
-  if (!scope.includes(MINIMAX_SCOPE)) return undefined
+  if (scope !== '' && !scope.includes(MINIMAX_SCOPE)) return undefined
   const expiresInSec = mmNumber(record, 'expires_in')
-  if (expiresInSec === undefined) return undefined
+  const expiresAtRaw = mmNumber(record, 'expires_at')
+  const expiresAt =
+    expiresInSec !== undefined
+      ? Date.now() + expiresInSec * 1000
+      : (expiresAtRaw !== undefined ? (expiresAtRaw < 1e12 ? expiresAtRaw * 1000 : expiresAtRaw) : Date.now() + 24 * 3600_000)
 
   const refreshToken = mmString(record, 'refresh_token')
   // ⚠️ uid 优先用服务端下发的 `account_id`。没有它时 `buildCredential`
@@ -622,8 +628,8 @@ function parseMinimaxTokenGrant(
     accessToken,
     accountId === '' ? undefined : accountId,
     refreshToken === '' ? undefined : refreshToken,
-    Date.now() + expiresInSec * 1000,
-    { scope },
+    expiresAt,
+    { scope: scope || MINIMAX_SCOPE },
   )
 }
 

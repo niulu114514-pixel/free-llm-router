@@ -378,17 +378,39 @@ function isHealthyCandidate(account: AccountState, now: number): boolean {
   return true
 }
 
+function isModelCoolingFor(account: AccountState, model: string | undefined, now: number): boolean {
+  if (!model) return false
+  const raw = (account as unknown as Record<string, unknown>).modelCooldowns
+  if (Array.isArray(raw)) {
+    return raw.some((item) => {
+      if (item === null || typeof item !== 'object') return false
+      const rec = item as Record<string, unknown>
+      return rec.model === model && typeof rec.until === 'number' && isActive(rec.until, now)
+    })
+  }
+  if (raw !== null && typeof raw === 'object') {
+    const entry = (raw as Record<string, unknown>)[model]
+    if (typeof entry === 'number') return isActive(entry, now)
+    if (entry !== null && typeof entry === 'object') {
+      const until = (entry as Record<string, unknown>).until
+      return typeof until === 'number' && isActive(until, now)
+    }
+  }
+  return false
+}
+
 /**
  * 筛选并按池优先级排列健康候选账号。
  *
  * - 剔除 `disabled` 及处于 `until` / `hardUntil` / `restrictedUntil` / `breakerUntil` / `degradeUntil` 冷却期的账号；
+ * - 若传入媒体 `model`（如 `hunyuan-tts-2.5`），优先跳过正在该模型局部冷却期的账号，避免反复命中限流号；
  * - `requireCredits: true` 时优先选有积分（临期积分优先、高余额优先）与未知积分账号，全 0 时才兜底使用零分账号。
  */
 export async function selectMediaCandidates(
   pool: DurableObjectStub<AccountPoolDO>,
   realm: string,
   providerId: string,
-  options: { now?: number; requireCredits?: boolean; exclude?: ReadonlySet<string> } = {},
+  options: { now?: number; requireCredits?: boolean; exclude?: ReadonlySet<string>; model?: string } = {},
 ): Promise<AccountState[]> {
   const now = options.now ?? Date.now()
   const accounts = await pool.listAccounts(realm, now)
@@ -404,7 +426,7 @@ export async function selectMediaCandidates(
     }
   }
 
-  const filtered = accounts
+  const healthy = accounts
     .map((account, index) => ({ account, index, tier: creditTier(account) }))
     .filter(({ account }) => {
       if ((account.provider ?? DEFAULT_PROVIDER) !== providerId) return false
@@ -415,6 +437,12 @@ export async function selectMediaCandidates(
       }
       return true
     })
+
+  // 媒体模型（如 TTS/ASR）局部冷却隔离：优先跳过正在该模型冷却中的号；仅当全部号均在局部冷却时才兜底保留
+  const notCooling = options.model
+    ? healthy.filter(({ account }) => !isModelCoolingFor(account, options.model, now))
+    : healthy
+  const filtered = notCooling.length > 0 ? notCooling : healthy
 
   if (options.requireCredits) {
     filtered.sort((a, b) => {
@@ -530,12 +558,14 @@ function applyAccountPenaltyIfNeeded(
   error: unknown,
   now: number,
   ctx?: ExecutionContext,
+  model?: string,
 ): void {
   if (typeof pool.applyFailure !== 'function') return
   if (error instanceof ThreeDNoCredentialError || isClientBadRequest(error) || isFetchEdgeFault(error)) return
 
-  let kind: 'soft' | 'hard' | 'breaker' | 'session_dead' | 'restricted' | undefined
+  let kind: 'soft' | 'hard' | 'breaker' | 'session_dead' | 'restricted' | 'model' | undefined
   let reason = redactThreeDSecrets(error instanceof Error ? error.message : String(error)).slice(0, 160)
+  let cause: 'rate_limited' | undefined
 
   if (error instanceof UpstreamError) {
     switch (error.kind) {
@@ -548,6 +578,15 @@ function applyAccountPenaltyIfNeeded(
         kind = 'restricted'
         break
       case 'rate_limited':
+        // 🔴 媒体/语音接口限流（如 /v2/audio/speech acquire quota failed）与对话配额池独立：
+        //    传了具体媒体模型时只做模型级局部冷却，绝不把整个健康聊天账号挂上 soft 冷却误伤对话选号。
+        if (model) {
+          kind = 'model'
+          cause = 'rate_limited'
+        } else {
+          kind = 'soft'
+        }
+        break
       case 'waf_blocked':
         kind = 'soft'
         break
@@ -559,8 +598,14 @@ function applyAccountPenaltyIfNeeded(
         break
       default:
         if (error.httpStatus === 402) kind = 'hard'
-        else if (error.httpStatus === 429) kind = 'soft'
-        else if (error.httpStatus >= 500) kind = 'breaker'
+        else if (error.httpStatus === 429) {
+          if (model) {
+            kind = 'model'
+            cause = 'rate_limited'
+          } else {
+            kind = 'soft'
+          }
+        } else if (error.httpStatus >= 500) kind = 'breaker'
         break
     }
     if (error.detail) {
@@ -569,13 +614,28 @@ function applyAccountPenaltyIfNeeded(
   } else {
     const c = classify(502, reason)
     if (c.kind === 'credit_exhausted') kind = 'hard'
-    else if (c.kind === 'rate_limited') kind = 'soft'
+    else if (c.kind === 'rate_limited') {
+      if (model) {
+        kind = 'model'
+        cause = 'rate_limited'
+      } else {
+        kind = 'soft'
+      }
+    }
   }
 
   if (kind === undefined) return
-  const task = pool.applyFailure({ uid, kind, now, reason }).catch((e: unknown) => {
-    console.warn('[media-router] applyFailure 写入失败：', e instanceof Error ? e.message : String(e))
-  })
+  const task = pool
+    .applyFailure({
+      uid,
+      kind,
+      now,
+      reason,
+      ...(kind === 'model' && model ? { model, cause } : {}),
+    })
+    .catch((e: unknown) => {
+      console.warn('[media-router] applyFailure 写入失败：', e instanceof Error ? e.message : String(e))
+    })
   if (ctx !== undefined) ctx.waitUntil(task)
   else void task
 }
@@ -654,6 +714,7 @@ export async function executeMediaWithFailover<T>(
       now,
       requireCredits: options.requireCredits,
       exclude: tried,
+      model: options.modelForStats,
     })
 
     let realmAttempts = 0
@@ -745,7 +806,7 @@ export async function executeMediaWithFailover<T>(
         }
 
         lastError = finalError
-        applyAccountPenaltyIfNeeded(pool, candidate.uid, finalError, Date.now(), options.ctx)
+        applyAccountPenaltyIfNeeded(pool, candidate.uid, finalError, Date.now(), options.ctx, options.modelForStats)
       }
     }
   }

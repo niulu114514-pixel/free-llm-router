@@ -466,7 +466,8 @@ export function normalizeModelId(id: string): string {
 }
 
 /**
- * 解析模型条目（`models.ts:87-100`）。
+ * 解析模型条目：对外 id 与去重键直接保留上游原始 `model_id`（同步 XuexGao `bbdbcae`），
+ * 防止带日期后缀的新版可用模型（如 `-1017`）被折叠成无权调用的裸 id 而静默吞掉。
  *
  * ⚠️ 过滤视觉（VL）模型：id 含 `-VL-` 或以 `-VL` 结尾的条目上下文小、
  * 不支持工具调用，不适合当 agent 主模型（源实现同样剔除）。
@@ -474,13 +475,12 @@ export function normalizeModelId(id: string): string {
 function parseModelEntry(entry: Record<string, unknown>, seen: Set<string>): { id: string; name: string } | undefined {
   const rawId = readString(entry, 'model_id')
   if (rawId.length === 0) return undefined
-  const id = normalizeModelId(rawId)
-  if (id.includes('-VL-') || id.endsWith('-VL')) return undefined
+  if (rawId.includes('-VL-') || rawId.endsWith('-VL')) return undefined
+  if (seen.has(rawId)) return undefined
+  seen.add(rawId)
   const rawName = readString(entry, 'model_name')
-  const name = rawName.length > 0 ? normalizeModelId(rawName) : id
-  if (seen.has(id)) return undefined
-  seen.add(id)
-  return { id, name }
+  const name = rawName.length > 0 ? rawName : normalizeModelId(rawId)
+  return { id: rawId, name }
 }
 
 /** 沿路径取数组（解析失败返回 undefined）。 */
