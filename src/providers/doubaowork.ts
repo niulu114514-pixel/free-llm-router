@@ -1142,6 +1142,7 @@ export interface DoubaoWorkQrPollResult {
 const QR_COMMON_QUERY: Readonly<Record<string, string>> = Object.freeze({
   aid: DOUBAOWORK_QR_AID,
   language: 'zh',
+  service: `${DOUBAOWORK_BASE_URL}/`,
   next: `${DOUBAOWORK_BASE_URL}/`,
   is_from_ttaccountsdk: '1',
   passport_jssdk_version: '4.4.6',
@@ -1219,6 +1220,7 @@ export async function startDoubaoWorkQrLogin(
       headers: {
         Accept: 'application/json',
         'User-Agent': buildDoubaoWorkUserAgent(),
+        Origin: DOUBAOWORK_BASE_URL,
         Referer: `${DOUBAOWORK_BASE_URL}/`,
       },
       signal: buildTimedSignal(signal, DOUBAOWORK_API_TIMEOUT_MS),
@@ -1305,12 +1307,16 @@ export async function pollDoubaoWorkQrLogin(
       })
     }
     const cookieHeader = serializeCookieMap(jar)
+    const csrfToken = jar['passport_csrf_token'] || jar['passport_csrf_token_default'] || ''
     const headers: Record<string, string> = {
       Accept: accept,
       'User-Agent': ua,
+      Origin: DOUBAOWORK_BASE_URL,
       Referer: `${DOUBAOWORK_BASE_URL}/`,
     }
     if (cookieHeader) headers['Cookie'] = cookieHeader
+    // 🔴 实测根因：字节 check_qrconnect 强校验 x-tt-passport-csrf-token，缺失必返 error_code=2035「非法请求」
+    if (csrfToken) headers['x-tt-passport-csrf-token'] = csrfToken
 
     let res: Response
     try {
@@ -1346,6 +1352,19 @@ export async function pollDoubaoWorkQrLogin(
     checkJson?.['data'] !== null && typeof checkJson?.['data'] === 'object' && !Array.isArray(checkJson?.['data'])
       ? (checkJson['data'] as Record<string, unknown>)
       : {}
+
+  // 严禁吞掉上游业务错误（如 error_code=2035 非法请求）：此前漏检 error_code 会把空 status 静默映成 waiting 死转圈
+  const checkErrCode = pickString(data, 'error_code')
+  if (checkErrCode !== '' && checkErrCode !== '0') {
+    const desc = pickString(data, 'description', 'message') || '未知错误'
+    throw new ProviderError({
+      provider: DOUBAOWORK_PROVIDER_ID,
+      httpStatus: checkRes.status,
+      retryable: false,
+      message: `豆包扫码状态校验失败（error_code=${checkErrCode}）：${desc}`,
+    })
+  }
+
   const rawStatus = String(data['status'] ?? '')
   const status = mapQrStatus(rawStatus)
 

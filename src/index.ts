@@ -3033,10 +3033,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           return json({
             done: false,
             status: polled.status,
-            message: polled.status === 'scanned' ? '已扫码，请在豆包 App 中确认登录…' : '等待扫码…',
+            message: polled.status === 'scanned' ? '已扫码，请在豆包 / 抖音 App 中确认登录…' : '等待扫码…',
           })
-        } catch {
-          return json({ done: false, status: 'waiting', message: '等待扫码…' })
+        } catch (err) {
+          const isRetryable = err instanceof ProviderError && err.retryable === true
+          const msg = err instanceof Error ? err.message : String(err)
+          console.warn(`[login:doubaowork] 扫码轮询异常（retryable=${isRetryable}）：${msg}`)
+          if (isRetryable) {
+            return json({ done: false, status: 'waiting', message: '等待扫码…' })
+          }
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json({ done: false, status: 'failed', message: msg || '豆包扫码登录失败，请重新发起' })
         }
       }
       // ── raccoon：新版 IAM 微信扫码（服务端签发 qr-...，扫码后激活 IAM 会话并补全 user_info） ──

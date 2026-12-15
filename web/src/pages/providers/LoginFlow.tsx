@@ -336,7 +336,7 @@ function WaitingPrompt({
       ) : qrImg || qrSvg ? (
         <>
           <p className="text-[13px]">
-            {providerId === 'doubaowork' ? '用豆包 App 扫描下方二维码完成授权：' : '用微信扫描下方二维码完成授权：'}
+            {providerId === 'doubaowork' ? '用豆包 App 或抖音 App 扫描下方二维码完成授权：' : '用微信扫描下方二维码完成授权：'}
           </p>
           <div className="mt-3 inline-block rounded-lg border bg-white p-2">
             <img src={qrImg || qrSvg} alt="登录二维码" width={180} height={180} referrerPolicy="no-referrer" />

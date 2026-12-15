@@ -200,7 +200,7 @@ test('DoubaoWork: 凭据解析（裸 Cookie / Cookie JSON / 完整 JSON）与防
 
 test('DoubaoWork: 纯 HTTP 扫码登录完整链路与非 *.doubao.com 跳链拦截', async () => {
   const seenUrls: string[] = []
-  const mockFetch = (async (input: string | URL | Request): Promise<Response> => {
+  const mockFetch = (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
     seenUrls.push(url)
 
@@ -219,9 +219,14 @@ test('DoubaoWork: 纯 HTTP 扫码登录完整链路与非 *.doubao.com 跳链拦
     }
 
     if (url.includes('/passport/web/check_qrconnect/')) {
+      const hdrs = new Headers(init?.headers)
+      assert.equal(hdrs.get('x-tt-passport-csrf-token'), 'csrf_qr', 'check_qrconnect 必须携带 x-tt-passport-csrf-token 防 2035 非法请求')
+      assert.equal(hdrs.get('origin'), 'https://www.doubao.com')
+      assert.ok(url.includes('service='), 'check_qrconnect 必须携带 service 参数')
       return new Response(
         JSON.stringify({
           data: {
+            error_code: 0,
             status: 'confirmed',
             redirect_url: 'https://www.doubao.com/passport/sso/callback?ticket=ok',
           },
@@ -283,6 +288,17 @@ test('DoubaoWork: 纯 HTTP 扫码登录完整链路与非 *.doubao.com 跳链拦
   await assert.rejects(
     () => pollDoubaoWorkQrLogin({ token: 'tok' }, undefined, evilFetch),
     (err: unknown) => err instanceof ProviderError && /白名单/.test(err.message),
+  )
+
+  // error_code=2035 等上游业务拒绝对话绝不可静默映射为 waiting 死转圈
+  const err2035Fetch = (async () =>
+    new Response(
+      JSON.stringify({ data: { error_code: 2035, description: '非法请求' }, message: 'error' }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )) as typeof fetch
+  await assert.rejects(
+    () => pollDoubaoWorkQrLogin({ token: 'tok', cookies: { passport_csrf_token: 'c1' } }, undefined, err2035Fetch),
+    (err: unknown) => err instanceof ProviderError && /2035/.test(err.message) && err.retryable === false,
   )
 })
 

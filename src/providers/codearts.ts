@@ -2592,7 +2592,8 @@ export const codeartsProvider: Provider = {
    */
   shouldRotate(status: number, detail?: string): boolean {
     if (detail !== undefined) {
-      if (/TM\.000010051/i.test(detail)) return false
+      // 81011 内容安全审核拒答与 TM.000010051 无权调用均属请求级拒绝，绝不换号或罚账号冷却
+      if (/TM\.000010051|\b81011\b/i.test(detail)) return false
       if (/TM\.00001050|TM\.00000001/i.test(detail)) return true
     }
     if (status === 429 || status === 402 || status === 401 || status === 403) return true
