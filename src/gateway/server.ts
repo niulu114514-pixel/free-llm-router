@@ -686,7 +686,7 @@ export function refineModelScoped(
   // ⚠️ `10605`（上游排队）也是**模型级**：排队挤的是某个模型的推理队列，
   // 不是这个账号坏了。归到模型级 ⇒ 只冷却该模型，换模型立刻可用。
   // （2026-10-21 审查补，M3 指出 503 会被误判成 breaker。）
-  if (code === 6004 || code === 14003 || code === 11134 || code === 110 || code === 10605) {
+  if (code === 6004 || code === 14003 || code === 11134 || code === 110 || code === 112 || code === 10605) {
     return { dimension: 'model', code, resetAt }
   }
   // ⚠️ 文案兜底（第二道腿）：上游换码值时仍能判对。只认「模型」语义的措辞，
@@ -4406,6 +4406,11 @@ export async function describeNoAccount(
 function isProviderAuthFailure(providerId: string, status: number, detail: string): boolean {
   if (providerId === 'codearts') {
     return isCodeArtsAuthFailure(status, detail)
+  }
+  if (providerId === 'qoder' || providerId === 'qodercn') {
+    // 业务码 110/112（额度/套餐限制）与排队 10605 都不是鉴权失败：
+    // 不能因为上游用 403 返回就触发一次无意义的 refresh（会白白轮换 refresh_token）。
+    if (/'?code'?\s*:\s*"?(?:110|112)"?|"pricingUrl"\s*:|billing daily count exceeded/i.test(detail)) return false
   }
   if (providerId === 'croli') {
     // Croli 设备签名门槛 / 3 台设备上限 / 账号封禁均返回 HTTP 403，属于设备或账号状态而非 JWT 过期，

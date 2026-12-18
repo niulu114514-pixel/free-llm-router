@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { auth } from '@/lib/api'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -43,7 +44,13 @@ import { toast } from 'sonner'
 
 type Tab = 'image' | 'video' | 'audio' | '3d' | 'search' | 'fetch'
 
-const SIZES = ['1024x1024', '1024x768', '768x1024'] as const
+const SIZES = ['1024x1024', '1536x1536', '1536x1024', '1024x1536', '2048x2048'] as const
+const QUALITIES = [
+  { value: '', label: '默认' },
+  { value: 'low', label: 'low' },
+  { value: 'medium', label: 'medium' },
+  { value: 'high', label: 'high' },
+] as const
 const ASPECTS = ['16:9', '9:16', '1:1'] as const
 const SECONDS = [4, 5, 8, 10] as const
 const THREE_D_MODELS = [
@@ -55,13 +62,13 @@ const THREE_D_FORMATS = ['GLB', 'OBJ', 'FBX', 'STL', 'USDZ'] as const
 /**
  * 生图可选模型。
  *
- * ⚠️ 只列**实测可用**的。`/v1/models` 里虽然还有 `hunyuan-image-alpha`，
- * 但上游会回 `route config not found`（2026-11-09 实测），列进 UI 只会让人点了报错。
- * 等上游真接上再补。
+ * 国际版走 hy-image-3.5；国内版走 hunyuan-image-alpha（改图自动映射为
+ * hunyuan-image-alpha-edit）。空值表示由服务端按可用账号池自动选择。
  */
 const IMAGE_MODELS = [
-  { value: '', label: '默认（hy-image-3.5）' },
-  { value: 'hy-image-3.5', label: '混元 hy-image-3.5' },
+  { value: '', label: '默认（自动）' },
+  { value: 'hy-image-3.5', label: 'hy-image-3.5（国际）' },
+  { value: 'hunyuan-image-alpha', label: 'hunyuan-image-alpha（国内）' },
 ] as const
 
 /**
@@ -103,11 +110,7 @@ export function MediaPage() {
       <div className="border-primary/25 bg-primary/[0.05] mb-4 flex items-start gap-2.5 rounded-lg border px-4 py-3 text-[13px] leading-relaxed">
         <AlertTriangle className="text-primary mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
         <div className="min-w-0 space-y-1">
-          <span>
-            生图与视频<b>只有国际版账号</b>可用（国内账号实测返回 401，是腾讯网关层直接拒的）。
-            没有国际版账号时请先到「供应商与账号」登录一个，否则会提示
-            <code className="bg-black/[0.06] dark:bg-white/[0.08] mx-1 rounded px-1 py-0.5 font-mono text-[11.5px]">unsupported_realm</code>。
-          </span>
+          <span>生图 / 改图支持国际版（hy-image-3.5）与国内版（hunyuan-image-alpha，改图自动用 hunyuan-image-alpha-edit），按所选模型路由到对应账号池；视频只有国际版账号可用。没有可用账号时会提示 no_available_account。</span>
           <span className="text-muted-foreground block text-xs">
             语音（TTS / ASR）、混元 3D 生成、联网检索与抓网页同时支持国内版与国际版账号自动选号与容灾。
           </span>
@@ -147,8 +150,55 @@ export function MediaPage() {
  * ⚠️ 代理也可能失败（签名过期 / 网络）。这时不能留个破图标让人猜，
  *    要明确说「预览失败，可以点下载或打开」。
  */
+function mediaFetch(url: string): Promise<Response> {
+  return fetch(mediaProxyUrl(url), {
+    headers: { authorization: `Bearer ${auth.get()}` },
+  })
+}
+
+/**
+ * 带鉴权取回同源代理的媒体字节并转 blob URL。
+ * <img>/<video> 不会自动带 Authorization 头，直接写 src=代理地址会 401。
+ */
+function useMediaBlobUrl(url: string): { src: string; loading: boolean; failed: boolean } {
+  const [state, setState] = useState<{ src: string; loading: boolean; failed: boolean }>({
+    src: '',
+    loading: true,
+    failed: false,
+  })
+  useEffect(() => {
+    let alive = true
+    let objectUrl = ''
+    setState({ src: '', loading: true, failed: false })
+    if (url === '') {
+      setState({ src: '', loading: false, failed: true })
+      return
+    }
+    if (/^data:image\//i.test(url)) {
+      setState({ src: url, loading: false, failed: false })
+      return
+    }
+    mediaFetch(url)
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`)
+        const blob = await res.blob()
+        if (!alive) return
+        objectUrl = URL.createObjectURL(blob)
+        setState({ src: objectUrl, loading: false, failed: false })
+      })
+      .catch(() => {
+        if (alive) setState({ src: '', loading: false, failed: true })
+      })
+    return () => {
+      alive = false
+      if (objectUrl !== '') URL.revokeObjectURL(objectUrl)
+    }
+  }, [url])
+  return state
+}
+
 function ImagePreview({ url, index }: { url: string; index: number }) {
-  const [failed, setFailed] = useState(false)
+  const { src, loading, failed } = useMediaBlobUrl(url)
 
   if (failed) {
     return (
@@ -166,28 +216,79 @@ function ImagePreview({ url, index }: { url: string; index: number }) {
     )
   }
 
+  if (loading) {
+    return (
+      <div className="bg-muted/30 flex aspect-square w-full items-center justify-center">
+        <Loader2 className="text-muted-foreground size-5 animate-spin" />
+      </div>
+    )
+  }
+
   return (
     <img
-      src={mediaProxyUrl(url)}
+      src={src}
       alt={`生成结果 ${index + 1}`}
       className="aspect-square w-full object-cover"
       loading="lazy"
-      onError={() => setFailed(true)}
     />
   )
+}
+
+function VideoPreview({ url }: { url: string }) {
+  const { src, loading, failed } = useMediaBlobUrl(url)
+  if (failed) {
+    return (
+      <div className="bg-muted/30 text-muted-foreground flex aspect-video w-full items-center justify-center text-xs">
+        视频预览加载失败（链接可能已过期）
+      </div>
+    )
+  }
+  if (loading) {
+    return (
+      <div className="bg-muted/30 flex aspect-video w-full items-center justify-center">
+        <Loader2 className="text-muted-foreground size-5 animate-spin" />
+      </div>
+    )
+  }
+  return <video src={src} controls playsInline className="w-full rounded-xl ring-1 ring-black/10" />
+}
+
+function AuthedImage({ url, alt, className }: { url: string; alt: string; className: string }) {
+  const { src, loading, failed } = useMediaBlobUrl(url)
+  if (failed) {
+    return (
+      <div className="text-muted-foreground flex aspect-video w-full items-center justify-center text-xs">
+        预览加载失败
+      </div>
+    )
+  }
+  if (loading) {
+    return (
+      <div className="flex aspect-video w-full items-center justify-center">
+        <Loader2 className="text-muted-foreground size-4 animate-spin" />
+      </div>
+    )
+  }
+  return <img src={src} alt={alt} className={className} loading="lazy" />
 }
 
 function MediaActions({ url, filename }: { url: string; filename: string }) {
   const [busy, setBusy] = useState(false)
 
+  const fetchBlob = async (): Promise<Blob> => {
+    if (/^data:/i.test(url)) {
+      const res = await fetch(url)
+      return await res.blob()
+    }
+    const res = await mediaFetch(url)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    return await res.blob()
+  }
+
   const download = async () => {
     setBusy(true)
     try {
-      const res = await fetch(mediaProxyUrl(url), {
-        headers: { authorization: `Bearer ${localStorage.getItem('wb_api_key') ?? ''}` },
-      })
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const blob = await res.blob()
+      const blob = await fetchBlob()
       const objectUrl = URL.createObjectURL(blob)
       const a = document.createElement('a')
       a.href = objectUrl
@@ -203,9 +304,30 @@ function MediaActions({ url, filename }: { url: string; filename: string }) {
     }
   }
 
+  const open = async () => {
+    const win = window.open('', '_blank')
+    setBusy(true)
+    try {
+      const blob = await fetchBlob()
+      const objectUrl = URL.createObjectURL(blob)
+      if (win) {
+        win.opener = null
+        win.location.href = objectUrl
+      } else {
+        window.open(objectUrl, '_blank', 'noopener')
+      }
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)
+    } catch (e) {
+      win?.close()
+      toast.error('打开失败', { description: e instanceof Error ? e.message : String(e) })
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <>
-      <Button size="sm" variant="outline" className="bg-white/90 text-black hover:bg-white" onClick={() => window.open(url, '_blank', 'noopener')}>
+      <Button size="sm" variant="outline" className="bg-white/90 text-black hover:bg-white" onClick={() => void open()} disabled={busy}>
         <ExternalLink /> 打开
       </Button>
       <Button size="sm" variant="outline" className="bg-white/90 text-black hover:bg-white" onClick={download} disabled={busy}>
@@ -292,22 +414,26 @@ function ImageTab() {
   const [prompt, setPrompt] = useState('')
   const [size, setSize] = useState<string>(SIZES[0])
   const [model, setModel] = useState<string>('')
+  const [quality, setQuality] = useState<string>('')
   const [source, setSource] = useState('')
   const [mode, setMode] = useState<'text' | 'img2img'>('text')
 
   const busy = gen.isPending || edit.isPending
   const run = () => {
     if (prompt.trim() === '') return
-    // model 为空串时不传，由上游用自己的默认模型
-    const m = model === '' ? {} : { model }
+    // model 为空串时不传，由服务端按可用账号池选择默认模型
+    const opts = {
+      ...(model === '' ? {} : { model }),
+      ...(quality === '' ? {} : { quality }),
+    }
     if (mode === 'img2img') {
       if (source === '') {
         toast.error('请先选择一张参考图')
         return
       }
-      edit.mutate({ prompt: prompt.trim(), image: [source], size, ...m })
+      edit.mutate({ prompt: prompt.trim(), image: [source], size, ...opts })
     } else {
-      gen.mutate({ prompt: prompt.trim(), size, ...m })
+      gen.mutate({ prompt: prompt.trim(), size, ...opts })
     }
   }
 
@@ -360,6 +486,8 @@ function ImageTab() {
           <Segmented value={size} onChange={setSize} options={SIZES.map((s) => ({ value: s, label: s }))} />
           <span className="text-muted-foreground ml-2 text-xs">模型</span>
           <Segmented value={model} onChange={setModel} options={IMAGE_MODELS.map((m) => ({ value: m.value, label: m.label }))} />
+          <span className="text-muted-foreground ml-2 text-xs">画质</span>
+          <Segmented value={quality} onChange={setQuality} options={QUALITIES.map((q) => ({ value: q.value, label: q.label }))} />
           <div className="ml-auto flex items-center gap-2">
             {busy && <Badge tone="warning">生成中，约 10–15 秒</Badge>}
             <Button onClick={run} disabled={busy || prompt.trim() === ''}>
@@ -384,16 +512,18 @@ function ImageTab() {
         {data && (
           <div className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-              {data.data.map((img, i) => (
-                <div key={img.url} className="group ring-foreground/10 relative overflow-hidden rounded-xl ring-1">
-                  {/* ⚠️ 必须走同源代理：直链是跨域 COS，浏览器带 Referer 会被防盗链拦掉，
-                      表现就是「破图标 + 一堆空白」（实测）。代理之后浏览器当成同源资源。 */}
-                  <ImagePreview url={img.url} index={i} />
-                  <div className="absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-gradient-to-t from-black/70 to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100">
-                    <MediaActions url={img.url} filename={`generated-${Date.now()}-${i + 1}.png`} />
+              {data.data.map((img, i) => {
+                const imgUrl = img.url ?? (img.b64_json ? `data:image/png;base64,${img.b64_json}` : '')
+                return (
+                  <div key={`${imgUrl}-${i}`} className="group ring-foreground/10 relative overflow-hidden rounded-xl ring-1">
+                    {/* 预览走带鉴权的同源代理（取 blob），直链跨域 COS 带 Referer 会被防盗链拦掉 */}
+                    <ImagePreview url={imgUrl} index={i} />
+                    <div className="absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-gradient-to-t from-black/70 to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100">
+                      <MediaActions url={imgUrl} filename={`generated-${Date.now()}-${i + 1}.png`} />
+                    </div>
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
             <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums">
               <span>共 {data.data.length} 张</span>
@@ -540,13 +670,8 @@ function VideoTab() {
 
             {task.status === 'completed' && (task.data ?? []).map((v) => (
               <div key={v.url} className="space-y-2">
-                {/* 同图片：跨域直链在 <video> 里同样加载不出（只有进度条没有画面） */}
-                <video
-                  src={mediaProxyUrl(v.url)}
-                  controls
-                  playsInline
-                  className="w-full rounded-xl ring-1 ring-black/10"
-                />
+                {/* 同图片：跨域直链在 <video> 里同样加载不出，且 <video> 不会带鉴权头 */}
+                <VideoPreview url={v.url} />
                 <div className="flex flex-wrap items-center gap-2">
                   <MediaActions url={v.url} filename={`video-${Date.now()}.mp4`} />
                   <span className="text-warning text-xs">直链约 12 小时后失效，需要请立即下载</span>
@@ -762,11 +887,10 @@ function ThreeDTab() {
                     <div key={`${fileUrl}-${idx}`} className="min-w-0 rounded-xl border p-3.5">
                       {file.PreviewImageUrl && (
                         <div className="bg-muted/30 mb-3 overflow-hidden rounded-lg">
-                          <img
-                            src={mediaProxyUrl(file.PreviewImageUrl)}
+                          <AuthedImage
+                            url={file.PreviewImageUrl}
                             alt={`3D 预览 ${idx + 1}`}
                             className="aspect-video w-full object-contain"
-                            loading="lazy"
                           />
                         </div>
                       )}

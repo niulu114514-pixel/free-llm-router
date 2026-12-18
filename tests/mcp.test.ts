@@ -60,13 +60,14 @@ test('MCP：通知（无 id）不回响应', async () => {
   assert.equal(res, undefined, '⚠️ 通知按规范不得回响应（回了会让部分客户端报协议错）')
 })
 
-test('MCP：tools/list 回全部 7 个工具（含视频与 3D），且 schema 合法', async () => {
+test('MCP：tools/list 回全部 8 个工具（含改图、视频与 3D），且 schema 合法', async () => {
   const res = await handleMcp(rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list' }), emptyEnv)
   const j = await res!.json() as { result: { tools: Array<Record<string, unknown>> } }
   const names = j.result.tools.map((t) => t.name)
   assert.deepEqual(
     names.sort(),
     [
+      'edit_image',
       'generate_3d',
       'generate_image',
       'generate_video',
@@ -334,7 +335,7 @@ test('🔴 agenttool 返回「裸对象」而非 code 信封，必须都认（�
 test('🔴 生图必须带 model（不带时上游回 14401 route config not found）', () => {
   const src = readFileSync('src/upstream/media.ts', 'utf8')
   assert.ok(/INTl_IMAGE_MODEL/.test(src), '必须有默认图像模型常量')
-  assert.ok(/input\.model \?\? ''\)\.trim\(\) \|\| INTl_IMAGE_MODEL/.test(src),
+  assert.ok(/parseImageModelPrefix\(input\.model \?\? ''\)\.model \|\| INTl_IMAGE_MODEL/.test(src),
     '⚠️ 调用方没给 model 时必须填默认值')
   assert.ok(/model,/.test(src), '⚠️ 请求体必须带 model 字段')
 })

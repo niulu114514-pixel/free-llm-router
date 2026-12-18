@@ -160,6 +160,15 @@ export interface CheckinResult {
   gained: number
   /** 可读说明。 */
   detail: string
+  /**
+   * 是否需要用户人工到官方客户端/网页处理（例如豆包工作需电脑版签到、
+   * 商汤小浣熊需官网滑块领取）。
+   *
+   * ⚠️ `alreadyDone=false, gained=0, requiresManual=true` 表示「没有代签成功」，
+   * 调用方**绝不能**把它记成 `lastCheckinDay`/`noteSuccess` —— 否则面板和日志
+   * 会谎报今日已签到，用户第二天才发现积分没到账。
+   */
+  requiresManual?: boolean
 }
 
 /**

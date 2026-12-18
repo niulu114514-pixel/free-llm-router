@@ -68,7 +68,7 @@ export const PROVIDERS: readonly Provider[] = [
 ]
 
 /** 默认供应商 id（裸模型名回落到它）。 */
-export const DEFAULT_PROVIDER = PROVIDERS[0]?.id ?? 'workbuddy'
+export const DEFAULT_PROVIDER = PROVIDERS[0]?.id ?? 'buddy'
 
 /** 全部已注册的供应商 id。 */
 export function providerIds(): string[] {

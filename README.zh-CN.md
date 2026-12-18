@@ -147,12 +147,12 @@ npm run deploy
 
 ## 媒体、混元 3D、语音与 MCP
 
-- **生图 / 改图**：`POST /v1/images/generations`、`POST /v1/images/edits`
+- **生图 / 改图**：`POST /v1/images/generations`、`POST /v1/images/edits`（支持 JSON 与 OpenAI SDK multipart；国际版 `hy-image-3.5`、国内版 `hunyuan-image-alpha` / 改图自动 `hunyuan-image-alpha-edit`；支持 `response_format=b64_json`）
 - **视频生成**：`POST /v1/videos/generations`、`GET /v1/videos/tasks`
 - **混元 3D**：`POST /v1/3d/generations`、`GET /v1/3d/tasks`、`GET /v1/3d/:jobId`（支持 `GLB` / `OBJ` / `FBX` / `STL` / `USDZ`）
 - **语音合成 / 识别**：`POST /v1/audio/speech`（TTS）、`POST /v1/audio/transcriptions`（ASR）
 - **联网检索与抓取**：`POST /v1/search`、`POST /v1/fetch`、伪模型 `wb-search` / `wb-fetch` / `wb-search-fetch`，及 Anthropic / Responses 托管网页工具自动预检索注入
-- **MCP 服务**：`/mcp` 原生暴露 7 项工具供 Agent 自动发现调用
+- **MCP 服务**：`/mcp` 原生暴露 8 项工具供 Agent 自动发现调用
 
 ---
 
@@ -202,9 +202,9 @@ CN_UPSTREAM_PROXY=http://127.0.0.1:18118
 |---|---|---|
 | **WorkBuddy / Buddy / 网关 / 小浣熊** | [`niyouqianma/workbuddy2api-hub`](https://github.com/niyouqianma/workbuddy2api-hub) | 已同步至 `v2.5.2`（2026-12-10）：`5.11.7` 国际版头、`11-128` 三阶抢救、`6004` 降级链、`invalid_grant` 诊断、去 `choices:[]`、HTTP 500 延迟刷新、去 `hy3`、`-sg` 自适应、小浣熊 `v1.1.0` |
 | **多供应商核心母本** | [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) | 已同步至 2026-12-09：Raccoon `iam/confirm` 与 `setting_info` 签到、ZCode `4.1.2` + CDN `GLM-5.4`、Qoder `1.1.79` + `app` 场景、CodeArts UA/DPoP/TM 错误码、TRAE `session_id`/tools 归一、MiniMax `page_size=100`、ModelScope `.ai` 与僵尸模型过滤、OpenCode `/inference`、Cline 与 Loomy 更新 |
-| **字节豆包工作（DoubaoWork）** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | 已同步至 2026-12-10：纯 HTTP 扫码登录、`brief_list` 动态目录、SSE `10040/10000` 思考正文分离、HTTP 200 额度墙拦截、三接口额度聚合、只读签到防作废红线 |
+| **字节豆包工作（DoubaoWork）** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | 已同步至 2026-12-17：Cookie 导入默认 web 档（`aid=497858`）、扫码 `2156` 频控可重试、`launch` 补齐 `web_id`/`ttwid`、`brief_list` + `/chat/` SSR `modeSelectData` 目录、工具调用桥接、SSE `10040/10000` 分离、HTTP 200 额度墙拦截、三接口额度聚合、只读签到（`requiresManual`） |
 | **鳄鱼头 Croli AI** | [`DaBinBinah/croli-bridge`](https://github.com/DaBinBinah/croli-bridge)<br>[`quinn929/magpie-croli-free`](https://github.com/quinn929/magpie-croli-free)<br>[`MYCF711/magpie-croli`](https://github.com/MYCF711/magpie-croli)<br>[`qaz139688/magpie-croli`](https://github.com/qaz139688/magpie-croli) | 已同步至 `croli-bridge v0.1.7` / `magpie-croli-free v0.6.3`（2026-12-10）：Clerk OAuth PKCE、零客户端纯 Web Crypto P-256 DER 设备自注册与请求签名、`Croli/0.0.22` UA、每日签到+首聊（+300/天） |
-| **阿里 Qoder / QoderCN** | [`shuishuipingan/qoder2api-hub`](https://github.com/shuishuipingan/qoder2api-hub)<br>[`EchoPing07/Qoder-2API-Go`](https://github.com/EchoPing07/Qoder-2API-Go)<br>[`Zhengyuuuui/qoder2api`](https://github.com/Zhengyuuuui/qoder2api) | `v1.10.7`（2026-12-07）：`app` 场景解锁 `QoDuck`/`HungerG`、系统提示身份清洗与别名清理 |
+| **阿里 Qoder / QoderCN** | [`shuishuipingan/qoder2api-hub`](https://github.com/shuishuipingan/qoder2api-hub)<br>[`EchoPing07/Qoder-2API-Go`](https://github.com/EchoPing07/Qoder-2API-Go)<br>[`Zhengyuuuui/qoder2api`](https://github.com/Zhengyuuuui/qoder2api) | 已同步至 2026-12-17：`112`/`pricingUrl` 归额度族（不再误触发续期）、排队预算 300s 且不封顶单次等待、`Cosy-Version: 0.4.8`、国际版最小机器头重试 + 国内版 `/daily-check-in` 兜底 |
 | **智谱 ZCode** | [`dengyie/zcode2api`](https://github.com/dengyie/zcode2api)<br>[`D3-vin/Zcode2Api`](https://github.com/D3-vin/Zcode2Api) | `v2.7.96` / `v1.1.3`（2026-12-06）：`4.1.2` 三段版本、CDN `GLM-5.4`、`3012` 分类 |
 | **华为云 CodeArts** | [`HITZY2002/codearts2api`](https://github.com/HITZY2002/codearts2api)<br>[`hulibuld/dsh-get-it-for-free`](https://github.com/hulibuld/dsh-get-it-for-free) | `2026-12-09`：活动 ID `34`、`deepseek-v4.1-flash-1017`、`maas_type: benefit` 回退 |
 | **字节 TRAE** | [`NextAgentX/qoder-trae-workbuddy-switch`](https://github.com/NextAgentX/qoder-trae-workbuddy-switch)<br>[`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub) | `2026-12-10` / `v1.9.0`：SOLO 通道扩展与下线模型过滤 |

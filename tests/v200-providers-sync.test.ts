@@ -1339,7 +1339,7 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
       return jsonResponse({ code: 0, data: {} })
     }
     if (url.includes('/api/web/points/v2/bills')) {
-      return jsonResponse({ code: 0, data: { bills: [{ biz_type: 'daily_grant', points: 300, created_at: Math.floor(now / 1000) }] } })
+      return jsonResponse({ code: 0, data: { items: [{ biz_type: 'daily_grant', points: 300, created_at: Math.floor(now / 1000) }] } })
     }
     if (url.includes('/api/web/points/v1/balance')) {
       return jsonResponse({ code: 0, data: { available_points: 3300, daily_points: 300 } })

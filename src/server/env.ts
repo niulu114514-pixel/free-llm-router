@@ -14,8 +14,10 @@
 import { DatabaseSync } from 'node:sqlite'
 import fs from 'node:fs'
 import path from 'node:path'
+import { lookup } from 'node:dns/promises'
 import { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import { TaskRunnerDO } from '../taskrunner/TaskRunnerDO.js'
+import { setHostAddressResolver } from '../upstream/media.js'
 import { NodeDurableObjectNamespace } from './namespace.js'
 import type { Env } from '../env.js'
 
@@ -39,6 +41,11 @@ function toBase64Url(bytes: Uint8Array): string {
  * 组装并初始化 Node.js 运行时环境。
  */
 export function createNodeRuntime(databasePath?: string): NodeRuntimeContext {
+  // 直连抓取回退的 SSRF 防护：Node 侧做真实 DNS 解析并拒绝解析到内网/保留地址的域名。
+  setHostAddressResolver(async (hostname) => {
+    const results = await lookup(hostname, { all: true, verbatim: true })
+    return results.map((r) => r.address)
+  })
   const dbFile = databasePath || process.env.DATABASE_PATH || './data/router.db'
   const dir = path.dirname(path.resolve(dbFile))
   if (!fs.existsSync(dir)) {

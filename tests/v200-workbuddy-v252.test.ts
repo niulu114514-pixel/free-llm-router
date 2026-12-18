@@ -645,8 +645,8 @@ test('models：移除 hy3 静态元数据，过滤媒体与非对话模型，丢
     catalog.map((m) => m.id),
     ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-sg', 'glm-5.3'],
   )
-  // -sg 变体自动继承基础模型快照档位
-  assert.deepEqual(catalog[1]?.reasoningEfforts, ['low', 'high', 'max'])
+  // -sg 变体自动继承基础模型快照档位（含 medium 与 xhigh，不含 max）
+  assert.deepEqual(catalog[1]?.reasoningEfforts, ['low', 'medium', 'high', 'xhigh'])
   assert.equal(isNonChatModel('deepseek-v4.1-flash-sg'), false)
   assert.equal(isNonChatModel('deepseek-v4.1-flash-x'), true)
 })

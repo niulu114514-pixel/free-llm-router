@@ -99,16 +99,24 @@ test("⚠️ CSP 的 form-action 只允许同源（登录表单要能提交，�
   assert.ok(!/form-action[^;]*(\*|https?:)/.test(CSP), 'form-action 不得放开外部域')
 })
 
-test('⚠️ img-src 只额外放开微信官方二维码域名（不得用通配 https:）', () => {
+test("⚠️ img-src 只额外放开 blob: 与微信官方二维码域名（不得用通配 https:）", () => {
   const m = /img-src ([^;]*)/.exec(CSP)
   assert.ok(m, '应有 img-src')
-  assert.deepEqual(m[1].trim().split(/\s+/), ["'self'", 'data:', 'https://open.weixin.qq.com'])
+  assert.deepEqual(m[1].trim().split(/\s+/), ["'self'", 'data:', 'blob:', 'https://open.weixin.qq.com'])
 })
 
 test("⚠️ media-src 只放开同源与 blob:（供面板音频试听与视频代理预览，不得放开外部域）", () => {
   const m = /media-src ([^;]*)/.exec(CSP)
   assert.ok(m, '应有 media-src')
   assert.deepEqual(m[1].trim().split(/\s+/), ["'self'", 'blob:'])
+})
+
+test('媒体预览不得把需要鉴权的代理地址直接写进 <img>/<video> src', () => {
+  const sources = webSources()
+  const mediaPage = sources.get('pages/MediaPage.tsx') ?? ''
+  assert.ok(mediaPage.length > 0, '应能读取 MediaPage.tsx')
+  assert.equal(/src=\{mediaProxyUrl\(/.test(mediaPage), false, '<img>/<video> 不会带 Authorization，必须带鉴权 fetch 成 blob URL')
+  assert.ok(/useMediaBlobUrl/.test(mediaPage))
 })
 
 // ─────────────────────── 资源路由（嵌入的单页面板） ───────────────────────

@@ -411,17 +411,19 @@ export const useResetApiKeyUsage = () =>
 // 前端**不需要**拼参数 —— 拼了反而会在没有国际账号的部署上写死错误值。
 
 export interface GeneratedImage {
-  url: string
+  url?: string
+  b64_json?: string
   size?: string
+  revised_prompt?: string
 }
 
 export function useGenerateImage() {
-  return useMutation<{ created: number; data: GeneratedImage[]; usage?: { credit?: number } }, Error, { prompt: string; size?: string; model?: string }>({
+  return useMutation<{ created: number; data: GeneratedImage[]; usage?: { credit?: number } }, Error, { prompt: string; size?: string; model?: string; quality?: string; response_format?: string }>({
     mutationFn: (v) =>
       api('/v1/images/generations', {
         json: v,
-        // ⚠️ 上游出图实测 10~15 秒，默认 30 秒够，但给到 120 秒避免慢时有假超时
-        timeoutMs: 120_000,
+        // 上游出图实测 10~15 秒，慢时可能 30 秒+，给到 180 秒避免假超时
+        timeoutMs: 180_000,
       }),
     onError: (e) => toast.error('生成失败', { description: e.message }),
   })
@@ -463,7 +465,7 @@ export function useEditImage() {
   return useMutation<
     { created: number; data: GeneratedImage[]; usage?: { credit?: number } },
     Error,
-    { prompt: string; image: string[]; size?: string; model?: string }
+    { prompt: string; image: string[]; size?: string; model?: string; quality?: string; response_format?: string }
   >({
     mutationFn: (v) => api('/v1/images/edits', { json: v, timeoutMs: 180_000 }),
     onError: (e) => toast.error('生成失败', { description: e.message }),

@@ -126,7 +126,7 @@ export function parseTimeToMs(value: unknown): number {
 
 /** 查签到状态（**权威状态端点**）。 */
 export async function checkinStatus(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: UpstreamRealm },
   env: Env,
 ): Promise<boolean> {
   const bases = resolveUpstream(env)
@@ -134,7 +134,7 @@ export async function checkinStatus(
     method: 'POST',
     // ⚠️ 必须是 checkin-activity-status，不是 checkin-status
     url: `${bases.billing}/v2/billing/meter/checkin-activity-status`,
-    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: ctx.realm }),
     body: '{}',
   })
   if (!res.ok) return false
@@ -150,14 +150,14 @@ export interface CheckinActivity {
 }
 
 export async function checkinActivity(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: UpstreamRealm },
   env: Env,
 ): Promise<CheckinActivity> {
   const bases = resolveUpstream(env)
   const res = await callUpstream<Record<string, unknown>>({
     method: 'POST',
     url: `${bases.billing}/v2/billing/meter/checkin-activity-status`,
-    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: ctx.realm }),
     body: '{}',
   })
   const data = res.envelope?.data
@@ -213,7 +213,7 @@ export function isTransientCheckinError(input: {
  *   对非 `11140` 封禁的瞬时错误随机退避 5–10 秒后自动单次重试，避免当天误漏签。
  */
 export async function dailyCheckin(
-  ctx: { uid: string; accessToken: string },
+  ctx: { uid: string; accessToken: string; realm?: UpstreamRealm },
   env: Env,
   options?: DailyCheckinOptions,
 ): Promise<CheckinResult> {
@@ -236,7 +236,7 @@ export async function dailyCheckin(
       res = await callUpstream<{ credit?: unknown }>({
         method: 'POST',
         url: `${bases.billing}/v2/billing/meter/daily-checkin`,
-        headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }),
+        headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: ctx.realm }),
         body: '{}',
       })
     } catch (error) {

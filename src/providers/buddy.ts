@@ -261,10 +261,8 @@ export const WORKBUDDY_INTL: VariantConfig = {
   webBase: 'https://www.workbuddy.ai',
   // ⚠️ 首条必须是 system（见 VariantConfig 上该字段的说明）
   requiresSystemFirst: true,
-  checkin: false,
-  checkinBlockedReason:
-    '国际版没有签到接口；每日活跃积分改由「网页端活跃打卡」获得'
-    + '（跑完一条网页端 agent 会话，定时任务 9/21 点自动入队，也可 POST /admin/checkin/all 手动入队）。',
+  // 2026-12-16 起国际版签到活动已开放（每日 25 积分 + 3/7/14 天里程碑）。
+  checkin: true,
 }
 
 /**
@@ -537,20 +535,21 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   }
 
   /**
-   * 每日签到。
-   *
-   * ⚠️ 只有**国内版**会走到这里（国际版的 `capabilities.checkin` 是 false，
-   * 上游本就没有该接口；它的每日活跃积分走 `upstream/webagent.ts` 的网页端打卡）。
+   * 每日签到（国内版与国际版均支持；国际版 2026-12-16 起活动已开放）。
    *
    * 幂等由上游业务码保证（已签到返回 `10001`/`1001`，映射为 `alreadyDone`）——
    * 故重复点击是安全的。
    */
   async function checkin(credential: ProviderCredential): Promise<CheckinResult> {
+    const realm = config.id === BUDDY_CN.id ? 'cn' : 'global'
     const effectiveEnv =
       config.id === BUDDY_CN.id
         ? (env as Env)
         : ({ ...(env ?? {}), UPSTREAM_BILLING_BASE: bases.billing } as Env)
-    const r = await dailyCheckin({ uid: credential.uid, accessToken: credential.accessToken }, effectiveEnv)
+    const r = await dailyCheckin(
+      { uid: credential.uid, accessToken: credential.accessToken, realm },
+      effectiveEnv,
+    )
     return {
       alreadyDone: r.alreadyDone,
       gained: r.credit,
@@ -646,8 +645,8 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
     listModels,
     chat,
     balance,
-    // ⚠️ 只在声明支持时挂上 —— 国际版没有签到接口，
-    // 挂上去会让「一键签到」对它发起必然失败的请求。
+    // 2026-12-16 起国际版签到活动也已开放（每日 25 积分 + 3/7/14 天里程碑），
+    // 国内版与国际版都挂上 checkin。
     ...(config.checkin ? { checkin } : {}),
     refresh,
   }

@@ -147,12 +147,12 @@ Point any OpenAI- or Anthropic-compatible client (Claude Code, OpenCode, Codex C
 
 ## Media, 3D, Audio & MCP
 
-- **Images**: `POST /v1/images/generations`, `POST /v1/images/edits`
+- **Images**: `POST /v1/images/generations`, `POST /v1/images/edits` (JSON and OpenAI SDK multipart; global `hy-image-3.5`, CN `hunyuan-image-alpha` / edit auto-maps to `hunyuan-image-alpha-edit`; supports `response_format=b64_json`)
 - **Videos**: `POST /v1/videos/generations`, `GET /v1/videos/tasks`
 - **Hunyuan 3D**: `POST /v1/3d/generations`, `GET /v1/3d/tasks`, `GET /v1/3d/:jobId` (`GLB` / `OBJ` / `FBX` / `STL` / `USDZ`)
 - **Audio**: `POST /v1/audio/speech` (TTS), `POST /v1/audio/transcriptions` (ASR)
 - **Web Search & Fetch**: `POST /v1/search`, `POST /v1/fetch`, plus pseudo-models `wb-search` / `wb-fetch` / `wb-search-fetch` and automatic Anthropic/Responses web tool injection
-- **MCP Endpoint**: `/mcp` exposing 7 built-in tools for MCP-compatible agents
+- **MCP Endpoint**: `/mcp` exposing 8 built-in tools for MCP-compatible agents
 
 ---
 
@@ -202,9 +202,9 @@ This project tracks protocol specifications and community best practices from th
 |---|---|---|
 | **WorkBuddy / Buddy / Gateway / Raccoon** | [`niyouqianma/workbuddy2api-hub`](https://github.com/niyouqianma/workbuddy2api-hub) | Synced to `v2.5.2` (2026-12-10): `5.11.7` intl headers, `11-128` 3-stage rescue, `6004` fallback chain, `invalid_grant` diagnosis, `choices:[]` fix, HTTP 500 delayed refresh, `hy3` removal, `-sg` adaptation, Raccoon `v1.1.0` |
 | **Multi-Provider Core Hub** | [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) | Synced 2026-12-09: Raccoon `iam/confirm` & `setting_info` check-in, ZCode `4.1.2` + CDN `GLM-5.4`, Qoder `1.1.79` + `app` scene, CodeArts UA/DPoP/TM codes, TRAE `session_id`/tools fix, MiniMax `page_size=100`, ModelScope `.ai` & retired list, OpenCode `/inference`, Cline & Loomy updates |
-| **DoubaoWork (豆包工作)** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | Synced 2026-12-10: QR login, `brief_list` catalog, SSE `10040/10000` parsing, HTTP 200 quota-wall guard, 3-endpoint balance aggregation, read-only check-in safety rule |
+| **DoubaoWork (豆包工作)** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | Synced 2026-12-17: web default (`aid=497858`), QR `2156` rate-limit retry, `launch` context enrichment (`web_id`/`ttwid`), `brief_list` + `/chat/` SSR `modeSelectData` catalog, tool-call bridge, SSE `10040/10000` parsing, HTTP 200 quota-wall guard, 3-endpoint balance, read-only check-in (`requiresManual`) |
 | **Croli AI (鳄鱼头)** | [`DaBinBinah/croli-bridge`](https://github.com/DaBinBinah/croli-bridge)<br>[`quinn929/magpie-croli-free`](https://github.com/quinn929/magpie-croli-free)<br>[`MYCF711/magpie-croli`](https://github.com/MYCF711/magpie-croli)<br>[`qaz139688/magpie-croli`](https://github.com/qaz139688/magpie-croli) | Synced to `croli-bridge v0.1.7` / `magpie-croli-free v0.6.3` (2026-12-10): Clerk OAuth PKCE, zero-client P-256 DER device registration & signing, `Croli/0.0.22` UA, `ops/checkin` + `daily-first-chat` (+300/day) |
-| **Qoder / QoderCN** | [`shuishuipingan/qoder2api-hub`](https://github.com/shuishuipingan/qoder2api-hub)<br>[`EchoPing07/Qoder-2API-Go`](https://github.com/EchoPing07/Qoder-2API-Go)<br>[`Zhengyuuuui/qoder2api`](https://github.com/Zhengyuuuui/qoder2api) | `v1.10.7` (2026-12-07): `app` scene (`QoDuck`/`HungerG`), identity prompt guard, alias cleanup |
+| **Qoder / QoderCN** | [`shuishuipingan/qoder2api-hub`](https://github.com/shuishuipingan/qoder2api-hub)<br>[`EchoPing07/Qoder-2API-Go`](https://github.com/EchoPing07/Qoder-2API-Go)<br>[`Zhengyuuuui/qoder2api`](https://github.com/Zhengyuuuui/qoder2api) | Synced 2026-12-17: `112`/`pricingUrl` billing classification (no spurious refresh), queue budget 300s without per-wait cap, `Cosy-Version: 0.4.8`, intl minimal machine headers + CN `/daily-check-in` fallback |
 | **ZCode** | [`dengyie/zcode2api`](https://github.com/dengyie/zcode2api)<br>[`D3-vin/Zcode2Api`](https://github.com/D3-vin/Zcode2Api) | `v2.7.96` / `v1.1.3` (2026-12-06): `4.1.2` semver, `GLM-5.4` CDN config, `3012` classification |
 | **CodeArts** | [`HITZY2002/codearts2api`](https://github.com/HITZY2002/codearts2api)<br>[`hulibuld/dsh-get-it-for-free`](https://github.com/hulibuld/dsh-get-it-for-free) | `2026-12-09`: Activity ID `34`, `deepseek-v4.1-flash-1017`, `maas_type: benefit` fallback |
 | **TRAE** | [`NextAgentX/qoder-trae-workbuddy-switch`](https://github.com/NextAgentX/qoder-trae-workbuddy-switch)<br>[`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub) | `2026-12-10` / `v1.9.0`: SOLO channels, offline model filtering |

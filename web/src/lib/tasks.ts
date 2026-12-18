@@ -13,6 +13,8 @@ export interface CheckinRow {
   nickname?: string
   ok: boolean
   skipped?: boolean
+  /** 需要人工到官方客户端/网页处理（未代签成功，不计入今日已签）。 */
+  requiresManual?: boolean
   alreadyDone?: boolean
   gained?: number
   detail?: string
@@ -84,8 +86,8 @@ export function useCheckinAll() {
       }
       return {
         total: results.length,
-        ok: results.filter((r) => r.ok).length,
-        skipped: results.filter((r) => !r.ok && r.skipped).length,
+        ok: results.filter((r) => r.ok && !r.requiresManual).length,
+        skipped: results.filter((r) => r.requiresManual === true || (!r.ok && r.skipped)).length,
         failed: results.filter((r) => !r.ok && !r.skipped).length,
         results,
       }

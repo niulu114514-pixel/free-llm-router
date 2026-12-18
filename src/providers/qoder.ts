@@ -1097,6 +1097,8 @@ export function unwrapQoderEnvelopePayload(payload: string): string | null {
 /** Qoder 的业务错误码（都来自参考实现与 AGENTS.md 的实测记录）。 */
 export const QODER_QUEUE_CODE = '10605'
 export const QODER_BILLING_CODE = '110'
+/** 配套额度码：112 带 `pricingUrl`（套餐/付费限制），与 110 同族。 */
+export const QODER_BILLING_CODES: readonly string[] = Object.freeze(['110', '112'])
 
 /**
  * 从一段错误文本/对象里解析「排队」信息。
@@ -1189,30 +1191,22 @@ export function parseQoderQueueError(value: unknown, depth = 0): { retryAfterMs?
  * 模型正文里恰好讨论「余额」的内容。
  */
 export function looksLikeQoderBillingError(value: unknown): boolean {
+  const isBillingCode = (c: unknown): boolean =>
+    (typeof c === 'string' && QODER_BILLING_CODES.includes(c.trim()))
+    || (typeof c === 'number' && QODER_BILLING_CODES.includes(String(c)))
   if (typeof value === 'string') {
     const lower = value.toLowerCase()
     if (
       lower.includes('billing daily count exceeded')
       || lower.includes('daily count exceeded')
       || lower.includes('billing_error')
+      || /"pricingurl"\s*:/.test(lower)
     ) return true
     /**
-     * 🔴 **字符串分支必须也能认出 JSON 里的 110**（2026-10-21 审查补，M3 指出）。
-     *
-     * ## 缺陷
-     * 上游的 `message` 常常是**被序列化过的 JSON 字符串**，且文案会被本地化
-     * （实测中文 `"今日调用次数已达上限"` 之类）。原来的字符串分支只匹配三个
-     * **英文**关键词 ⇒ 中文文案**一个都不命中** ⇒ 这个 110 专用分支**永远走不到**，
-     * 于是本该「如实上报、不重试」的 110 退化成通用 5xx/未知错误。
-     *
-     * 分类（`refineModelScoped` 认业务码）仍然对，但**文案降级**：
-     * 用户看到的是上游那句原始错误，而不是我们解析出的「这是日次数上限、不是余额耗尽」。
-     *
-     * ## 两层补救
-     * 1. 字符串本身是 JSON ⇒ 解析后递归（code 字段就能被对象分支认出来）；
-     * 2. 直接按文本找 `"code":110` —— 覆盖「JSON 里又套了一层字符串」的脏形态。
-     *
-     * ⚠️ 递归必须**可终止**：`JSON.parse` 的结果与原文相同（如纯数字）时不再递归。
+     * 🔴 **字符串分支必须也能认出 JSON 里的 110 / 112**（2026-10-21 审查补，M3 指出）。
+     * 上游 `message` 常是被序列化过的 JSON 字符串，且文案会被本地化。
+     * `112` 的实测报文：`{"code":"112","message":"{\"pricingUrl\":\"https://qoder.com/pricing?client=qoder\"}"}`
+     * —— 之前只认 110 且不认 `pricingUrl`，112 被误判成 auth_error 并触发一次无意义的 refresh。
      */
     const trimmed = value.trim()
     if (trimmed.startsWith('{') || trimmed.startsWith('[') || trimmed.startsWith('"')) {
@@ -1223,11 +1217,11 @@ export function looksLikeQoderBillingError(value: unknown): boolean {
         // 不是合法 JSON：走下面的文本兜底
       }
     }
-    return /"code"\s*:\s*"?110"?/.test(value)
+    return /"code"\s*:\s*"?1(?:10|12)"?/.test(value)
   }
   if (typeof value !== 'object' || value === null) return false
   const record = value as Record<string, unknown>
-  if (record.code === QODER_BILLING_CODE || record.code === Number(QODER_BILLING_CODE)) return true
+  if (isBillingCode(record['code'])) return true
   for (const key of ['message', 'body', 'result', 'data', 'error']) {
     if (looksLikeQoderBillingError(record[key])) return true
   }
@@ -1339,62 +1333,27 @@ export function unwrapQoderEnvelopeStream(
  * - 最多 3 次（本项目 `chat()` 只有一次请求的预算，且网关已有换号层）。
  */
 /**
- * 单次排队等待的上限（服务端要求的 `retryAfter` 更大时按此截断）。
+ * 单次排队等待的**兜底**（上游一个延迟字段都没给时，毫秒）。
  *
- * ⚠️ **必须截断**：服务端可能给出很长的 `retryAfter`，照等会让一个 HTTP
- * 请求挂住几分钟，而 Worker 最终会被平台掐断（实测报
- * `Network connection lost.` 且耗时 122s）。
+ * 对齐 dsh 2026-12-11 的实测结论：上游 `retryAfterSeconds` 常为 30/60 秒，
+ * 曾把单次等待封顶 10s/20s ⇒ 每轮重发在服务端眼里都是**重新排队**，越等越排不上。
+ * 故服务端给了延迟就**按它等**（上限只由总预算约束），只在完全没给时才用本兜底。
  */
-const QUEUE_MAX_DELAY_MS = 20_000
+const QUEUE_FALLBACK_DELAY_MS = 10_000
+/** 上游给 0 时抬到 1s，防止忙重试风暴。 */
+const QUEUE_MIN_DELAY_MS = 1_000
 
-/**
- * 排队重试的次数上限。
- *
- * ⚠️ 必须与 `QUEUE_MAX_DELAY_MS` / `QUEUE_TOTAL_BUDGET_MS` **联合看**：
- * 三者共同决定「最多能等多久」。若次数太小（3 × 10s = 30s），
- * 60 秒总预算就永远用不满 ⇒ 用户在排队挤时被过早放弃。
- * 现取值：4 × 20s = 80s > 预算 60s ⇒ **由预算先触发**，语义正确。
- */
-const QUEUE_MAX_ATTEMPTS = 4
+/** 排队重试的次数上限（防御性兜底：默认预算下 30s 周期约 10 轮就耗尽）。 */
+const QUEUE_MAX_ATTEMPTS = 180
 
 /**
  * 排队的**总墙钟预算**（毫秒）—— 所有重试与等待加起来不得超过它。
  *
- * ## 🔴 为什么必须有总预算（实测缺陷）
- *
- * 原先只有「次数上限」（3 次 × 最多 10s 等待 + 每次 20s 超时 ≈ 90s），
- * **没有总时间上限**。实测后果：
- *
- * ```
- * qoder 排队 3 轮耗尽（约 90s）→ 触发续期（再 30s）
- *   ⇒ 请求总共挂到 122s
- *   ⇒ Worker 报 `Network connection lost.`
- *   ⇒ 以前还因为缺异常边界而只回一个裸 `error code: 1101`（无任何原因）
- * ```
- *
- * ⚠️ 参考实现（`qoder-adapter.ts:167-172`）默认等 **30 分钟** ——
- * 那是一个**长驻本地进程**的合理预算，而**本服务跑在 Worker 里**：
- * 一个 HTTP 请求挂几分钟既会被平台掐断，用户也早已放弃。
- *
- * ⇒ 取 **45 秒**：足够覆盖「一次正常排队」（实测常见 20–25s），
- * 又远低于平台会掐断的量级。超出预算时**如实报「排队太挤」**，
- * 让客户端稍后重试 —— 那比挂到被平台掐断（无可读原因）好得多。
+ * 2026-12-11 对齐 dsh：默认从 60s/120s 提到 **300 秒**，容纳 5~10 个完整 30/60s
+ * 排队周期；等待期间不产字节，但客户端可选择自己的超时重试。Worker/Node 请求
+ * 在 5 分钟内耗的是等待 I/O，不计 CPU；真正超预算时如实报「排队太挤」。
  */
-const QUEUE_TOTAL_BUDGET_MS = 60_000
-
-/**
- * ## 为什么是 60 秒（用户 2026-10-21 明确要求）
- *
- * 原值 45 秒，理由是「实测常见排队 20–25s」。但用户的实际要求是
- * **「等 60 秒，还不行才停」** —— 宁可多等 15 秒也别过早放弃，
- * 因为排队挤的时候放弃意味着这次请求白费。
- *
- * ⚠️ **光改这个常量不够**（我第一版就差点只改这一处）：
- * 次数上限 `QUEUE_MAX_ATTEMPTS=3` × 单次上限 `QUEUE_MAX_DELAY_MS=10s`
- * = 最多只能等 ~30 秒 ⇒ **60 秒预算永远用不满**，形同虚设。
- * 故三处必须一起改：预算 60s / 单次 20s / 次数 4 ⇒ 上限 80s > 预算 60s，
- * 预算才是真正的约束（由它先触发）。
- */
+const QUEUE_TOTAL_BUDGET_MS = 300_000
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -1798,9 +1757,11 @@ async function chat(
             + '请稍后重试 —— 这是上游排队，不是账号或配置问题。',
         })
       }
-      const wait = queue.retryAfterMs === undefined
-        ? 1000
-        : Math.min(queue.retryAfterMs, QUEUE_MAX_DELAY_MS)
+      const baseDelay = queue.retryAfterMs === undefined
+        ? QUEUE_FALLBACK_DELAY_MS
+        : Math.max(QUEUE_MIN_DELAY_MS, queue.retryAfterMs)
+      const remaining = Math.max(0, QUEUE_TOTAL_BUDGET_MS - spent)
+      const wait = Math.min(baseDelay, remaining)
       await sleep(wait, request.signal)
       continue
     }
@@ -1826,14 +1787,24 @@ async function chat(
     // 文案**如实引用上游原文**，不再替上游下「额度用尽」的结论 ——
     // 用户看到 `Billing daily count exceeded` 才能自己去判断/申诉。
     if (looksLikeQoderBillingError(text)) {
+      // 业务码 110（Billing daily count exceeded）与 112（带 pricingUrl 的套餐限制）
+      // 都**不能**沿用上游的 HTTP 403，否则网关会先按 isAuthLikeFailure 触发一次
+      // 无意义的 refresh，再 classify 成 auth_error。改写成 429 + 保留原始业务码 JSON，
+      // 让网关走 rate_limited 的模型级冷却（不硬锁账号）。
+      const is112 = /"code"\s*:\s*"?112"?|"pricingUrl"\s*:/i.test(text)
+      // 把上游双层转义引号归一成单引号：既便于阅读，也让网关 parseEnvelope 能从文案里
+      // 正确取出 {"code":"112"}（原先保留 \" 会被其转义还原逻辑破坏括号配对）。
+      const shown = text.slice(0, 300).replace(/\\"/g, "'")
       throw new ProviderError({
         provider: product.id,
-        httpStatus: status,
+        httpStatus: 429,
         retryable: false,
-        message:
-          `Qoder 返回业务码 110（${status}）：${text.slice(0, 300)}`
-          + '\n⚠️ 这不是「余额耗尽」（实测该账号 credits 仍有数千），'
-          + '上游原文是「Billing daily count exceeded」，更像是**日调用次数**上限。',
+        message: is112
+          ? `Qoder 返回业务码 112（套餐/额度限制，原始 HTTP ${status}）：${shown}`
+            + '\n上游给出 pricingUrl，通常表示当前账号套餐不覆盖该模型/需要订阅。'
+          : `Qoder 返回业务码 110（原始 HTTP ${status}）：${shown}`
+            + '\n⚠️ 这不是「余额耗尽」（实测该账号 credits 仍有数千），'
+            + '上游原文是「Billing daily count exceeded」，更像是**日调用次数**上限。',
       })
     }
 
@@ -1876,6 +1847,7 @@ function sashHeaders(
   product: QoderProduct,
   credential: ProviderCredential,
   useMachine = true,
+  minimal = false,
 ): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
@@ -1883,6 +1855,8 @@ function sashHeaders(
     Authorization: `Bearer ${credential.accessToken}`,
     // ⚠️ 桌面 app 身份（`'10'`）；用 CLI 的 `'5'` 时活动列表恒为空。
     'Cosy-ClientType': product.sashClientType,
+    // ⚠️ 对齐官方桌面端 0.4.8：缺 `Cosy-Version` 时服务端不报错但活动列表可能为空。
+    'Cosy-Version': '0.4.8',
     // ⚠️ 参考实现里 UA 恒为 `"Qoder"`（`src/qoder-product.ts:627-628`）。
     'User-Agent': 'Qoder',
   }
@@ -1897,6 +1871,11 @@ function sashHeaders(
     if (code !== undefined) headers['Cosy-MachineCode'] = code
     const hostname = credential.extras[EXTRA_MACHINE_HOSTNAME]
     if (hostname !== undefined) headers['Cosy-MachineHostname'] = hostname
+  } else if (minimal) {
+    // 国际版无原生机器身份时，只带 OS+主机名（qoder2api-hub 实测：六头全带会被
+    // 判非官方客户端并整条过滤 CLAIMABLE，只带 os+hostname 仍被认作官方客户端）。
+    headers['Cosy-MachineOS'] = credential.extras[EXTRA_MACHINE_OS] ?? DEFAULT_COSY_MACHINE_OS
+    headers['Cosy-MachineHostname'] = credential.extras[EXTRA_MACHINE_HOSTNAME] ?? 'DESKTOP-QODER'
   }
   return sanitizeQoderHeaders(headers)
 }
@@ -2168,11 +2147,11 @@ async function checkin(
   const timeout = AbortSignal.timeout(25_000)
   const requestSignal = signal.aborted ? signal : AbortSignal.any([signal, timeout])
 
-  const listCampaigns = async (useMachine: boolean): Promise<QoderCampaign[]> => {
+  const listCampaigns = async (useMachine: boolean, minimal = false): Promise<QoderCampaign[]> => {
     // `forceRefresh=true`：拉实时列表而不是服务端缓存（L0NE-6/Qoder-Daily `CAMPAIGNS_QUERY`）。
     const res = await fetch(`${product.openApiBase}/sash/api/v1/me/campaigns?forceRefresh=true`, {
       method: 'GET',
-      headers: sashHeaders(product, credential, useMachine),
+      headers: sashHeaders(product, credential, useMachine, minimal),
       signal: requestSignal,
     })
     if (!res.ok) {
@@ -2186,6 +2165,97 @@ async function checkin(
     }
     return parseCampaigns(await res.json().catch(() => undefined)).campaigns
   }
+  /** 中国版新接口 `/sash/api/v1/me/daily-check-in/{status,claim}` 兜底（国际版该接口 404）。 */
+  const tryDailyCheckin = async (): Promise<CheckinResult | undefined> => {
+    let statusRes: Response
+    try {
+      statusRes = await fetch(`${product.openApiBase}/sash/api/v1/me/daily-check-in/status`, {
+        method: 'GET',
+        headers: sashHeaders(product, credential, false),
+        signal: requestSignal,
+      })
+    } catch {
+      return undefined
+    }
+    if (statusRes.status === 404 || statusRes.status === 405 || statusRes.status === 410) {
+      await statusRes.body?.cancel().catch(() => {})
+      return undefined
+    }
+    if (statusRes.status === 401 || statusRes.status === 403) {
+      throw new ProviderError({
+        provider: product.id,
+        httpStatus: statusRes.status,
+        message: `Qoder 每日签到状态查询失败：http=${statusRes.status}（凭据失效或地区选错，请重新登录）`,
+      })
+    }
+    if (!statusRes.ok) return undefined
+    const statusBody = await statusRes.json().catch(() => undefined) as Record<string, unknown> | undefined
+    if (statusBody === undefined || typeof statusBody !== 'object' || statusBody === null) return undefined
+    const status = String(statusBody['status'] ?? '').toUpperCase()
+    const lastClaimedAt = statusBody['lastClaimedAt'] ?? statusBody['last_claimed_at']
+    const claimedToday = status === 'CLAIMED'
+      && (lastClaimedAt === undefined || isQoderClaimedAtToday(lastClaimedAt))
+    if (claimedToday) {
+      return { alreadyDone: true, gained: 0, detail: 'Qoder 今日积分已领取（daily-check-in 状态 CLAIMED）' }
+    }
+    // 仅 CLAIMABLE（或 CLAIMED 但时间戳明显不是今天）才发起领取；DISABLED 等状态视为无活动。
+    if (status !== 'CLAIMABLE' && status !== 'CLAIMED') return undefined
+    let claimRes: Response
+    try {
+      claimRes = await fetch(`${product.openApiBase}/sash/api/v1/me/daily-check-in/claim`, {
+        method: 'POST',
+        headers: { ...sashHeaders(product, credential, false), 'Content-Type': 'application/json', Origin: product.openApiBase },
+        body: '{}',
+        signal: requestSignal,
+      })
+    } catch (error) {
+      throw new ProviderError({
+        provider: product.id,
+        retryable: true,
+        message: `Qoder 每日签到领取网络失败：${error instanceof Error ? error.message : String(error)}`,
+      })
+    }
+    const claimText = await claimRes.text().catch(() => '')
+    let claimParsed: Record<string, unknown> | undefined
+    try {
+      const v: unknown = JSON.parse(claimText)
+      if (typeof v === 'object' && v !== null) claimParsed = v as Record<string, unknown>
+    } catch {
+      claimParsed = undefined
+    }
+    if (
+      claimRes.status === 409
+      || claimParsed?.['result'] === 'ALREADY_CLAIMED'
+      || String(claimParsed?.['error'] ?? '').includes('ALREADY_CLAIMED')
+    ) {
+      return { alreadyDone: true, gained: 0, detail: 'Qoder 今日已签到（服务端回 ALREADY_CLAIMED）' }
+    }
+    if (!claimRes.ok) {
+      throw new ProviderError({
+        provider: product.id,
+        httpStatus: claimRes.status,
+        retryable: claimRes.status === 429,
+        message: `Qoder 每日签到领取失败：http=${claimRes.status} ${claimText.slice(0, 200)}`,
+      })
+    }
+    if (claimParsed?.['success'] === false) {
+      const ok2 = String(claimParsed?.['result'] ?? '').toUpperCase() === 'CLAIMED'
+        || String(claimParsed?.['status'] ?? '').toUpperCase() === 'CLAIMED'
+      if (!ok2) {
+        throw new ProviderError({
+          provider: product.id,
+          message: `Qoder 每日签到未成功：${claimText.slice(0, 200)}`,
+        })
+      }
+    }
+    const rawReward = claimParsed?.['rewardCredits'] ?? claimParsed?.['reward_credits'] ?? claimParsed?.['credits']
+    const reward = typeof rawReward === 'number' && Number.isFinite(rawReward) ? rawReward : 0
+    return {
+      alreadyDone: false,
+      gained: reward,
+      detail: reward > 0 ? `Qoder 每日签到成功 +${reward} 积分` : 'Qoder 每日签到成功',
+    }
+  }
   const isBenefit = (c: QoderCampaign): boolean => c.actionType === 'CLAIM_BENEFIT'
   const isNonStaleBenefit = (c: QoderCampaign): boolean =>
     isBenefit(c) && !(c.claimStatus === 'CLAIMED' && isQoderClaimedAtStale(c.claimedAt))
@@ -2195,6 +2265,7 @@ async function checkin(
     list.find((c) => isBenefit(c) && c.claimStatus === 'CLAIMABLE')
 
   let useMachine = hasMachine
+  let useMinimal = false
   let campaigns = await listCampaigns(useMachine)
   // ⚠️ 中国版：带了（可能已过期的）machine 头却没拿到今日有效 `CLAIM_BENEFIT` →
   // **不带头再查一次**。CN 不带指纹头本来就正常下发，而过期/自造的 token
@@ -2206,8 +2277,26 @@ async function checkin(
       campaigns = plain
     }
   }
+  // 国际版缺真实机器身份时，用「最小机器头（只 OS+主机名）」再试一次活动列表
+  //（qoder2api-hub 实测：只带这两头仍被认作官方客户端，可能恢复被隐藏的 CLAIM_BENEFIT）。
+  if (product.checkinRequiresMachine && !hasMachine && !campaigns.some(isBenefit)) {
+    try {
+      const minimalList = await listCampaigns(false, true)
+      if (minimalList.some(isBenefit)) {
+        useMinimal = true
+        campaigns = minimalList
+      }
+    } catch {
+      // 最小头探测失败不覆盖主错误（仍走下方如实说明）
+    }
+  }
 
-  const target = findTarget(campaigns)
+  let target = findTarget(campaigns)
+  // 中国版若活动平台没有可领项且没有已领记录，再试新接口 /daily-check-in/status → /claim。
+  if (target === undefined && !product.checkinRequiresMachine && !campaigns.some(isBenefit)) {
+    const daily = await tryDailyCheckin()
+    if (daily !== undefined) return daily
+  }
   if (target === undefined) {
     // 有 `CLAIM_BENEFIT` 且已 `CLAIMED`：**必须校验 `claimedAt` 非历史陈旧时刻**（`2e8d0c3`）。
     // 若上游在 10:00（UTC+8）刷新前仍挂着昨日已领活动实例（`claimedAt` 落在旧日），绝不能误判成「今日已领」，
@@ -2260,7 +2349,7 @@ async function checkin(
     `${product.openApiBase}/sash/api/v1/me/campaigns/${encodeURIComponent(target.campaignId)}/claim`,
     {
       method: 'POST',
-      headers: { ...sashHeaders(product, credential, useMachine), Origin: product.openApiBase },
+      headers: { ...sashHeaders(product, credential, useMachine, useMinimal), Origin: product.openApiBase },
       body: '',
       signal: requestSignal,
     },

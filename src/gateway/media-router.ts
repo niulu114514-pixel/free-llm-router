@@ -18,23 +18,35 @@
 import type { Env } from '../env.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
 import { isActive, type AccountState } from '../pool/state.js'
-import { bindBuddy, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
 import { DEFAULT_PROVIDER, findProvider } from '../providers/index.js'
+import { bindBuddy, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
 import type { Provider, ProviderCredential } from '../providers/types.js'
 import { modelAllowed, type ApiKeyRecord } from '../store/apikeys.js'
 import { classify, UpstreamError } from '../upstream/client.js'
 import {
+  bytesToBase64,
+  CN_IMAGE_EDIT_MODEL,
+  CN_IMAGE_MODEL,
+  defaultImageModelForRealm,
   editImage,
   generateImage,
   getVideoTask,
+  imageModelRealm,
+  ImageRequestError,
   INTl_IMAGE_MODEL,
   INTl_VIDEO_MODEL,
   mediaCapable,
+  normalizeImageCount,
+  normalizeImageSize,
+  parseImageEditMultipart,
+  parseImageModelPrefix,
   submitVideo,
   webFetch,
   webSearch,
   type FetchResult,
+  type GeneratedImageItem,
   type ImageGenResult,
+  type ImageRealm,
   type SearchResult,
   type VideoSubmitResult,
   type VideoTaskResult,
@@ -410,7 +422,14 @@ export async function selectMediaCandidates(
   pool: DurableObjectStub<AccountPoolDO>,
   realm: string,
   providerId: string,
-  options: { now?: number; requireCredits?: boolean; exclude?: ReadonlySet<string>; model?: string } = {},
+  options: {
+    now?: number
+    requireCredits?: boolean
+    exclude?: ReadonlySet<string>
+    model?: string
+    minCredits?: number
+    spread?: boolean
+  } = {},
 ): Promise<AccountState[]> {
   const now = options.now ?? Date.now()
   const accounts = await pool.listAccounts(realm, now)
@@ -427,7 +446,16 @@ export async function selectMediaCandidates(
   }
 
   const healthy = accounts
-    .map((account, index) => ({ account, index, tier: creditTier(account) }))
+    .map((account, index) => ({
+      account,
+      index,
+      tier: creditTier(account),
+      recent: options.spread === true && isRecentlyPicked(realm, account.uid, now),
+      belowMin: options.minCredits !== undefined
+        && typeof account.credits === 'number'
+        && account.credits > 0
+        && account.credits < options.minCredits,
+    }))
     .filter(({ account }) => {
       if ((account.provider ?? DEFAULT_PROVIDER) !== providerId) return false
       if (exclude?.has(account.uid)) return false
@@ -444,9 +472,11 @@ export async function selectMediaCandidates(
     : healthy
   const filtered = notCooling.length > 0 ? notCooling : healthy
 
-  if (options.requireCredits) {
+  if (options.requireCredits || options.minCredits !== undefined) {
     filtered.sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier
+      if (a.recent !== b.recent) return a.recent ? 1 : -1
+      if (a.belowMin !== b.belowMin) return a.belowMin ? 1 : -1
       if (a.tier === 0) {
         const expDiff = (b.account.creditsExpiring ?? 0) - (a.account.creditsExpiring ?? 0)
         if (expDiff !== 0) return expDiff
@@ -646,13 +676,44 @@ export type RefreshFn = (
   env: Env,
 ) => Promise<ProviderCredential | undefined>
 
+/** 单次媒体调用预估成本（只用于选号时把明显不够的号排后，不用于报价）。 */
+export const MEDIA_IMAGE_MIN_CREDITS_CN = 6
+export const MEDIA_IMAGE_MIN_CREDITS_GLOBAL = 0.3
+
+/** 最近被媒体请求选中的账号（按 isolate 内存记录，用于并发时摊开，避免全打同一个号）。 */
+const recentMediaPicks = new Map<string, number>()
+const MEDIA_PICK_SPREAD_WINDOW_MS = 5_000
+
+function mediaPickKey(realm: string, uid: string): string {
+  return `${realm}:${uid}`
+}
+
+function isRecentlyPicked(realm: string, uid: string, now: number): boolean {
+  const at = recentMediaPicks.get(mediaPickKey(realm, uid))
+  return at !== undefined && now - at < MEDIA_PICK_SPREAD_WINDOW_MS
+}
+
+function markMediaPicked(realm: string, uid: string, now: number): void {
+  recentMediaPicks.set(mediaPickKey(realm, uid), now)
+  if (recentMediaPicks.size > 2048) {
+    for (const [key, at] of recentMediaPicks) {
+      if (now - at >= MEDIA_PICK_SPREAD_WINDOW_MS) recentMediaPicks.delete(key)
+    }
+    if (recentMediaPicks.size > 2048) recentMediaPicks.clear()
+  }
+}
+
 export interface FailoverOptions {
   now?: number
   requireCredits?: boolean
+  /** 已知积分低于该阈值的账号排到同层最后（仍可兜底），避免低余额号先撞 402 被硬冷却。 */
+  minCredits?: number
   maxAttemptsPerRealm?: number
   modelForStats?: string
   /** 若同步调用当场返回了积分消耗（如生图/改图），传入可实时扣减快照；异步任务提交阶段不传。 */
   extractCredit?: (value: unknown) => number | undefined
+  /** 并发摊开：短时间内刚被选过的账号排到同层最后（生图/改图启用，避免全打同一个号）。 */
+  spread?: boolean
   /** 每次尝试候选账号时回调（便于失败审计日志准确关联最后命中的账号）。 */
   onAttempt?: (account: SelectedMediaAccount) => void
   /** 命中域名/边缘级故障时立即停止当前分片内的换号且不罚号（保留跨分片回退）。 */
@@ -715,6 +776,8 @@ export async function executeMediaWithFailover<T>(
       requireCredits: options.requireCredits,
       exclude: tried,
       model: options.modelForStats,
+      ...(options.minCredits === undefined ? {} : { minCredits: options.minCredits }),
+      ...(options.spread === undefined ? {} : { spread: options.spread }),
     })
 
     let realmAttempts = 0
@@ -730,6 +793,7 @@ export async function executeMediaWithFailover<T>(
 
       realmAttempts += 1
       totalAttempts += 1
+      if (options.spread === true) markMediaPicked(target.realm, candidate.uid, Date.now())
       let activeAccount: SelectedMediaAccount = {
         uid: candidate.uid,
         realm: target.realm,
@@ -891,9 +955,7 @@ function recordMediaAudit(input: {
 
 // ─────────────────────── Realm 解析助手 ───────────────────────
 
-export async function resolveMediaRealm(env: Env, url: URL): Promise<string> {
-  const explicit = url.searchParams.get('realm')
-  if (explicit !== null && explicit !== '') return explicit
+async function resolveDefaultMediaRealm(env: Env): Promise<string> {
   try {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
     const accounts = await pool.listAccounts('global', Date.now())
@@ -903,6 +965,54 @@ export async function resolveMediaRealm(env: Env, url: URL): Promise<string> {
     return hasIntl ? 'global' : 'cn'
   } catch {
     return 'global'
+  }
+}
+
+export async function resolveMediaRealm(env: Env, url: URL): Promise<string> {
+  const explicit = url.searchParams.get('realm')
+  if (explicit !== null && explicit !== '') return explicit
+  return await resolveDefaultMediaRealm(env)
+}
+
+export interface ResolvedImageTarget {
+  realm: ImageRealm
+  providerId: string
+  model: string
+}
+
+/**
+ * 解析图像请求的域与裸模型名：
+ * 1. 模型自带 `cn:` / `global:` / `buddy/` / `workbuddy/` 前缀优先；
+ * 2. 已知模型按实测路由表（hunyuan-image-* → cn，hy-image-* → global）；
+ * 3. 其次显式 `?realm=`，否则按当前账号池默认域（有国际版账号优先 global，否则 cn）。
+ * 模型为空时按目标域补默认模型（CN 改图默认 hunyuan-image-alpha-edit）。
+ */
+export async function resolveImageTarget(
+  env: Env,
+  requestedRealm: string | undefined,
+  requestedModel: string | undefined,
+  edit: boolean,
+): Promise<ResolvedImageTarget> {
+  const parsed = parseImageModelPrefix(requestedModel ?? '')
+  const explicit = requestedRealm === 'cn' || requestedRealm === 'global' ? requestedRealm : undefined
+  const known = imageModelRealm(parsed.model)
+  let realm: ImageRealm
+  if (parsed.realm !== undefined) realm = parsed.realm
+  else if (known !== undefined) realm = known
+  else if (explicit !== undefined) realm = explicit
+  else realm = (await resolveDefaultMediaRealm(env)) === 'cn' ? 'cn' : 'global'
+
+  let model = parsed.model
+  if (model === '') {
+    model = defaultImageModelForRealm(realm, edit)
+  } else if (edit && realm === 'cn' && model === CN_IMAGE_MODEL) {
+    // 国内版改图模型与文生图模型不同；客户端只选 hunyuan-image-alpha 时自动映射。
+    model = CN_IMAGE_EDIT_MODEL
+  }
+  return {
+    realm,
+    providerId: realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id,
+    model,
   }
 }
 
@@ -1096,24 +1206,72 @@ export interface MediaExecutionHooks {
   logType?: 'api' | 'mcp'
 }
 
+export interface MediaImageCommonInput {
+  prompt: string
+  model?: string
+  size?: string
+  n?: number
+  quality?: string
+  responseFormat?: string
+  style?: string
+  background?: string
+  seed?: number
+  negativePrompt?: string
+  outputFormat?: string
+  outputCompression?: number
+  moderation?: string
+  extra?: Record<string, unknown>
+  realm?: ImageRealm
+  providerId?: string
+}
+
+export interface MediaImageEditInput extends MediaImageCommonInput {
+  image: string | string[]
+  mask?: string
+  inputFidelity?: string
+}
+
+function imageAccountContext(acc: SelectedMediaAccount): {
+  uid: string
+  accessToken: string
+  realm: string
+  enterpriseId?: string
+} {
+  const enterpriseId = acc.credential.extras?.enterpriseId
+  return {
+    uid: acc.uid,
+    accessToken: acc.credential.accessToken,
+    realm: acc.realm,
+    ...(enterpriseId !== undefined && enterpriseId !== '' ? { enterpriseId } : {}),
+  }
+}
+
 export async function runMediaImageGeneration(
   env: Env,
-  input: { prompt: string; model?: string; size?: string; n?: number },
+  input: MediaImageCommonInput,
   hooks: MediaExecutionHooks = {},
 ): Promise<{ result: ImageGenResult; uid: string }> {
   const startedAt = Date.now()
-  const modelName = (input.model ?? '').trim() || INTl_IMAGE_MODEL
-  const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+  const realm: ImageRealm = input.realm ?? 'global'
+  const providerId = input.providerId ?? (realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id)
+  const modelName = (input.model ?? '').trim() || defaultImageModelForRealm(realm, false)
+  const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+  let lastAccount: SelectedMediaAccount | undefined
 
   try {
     const { value, account } = await executeMediaWithFailover(
       env,
-      [{ realm: 'global', providerId: WORKBUDDY_INTL.id }],
-      (acc) => generateImage({ uid: acc.uid, accessToken: acc.credential.accessToken }, env, input),
+      [{ realm, providerId }],
+      (acc) => generateImage(imageAccountContext(acc), env, input),
       {
         requireCredits: true,
+        minCredits: realm === 'cn' ? MEDIA_IMAGE_MIN_CREDITS_CN : MEDIA_IMAGE_MIN_CREDITS_GLOBAL,
+        spread: true,
         modelForStats: modelName,
         extractCredit: (v) => (v as ImageGenResult).credit,
+        onAttempt: (acc) => {
+          lastAccount = acc
+        },
         refreshImpl: hooks.refreshImpl,
         ctx: hooks.ctx,
       },
@@ -1135,9 +1293,9 @@ export async function runMediaImageGeneration(
     const status = error instanceof NoAvailableMediaAccountError ? 503 : isClientBadRequest(error) ? 400 : 502
     recordMediaAudit({
       env,
-      pool: globalPool,
-      uid: 'unassigned',
-      providerId: WORKBUDDY_INTL.id,
+      pool: lastAccount?.pool ?? pool,
+      uid: lastAccount?.uid ?? 'unassigned',
+      providerId: lastAccount?.providerId ?? providerId,
       model: hooks.logType === 'mcp' ? 'mcp:generate_image' : modelName,
       status,
       startedAt,
@@ -1151,22 +1309,30 @@ export async function runMediaImageGeneration(
 
 export async function runMediaImageEdit(
   env: Env,
-  input: { prompt: string; image: string | string[]; model?: string; size?: string },
+  input: MediaImageEditInput,
   hooks: MediaExecutionHooks = {},
 ): Promise<{ result: ImageGenResult; uid: string }> {
   const startedAt = Date.now()
-  const modelName = (input.model ?? '').trim() || INTl_IMAGE_MODEL
-  const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+  const realm: ImageRealm = input.realm ?? 'global'
+  const providerId = input.providerId ?? (realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id)
+  const modelName = (input.model ?? '').trim() || defaultImageModelForRealm(realm, true)
+  const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+  let lastAccount: SelectedMediaAccount | undefined
 
   try {
     const { value, account } = await executeMediaWithFailover(
       env,
-      [{ realm: 'global', providerId: WORKBUDDY_INTL.id }],
-      (acc) => editImage({ uid: acc.uid, accessToken: acc.credential.accessToken }, env, input),
+      [{ realm, providerId }],
+      (acc) => editImage(imageAccountContext(acc), env, input),
       {
         requireCredits: true,
+        minCredits: realm === 'cn' ? MEDIA_IMAGE_MIN_CREDITS_CN : MEDIA_IMAGE_MIN_CREDITS_GLOBAL,
+        spread: true,
         modelForStats: modelName,
         extractCredit: (v) => (v as ImageGenResult).credit,
+        onAttempt: (acc) => {
+          lastAccount = acc
+        },
         refreshImpl: hooks.refreshImpl,
         ctx: hooks.ctx,
       },
@@ -1188,9 +1354,9 @@ export async function runMediaImageEdit(
     const status = error instanceof NoAvailableMediaAccountError ? 503 : isClientBadRequest(error) ? 400 : 502
     recordMediaAudit({
       env,
-      pool: globalPool,
-      uid: 'unassigned',
-      providerId: WORKBUDDY_INTL.id,
+      pool: lastAccount?.pool ?? pool,
+      uid: lastAccount?.uid ?? 'unassigned',
+      providerId: lastAccount?.providerId ?? providerId,
       model: hooks.logType === 'mcp' ? 'mcp:edit_image' : modelName,
       status,
       startedAt,
@@ -2164,6 +2330,9 @@ async function parseJsonObjectBody(
 }
 
 function mapMediaErrorToResponse(error: unknown, fallbackNoAccountMsg?: string): Response {
+  if (error instanceof ImageRequestError) {
+    return jsonError(400, redactThreeDSecrets(error.message), 'invalid_request')
+  }
   if (error instanceof NoAvailableMediaAccountError) {
     return jsonError(503, fallbackNoAccountMsg ?? error.message, 'no_available_account')
   }
@@ -2186,71 +2355,256 @@ function mapMediaErrorToResponse(error: unknown, fallbackNoAccountMsg?: string):
   return jsonError(502, msg, 'upstream_error')
 }
 
+const IMAGE_B64_MAX_BYTES = 30 * 1024 * 1024
+
+/** 取回受信任 COS 直链字节（供 response_format=b64_json 转换；失败由调用方保留 url）。 */
+async function fetchAllowedMediaBytes(rawUrl: string): Promise<Uint8Array> {
+  if (!isAllowedMediaProxyUrl(rawUrl)) {
+    throw new Error('图片直链不在受信任的 COS 域名白名单内')
+  }
+  const res = await fetch(rawUrl, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(30_000),
+  })
+  if (!res.ok) throw new Error(`HTTP ${res.status}`)
+  const lenHeader = res.headers.get('content-length')
+  if (lenHeader !== null && Number(lenHeader) > IMAGE_B64_MAX_BYTES) {
+    throw new Error('图片超过 30MB 上限')
+  }
+  if (res.body === null) {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > IMAGE_B64_MAX_BYTES) throw new Error('图片超过 30MB 上限')
+    return buf
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (value !== undefined) {
+      total += value.byteLength
+      if (total > IMAGE_B64_MAX_BYTES) {
+        await reader.cancel().catch(() => {})
+        throw new Error('图片超过 30MB 上限')
+      }
+      chunks.push(value)
+    }
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+async function buildImageResponseItems(
+  images: readonly GeneratedImageItem[],
+  wantsB64: boolean,
+): Promise<Array<Record<string, unknown>>> {
+  const out: Array<Record<string, unknown>> = []
+  for (const img of images) {
+    const base: Record<string, unknown> = {}
+    if (img.size !== undefined) base.size = img.size
+    if (img.revised_prompt !== undefined) base.revised_prompt = img.revised_prompt
+    if (wantsB64) {
+      let b64 = img.b64_json
+      if ((b64 === undefined || b64 === '') && img.url !== '') {
+        try {
+          b64 = bytesToBase64(await fetchAllowedMediaBytes(img.url))
+        } catch (err) {
+          console.warn(
+            '[images] response_format=b64_json 取图失败，保留直链：',
+            err instanceof Error ? err.message : String(err),
+          )
+        }
+      }
+      if (b64 !== undefined && b64 !== '') out.push({ b64_json: b64, ...base })
+      else if (img.url !== '') out.push({ url: img.url, ...base })
+    } else if (img.url !== '') {
+      out.push({ url: img.url, ...base })
+    } else if (img.b64_json !== undefined && img.b64_json !== '') {
+      out.push({ b64_json: img.b64_json, ...base })
+    }
+  }
+  return out
+}
+
+const IMAGE_RESERVED_BODY_KEYS = new Set([
+  'prompt', 'model', 'size', 'n', 'image', 'mask', 'response_format', 'quality', 'style',
+  'background', 'seed', 'negative_prompt', 'input_fidelity', 'output_format', 'output_compression',
+  'moderation', 'realm',
+])
+
+interface ParsedImageCommon {
+  prompt: string
+  size: string
+  n?: number
+  quality?: string
+  responseFormat?: string
+  style?: string
+  background?: string
+  seed?: number
+  negativePrompt?: string
+  outputFormat?: string
+  outputCompression?: number
+  moderation?: string
+  extra?: Record<string, unknown>
+}
+
+function parseImageCommonParams(
+  body: Record<string, unknown>,
+): { ok: true; params: ParsedImageCommon } | { ok: false; response: Response } {
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+  if (prompt === '') return { ok: false, response: jsonError(400, 'prompt 必填', 'invalid_request') }
+
+  if (body.size !== undefined && typeof body.size !== 'string') {
+    return { ok: false, response: jsonError(400, 'size 必须是字符串，如 1024x1024', 'invalid_request') }
+  }
+  const sizeCheck = normalizeImageSize(typeof body.size === 'string' ? body.size : undefined)
+  if (!sizeCheck.ok) return { ok: false, response: jsonError(400, sizeCheck.message, 'invalid_request') }
+
+  const countCheck = normalizeImageCount(body.n)
+  if (!countCheck.ok) return { ok: false, response: jsonError(400, countCheck.message, 'invalid_request') }
+  const n = body.n === undefined ? undefined : countCheck.n
+
+  const str = (key: string): string | undefined => {
+    const v = body[key]
+    return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined
+  }
+  const num = (key: string): number | undefined => {
+    const v = body[key]
+    return typeof v === 'number' && Number.isFinite(v) ? v : undefined
+  }
+  const extra: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(body)) {
+    if (IMAGE_RESERVED_BODY_KEYS.has(k) || v === undefined) continue
+    extra[k] = v
+  }
+  const responseFormat = str('response_format')
+  const quality = str('quality')
+  const style = str('style')
+  const background = str('background')
+  const seed = num('seed')
+  const negativePrompt = str('negative_prompt')
+  const outputFormat = str('output_format')
+  const outputCompression = num('output_compression')
+  const moderation = str('moderation')
+  return {
+    ok: true,
+    params: {
+      prompt,
+      size: sizeCheck.size,
+      ...(n === undefined ? {} : { n }),
+      ...(quality === undefined ? {} : { quality }),
+      ...(responseFormat === undefined ? {} : { responseFormat }),
+      ...(style === undefined ? {} : { style }),
+      ...(background === undefined ? {} : { background }),
+      ...(seed === undefined ? {} : { seed }),
+      ...(negativePrompt === undefined ? {} : { negativePrompt }),
+      ...(outputFormat === undefined ? {} : { outputFormat }),
+      ...(outputCompression === undefined ? {} : { outputCompression }),
+      ...(moderation === undefined ? {} : { moderation }),
+      ...(Object.keys(extra).length === 0 ? {} : { extra }),
+    },
+  }
+}
+
 /** `POST /v1/images/generations` */
 export async function handleImageGenerations(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
 ): Promise<Response> {
+  const contentType = request.headers.get('content-type') ?? ''
+  if (/^multipart\/form-data/i.test(contentType)) {
+    return jsonError(400, '文生图请用 application/json（multipart 只用于图生图 /v1/images/edits）', 'invalid_request')
+  }
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
   const { body } = parsed
 
-  const url = new URL(request.url)
-  const realm = await resolveMediaRealm(env, url)
-  if (!mediaCapable(realm)) {
-    return jsonError(
-      400,
-      `图像生成目前只有**国际版**账号支持（${realm} 分片实测返回 401）。`
-        + '请用 `?realm=global` 调用，或在面板添加 WorkBuddy 国际版账号。',
-      'unsupported_realm',
-    )
-  }
+  const common = parseImageCommonParams(body)
+  if (!common.ok) return common.response
+  const { params } = common
 
-  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
-  if (prompt === '') return jsonError(400, 'prompt 必填', 'invalid_request')
+  const url = new URL(request.url)
+  const target = await resolveImageTarget(
+    env,
+    url.searchParams.get('realm') ?? undefined,
+    typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
+    false,
+  )
 
   try {
     const { result: r } = await runMediaImageGeneration(
       env,
       {
-        prompt,
-        ...(typeof body.model === 'string' && body.model !== '' ? { model: body.model } : {}),
-        ...(typeof body.size === 'string' && body.size !== '' ? { size: body.size } : {}),
-        ...(typeof body.n === 'number' ? { n: body.n } : {}),
+        ...params,
+        model: target.model,
+        realm: target.realm,
+        providerId: target.providerId,
       },
       { ctx, signal: request.signal },
     )
     if (r.images.length === 0) {
       return jsonError(502, '上游返回成功但没有图片（响应里 data 为空）', 'upstream_error')
     }
+    const wantsB64 = (params.responseFormat ?? '').toLowerCase() === 'b64_json'
+    const data = await buildImageResponseItems(r.images, wantsB64)
+    if (data.length === 0) {
+      return jsonError(502, '上游返回成功但没有图片（响应里 data 为空）', 'upstream_error')
+    }
     return json({
       created: r.created,
-      data: r.images,
+      data,
       ...(r.credit === undefined ? {} : { usage: { credit: r.credit } }),
     })
   } catch (error) {
-    return mapMediaErrorToResponse(error, '没有可用的国际版账号（请先在面板登录）')
+    return mapMediaErrorToResponse(error, '没有可用的生图账号（请先在面板登录国际版或国内版账号）')
   }
 }
 
-/** `POST /v1/images/edits` */
+/** `POST /v1/images/edits`（支持 application/json 与 OpenAI SDK 的 multipart/form-data） */
 export async function handleImageEdits(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { modelGuard?: (model: string) => Response | undefined },
 ): Promise<Response> {
-  const parsed = await parseJsonObjectBody(request)
-  if (!parsed.ok) return parsed.response
-  const { body } = parsed
-
-  const url = new URL(request.url)
-  const realm = await resolveMediaRealm(env, url)
-  if (!mediaCapable(realm)) {
-    return jsonError(400, `图像编辑目前只有**国际版**账号支持（${realm} 分片实测返回 401）。`, 'unsupported_realm')
+  const contentType = request.headers.get('content-type') ?? ''
+  let body: Record<string, unknown>
+  if (/^multipart\/form-data/i.test(contentType)) {
+    let bytes: Uint8Array
+    try {
+      bytes = await readBytesCapped(request, MAX_REQUEST_BYTES)
+    } catch (error) {
+      if (error instanceof BodyTooLargeError) {
+        return jsonError(413, error.message, 'payload_too_large')
+      }
+      return jsonError(400, '读取请求体失败', 'invalid_request')
+    }
+    try {
+      const part = parseImageEditMultipart(bytes, contentType)
+      body = { ...part.fields, image: part.images, ...(part.mask === undefined ? {} : { mask: part.mask }) }
+    } catch (error) {
+      if (error instanceof ImageRequestError) {
+        return jsonError(400, error.message, 'invalid_request')
+      }
+      return jsonError(400, 'multipart 请求体解析失败', 'invalid_request')
+    }
+  } else {
+    const parsed = await parseJsonObjectBody(request)
+    if (!parsed.ok) return parsed.response
+    body = parsed.body
   }
 
-  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+  const common = parseImageCommonParams(body)
+  if (!common.ok) return common.response
+  const { params } = common
+
   const rawImage = body.image
   const images: string[] = Array.isArray(rawImage)
     ? rawImage.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
@@ -2258,13 +2612,15 @@ export async function handleImageEdits(
       ? [rawImage.trim()]
       : []
 
-  if (prompt === '') return jsonError(400, 'prompt 必填', 'invalid_request')
   if (images.length === 0) {
     return jsonError(
       400,
       'image 必填。**本网关不会替你下载图片** —— 请传公网可访问的 URL 或 `data:` URL，上游要能直接取到它。',
       'invalid_request',
     )
+  }
+  if (images.length > 16) {
+    return jsonError(400, '一次最多提交 16 张输入图', 'invalid_request')
   }
   const bad = images.find((x) => !/^(https?:\/\/|data:image\/)/i.test(x))
   if (bad !== undefined) {
@@ -2274,26 +2630,50 @@ export async function handleImageEdits(
       'invalid_request',
     )
   }
+  const mask = typeof body.mask === 'string' && body.mask.trim() !== '' ? body.mask.trim() : undefined
+  if (mask !== undefined && !/^(https?:\/\/|data:image\/)/i.test(mask)) {
+    return jsonError(400, 'mask 必须是 http(s) URL 或 `data:image/...;base64,...`', 'invalid_request')
+  }
+  const inputFidelity = typeof body.input_fidelity === 'string' && body.input_fidelity.trim() !== ''
+    ? body.input_fidelity.trim()
+    : undefined
+
+  const url = new URL(request.url)
+  const target = await resolveImageTarget(
+    env,
+    url.searchParams.get('realm') ?? undefined,
+    typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
+    true,
+  )
+  const requestedModel = typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : target.model
+  const guarded = options?.modelGuard?.(requestedModel)
+  if (guarded !== undefined) return guarded
 
   try {
     const { result: r } = await runMediaImageEdit(
       env,
       {
-        prompt,
+        ...params,
         image: images,
-        ...(typeof body.model === 'string' && body.model !== '' ? { model: body.model } : {}),
-        ...(typeof body.size === 'string' && body.size !== '' ? { size: body.size } : {}),
+        model: target.model,
+        realm: target.realm,
+        providerId: target.providerId,
+        ...(mask === undefined ? {} : { mask }),
+        ...(inputFidelity === undefined ? {} : { inputFidelity }),
       },
       { ctx, signal: request.signal },
     )
     if (r.images.length === 0) return jsonError(502, '上游返回成功但没有图片', 'upstream_error')
+    const wantsB64 = (params.responseFormat ?? '').toLowerCase() === 'b64_json'
+    const data = await buildImageResponseItems(r.images, wantsB64)
+    if (data.length === 0) return jsonError(502, '上游返回成功但没有图片', 'upstream_error')
     return json({
       created: r.created,
-      data: r.images,
+      data,
       ...(r.credit === undefined ? {} : { usage: { credit: r.credit } }),
     })
   } catch (error) {
-    return mapMediaErrorToResponse(error, '没有可用的国际版账号')
+    return mapMediaErrorToResponse(error, '没有可用的生图账号（请先在面板登录国际版或国内版账号）')
   }
 }
 

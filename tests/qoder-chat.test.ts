@@ -16,12 +16,14 @@ import {
   parseQoderModelCatalog,
   peekQoderFirstFrame,
   qodercnProvider,
+  qoderProvider,
   resetQoderCatalogCache,
   resignQoderHeaders,
   toProviderModels,
   unwrapQoderEnvelopeStream,
 } from '../src/providers/qoder.ts'
 import { prepareQoderInfer } from '../src/providers/qoder-wasm.ts'
+import { classify } from '../src/upstream/client.ts'
 import { isAuthLikeFailure } from '../src/gateway/server.ts'
 import { annotateModelEntry } from '../src/index.ts'
 
@@ -306,4 +308,36 @@ test('🔴 客户端没给档位时，必须回落到目录的 defaultEffort（�
   const noDefault = QODER_CN_FALLBACK_MODELS.find((m) => m.defaultEffort === undefined)
   assert.ok(noDefault !== undefined, '目录里应存在未声明 defaultEffort 的模型（用于验证不编造）')
   assert.equal(noDefault!.defaultEffort, undefined)
+})
+
+test('🔴 Qoder 112（pricingUrl）不得被当成 403 auth_error 触发续期：改写 429 + classify 为 rate_limited 模型维度', async () => {
+  const up = new Response(
+    JSON.stringify({ code: '112', message: '{"pricingUrl":"https://qoder.com/pricing?client=qoder"}' }),
+    { status: 403, headers: { 'content-type': 'application/json' } },
+  )
+  const m = mockFetch(() => up.clone())
+  try {
+    await assert.rejects(
+      qoderProvider.chat!(cred, {
+        model: 'auto',
+        body: { model: 'auto', messages: [{ role: 'user', content: 'hi' }], stream: true },
+        signal: new AbortController().signal,
+      } as never),
+      (error: unknown) => {
+        const e = error as { name?: string; httpStatus?: number; message?: string }
+        assert.equal(e.name, 'ProviderError')
+        assert.equal(e.httpStatus, 429, '不能沿用上游 403（会被网关当 auth_error 触发 refresh）')
+        assert.match(e.message ?? '', /pricingUrl/)
+        assert.match(e.message ?? '', /业务码 112/)
+        assert.equal(isAuthLikeFailure(0, e.message ?? ''), false)
+        const classified = classify(429, e.message ?? '')
+        assert.equal(classified.kind, 'rate_limited')
+        assert.equal(classified.code, 112)
+        return true
+      },
+    )
+    assert.equal(m.urls.length, 1)
+  } finally {
+    m.restore()
+  }
 })

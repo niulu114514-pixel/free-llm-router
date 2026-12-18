@@ -19,7 +19,9 @@ import { redactThreeDSecrets } from '../upstream/three-d.js'
 import { APP_VERSION } from '../version.js'
 import {
   formatThreeDTaskPayload,
+  resolveImageTarget,
   runMediaFetch,
+  runMediaImageEdit,
   runMediaImageGeneration,
   runMediaSearch,
   runMediaThreeDQuery,
@@ -104,10 +106,35 @@ const TOOLS = [
       type: 'object',
       properties: {
         prompt: { type: 'string', description: '图片描述，越具体越好' },
-        size: { type: 'string', description: '尺寸如 1024x1024（默认）' },
-        model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}` },
+        size: { type: 'string', description: '尺寸如 1024x1024（默认）、1536x1024、2048x2048；总像素不超过约 4.19MP' },
+        quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位（国际版支持，默认由上游决定）' },
+        model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-alpha` },
       },
       required: ['prompt'],
+    },
+  },
+  {
+    name: 'edit_image',
+    description:
+      '根据文字指令编辑/改图（图生图）。image 传公网 http(s) URL 或 data:image/...;base64,...（可多张）。'
+      + '返回可访问的图片 URL（签名直链，约 24 小时有效，需长期保存请自行下载）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        prompt: { type: 'string', description: '编辑指令，例如「把背景换成星空」' },
+        image: {
+          anyOf: [
+            { type: 'string' },
+            { type: 'array', items: { type: 'string' } },
+          ],
+          description: '输入图：http(s) 公网 URL 或 data:image/...;base64,...（单张字符串或数组）',
+        },
+        mask: { type: 'string', description: '可选蒙版（http(s) URL 或 data:image/...;base64,...）' },
+        size: { type: 'string', description: '输出尺寸如 1024x1024（默认）' },
+        quality: { type: 'string', enum: ['low', 'medium', 'high'], description: '画质档位（国际版支持）' },
+        model: { type: 'string', description: `模型名，默认 ${INTl_IMAGE_MODEL}；国内版可用 hunyuan-image-alpha` },
+      },
+      required: ['prompt', 'image'],
     },
   },
   {
@@ -327,19 +354,37 @@ async function callTool(
     const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
     if (prompt === '') return { result: text('缺少 prompt', true), auditedByRouter: false }
     try {
+      const target = await resolveImageTarget(
+        env,
+        undefined,
+        typeof args.model === 'string' && args.model.trim() !== '' ? args.model.trim() : undefined,
+        false,
+      )
       const { result: r } = await runMediaImageGeneration(
         env,
         {
           prompt,
+          model: target.model,
+          realm: target.realm,
+          providerId: target.providerId,
           ...(typeof args.size === 'string' && args.size !== '' ? { size: args.size } : {}),
-          ...(typeof args.model === 'string' && args.model !== '' ? { model: args.model } : {}),
+          ...(typeof args.quality === 'string' && args.quality !== '' ? { quality: args.quality } : {}),
         },
         routerHooks,
       )
       if (r.images.length === 0) {
         return { result: text('上游返回成功但没有图片', true), auditedByRouter: true }
       }
-      const urls = r.images.map((x, i) => `${i + 1}. ${x.url}${x.size ? `（${x.size}）` : ''}`).join('\n')
+      const urls = r.images
+        .map((x, i) => {
+          const shown = x.url !== ''
+            ? x.url
+            : x.b64_json !== undefined
+              ? `data:image/png;base64,${x.b64_json}`
+              : ''
+          return `${i + 1}. ${shown}${x.size ? `（${x.size}）` : ''}`
+        })
+        .join('\n')
       return {
         result: text(
           `已生成 ${r.images.length} 张图片：\n\n${urls}\n\n`
@@ -351,6 +396,81 @@ async function callTool(
     } catch (error) {
       const msg = redactThreeDSecrets(error instanceof Error ? error.message : String(error))
       return { result: text(`生成失败：${msg}`, true), auditedByRouter: true }
+    }
+  }
+
+  if (name === 'edit_image') {
+    const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
+    if (prompt === '') return { result: text('缺少 prompt', true), auditedByRouter: false }
+    const rawImage = args.image
+    const images = Array.isArray(rawImage)
+      ? rawImage.filter((x): x is string => typeof x === 'string' && x.trim() !== '').map((x) => x.trim())
+      : typeof rawImage === 'string' && rawImage.trim() !== ''
+        ? [rawImage.trim()]
+        : []
+    if (images.length === 0) {
+      return { result: text('缺少 image（http(s) URL 或 data:image/...;base64,...）', true), auditedByRouter: false }
+    }
+    const bad = images.find((x) => !/^(https?:\/\/|data:image\/)/i.test(x))
+    if (bad !== undefined) {
+      return {
+        result: text('image 必须是 http(s) URL 或 data:image/...;base64,...', true),
+        auditedByRouter: false,
+      }
+    }
+    const mask = typeof args.mask === 'string' && args.mask.trim() !== '' ? args.mask.trim() : undefined
+    if (mask !== undefined && !/^(https?:\/\/|data:image\/)/i.test(mask)) {
+      return { result: text('mask 必须是 http(s) URL 或 data:image/...;base64,...', true), auditedByRouter: false }
+    }
+    const inputFidelity = typeof args.input_fidelity === 'string' && args.input_fidelity.trim() !== ''
+      ? args.input_fidelity.trim()
+      : undefined
+    try {
+      const target = await resolveImageTarget(
+        env,
+        undefined,
+        typeof args.model === 'string' && args.model.trim() !== '' ? args.model.trim() : undefined,
+        true,
+      )
+      const { result: r } = await runMediaImageEdit(
+        env,
+        {
+          prompt,
+          image: images,
+          model: target.model,
+          realm: target.realm,
+          providerId: target.providerId,
+          ...(typeof args.size === 'string' && args.size !== '' ? { size: args.size } : {}),
+          ...(typeof args.quality === 'string' && args.quality !== '' ? { quality: args.quality } : {}),
+          ...(mask === undefined ? {} : { mask }),
+          ...(inputFidelity === undefined ? {} : { inputFidelity }),
+        },
+        routerHooks,
+      )
+      if (r.images.length === 0) {
+        return { result: text('上游返回成功但没有图片', true), auditedByRouter: true }
+      }
+      const urls = r.images
+        .map((x, i) => {
+          const shown = x.url !== ''
+            ? x.url
+            : x.b64_json !== undefined
+              ? `data:image/png;base64,${x.b64_json}`
+              : ''
+          return `${i + 1}. ${shown}${x.size ? `（${x.size}）` : ''}`
+        })
+        .join('\n')
+      return {
+        result: text(
+          `已生成 ${r.images.length} 张改图：\n\n${urls}\n\n`
+            + '⚠️ 这些是签名直链（约 24 小时有效），需要长期保存请立即下载。'
+            + (r.credit === undefined ? '' : `\n本次消耗 ${r.credit} 积分。`),
+        ),
+        auditedByRouter: true,
+      }
+    } catch (error) {
+      const msg = redactThreeDSecrets(error instanceof Error ? error.message : String(error))
+      return { result: text(`改图失败：${msg}`, true), auditedByRouter: true }
     }
   }
 

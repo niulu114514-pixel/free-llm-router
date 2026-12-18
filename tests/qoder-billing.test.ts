@@ -42,3 +42,13 @@ test('110：不得因为放宽而误伤普通文案', () => {
   assert.equal(looksLikeQoderBillingError('{"code":11102,"message":"service info not found"}'), false)
   assert.equal(looksLikeQoderBillingError('请求成功'), false)
 })
+
+test('🔴 112：带 pricingUrl 的套餐限制同样识别为额度族（不得再触发无意义 refresh）', () => {
+  // 实测原文：403 {"code":"112","message":"{\"pricingUrl\":\"https://qoder.com/pricing?client=qoder\"}"}
+  assert.equal(looksLikeQoderBillingError('{"code":"112","message":"{\\"pricingUrl\\":\\"https://qoder.com/pricing?client=qoder\\"}"}'), true)
+  assert.equal(looksLikeQoderBillingError({ code: '112' }), true)
+  assert.equal(looksLikeQoderBillingError({ code: 112, message: '{"pricingUrl":"https://qoder.com/pricing"}' }), true)
+  assert.equal(looksLikeQoderBillingError('{"pricingUrl":"https://qoder.com/pricing?client=qoder"}'), true)
+  // 宽词 pricing 文本不误伤
+  assert.equal(looksLikeQoderBillingError('模型介绍：这里讨论 pricing 策略'), false)
+})

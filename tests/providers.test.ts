@@ -394,14 +394,13 @@ test('⚠️ 声明 checkin=true 的供应商都必须实现 checkin 方法', ()
   assert.deepEqual(broken, [], `声明了支持签到却没实现：${broken.join('、')}`)
 })
 
-test('腾讯双变体：buddy 有签到，workbuddy（国际版）没有', () => {
+test('腾讯双变体：buddy 与 workbuddy（国际版）均支持每日签到（国际版 2026-12-16 起开放）', () => {
   const buddy = findProvider('buddy')
   const intl = findProvider('workbuddy')
   assert.notEqual(buddy, undefined)
   assert.notEqual(intl, undefined)
   assert.equal(buddy?.capabilities.checkin, true, '国内版有签到')
-  assert.equal(intl?.capabilities.checkin, false, '国际版无签到接口')
-  assert.ok((intl?.capabilities.checkinBlockedReason ?? '').length > 10, '国际版也要说明原因')
+  assert.equal(intl?.capabilities.checkin, true, '国际版签到活动 2026-12-16 起已开放')
 })
 
 test('腾讯双变体都能设备码登录（实测国际版返回 workbuddy.ai 的 authUrl）', () => {
@@ -823,25 +822,17 @@ test('🔴 qoder 排队必须有**总墙钟预算**（只有次数上限会让�
   assert.ok(/const QUEUE_TOTAL_BUDGET_MS = \d[\d_]*/.test(src), '必须有总预算常量')
   const m = /const QUEUE_TOTAL_BUDGET_MS = ([\d_]+)/.exec(src)
   const budget = Number(m![1]!.replaceAll('_', ''))
-  // ⚠️ 上限：不能长到被平台掐断（实测 122s 会挂）
-  assert.ok(budget <= 90_000, `总预算 ${budget}ms 太长，会被平台掐断（实测 122s 即失败）`)
-  // ⚠️ 下限：要够覆盖一次正常排队（实测常见 20–25s），否则正常用户会被误报
-  assert.ok(budget >= 30_000, `总预算 ${budget}ms 太短，正常排队（20–25s）会被误判为繁忙`)
-
-  /**
-   * ⚠️ **三常量必须逻辑自洽**（2026-10-21 补，我差点只改总预算）。
-   *
-   * `maxAttempts × maxDelay` 若小于 `budget`，预算就**永远用不满** ——
-   * 用户要求「等 60 秒」，但循环会在 ~30 秒时就因次数耗尽而放弃，
-   * 60 秒形同虚设。这类「改了 A 却没改 B」正是本项目反复出现的缺陷模式。
-   */
+  // 2026-12-11 对齐 dsh：上游 retryAfter 恒为 30/60s，总预算 300s 容纳多个完整周期
+  assert.ok(budget <= 600_000, `总预算 ${budget}ms 过长（超过 10 分钟）`)
+  assert.ok(budget >= 120_000, `总预算 ${budget}ms 太短，覆盖不了 30/60s 的真实排队周期`)
+  // ⚠️ 服务端给了延迟就按它等，不再用 10s/20s 单次封顶（否则每轮重发都是重新排队）
+  assert.ok(!/const QUEUE_MAX_DELAY_MS =/.test(src), '不得保留单次等待硬封顶')
+  assert.ok(/const QUEUE_FALLBACK_DELAY_MS = \d[\d_]*/.test(src), '必须有兜底单次等待常量')
   const maxAttempts = Number(/const QUEUE_MAX_ATTEMPTS = (\d+)/.exec(src)![1])
-  const maxDelay = Number(/const QUEUE_MAX_DELAY_MS = ([\d_]+)/.exec(src)![1]!.replaceAll('_', ''))
+  const fallbackDelay = Number(/const QUEUE_FALLBACK_DELAY_MS = ([\d_]+)/.exec(src)![1]!.replaceAll('_', ''))
   assert.ok(
-    maxAttempts * maxDelay >= budget,
-    `次数×单次上限（${maxAttempts}×${maxDelay}ms=${maxAttempts * maxDelay}ms）` +
-      `小于总预算（${budget}ms）⇒ 预算永远用不满，改预算等于没改。` +
-      '必须同时调大次数或单次上限。',
+    maxAttempts * fallbackDelay >= budget,
+    `次数×兜底等待（${maxAttempts}×${fallbackDelay}ms）小于总预算（${budget}ms）`,
   )
   // 循环里必须真的用上它
   const i = src.indexOf('async function chat(')

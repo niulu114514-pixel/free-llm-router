@@ -371,6 +371,58 @@ export function isNonChatModel(raw: string | Record<string, unknown>): boolean {
   return false
 }
 
+/** 是否为 `deepseek-v4.1-flash` 或其区域变体（如 `deepseek-v4.1-flash-sg`）。 */
+export function isDeepseekV41FlashModel(id: string): boolean {
+  const trimmed = id.trim()
+  const slash = trimmed.lastIndexOf('/')
+  const bare = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).trim().toLowerCase()
+  return bare === 'deepseek-v4.1-flash' || bare === 'deepseek-v4.1-flash-sg'
+}
+
+/**
+ * 规整单个思考档位名（小写去空白，并将 `deepseek-v4.1-flash` 的 `max` 映射为 `xhigh`）。
+ *
+ * 原因：上游 `/v3/config` 下发 `supportedEfforts: ['low', 'high', 'max']`，但实测客户端侧与部分链路下
+ * `max` 会被忽略或不稳定，`xhigh` 才是该模型各客户端最稳定的最强有效思考档位；
+ * 仅对 `deepseek-v4.1-flash`（含 `-sg`）做 `max → xhigh`，不误伤其他模型。
+ */
+export function normalizeWorkbuddyReasoningEffort(model: string, effort: string): string {
+  const norm = effort.trim().toLowerCase()
+  if (norm === 'max' && isDeepseekV41FlashModel(model)) return 'xhigh'
+  return norm
+}
+
+function normalizeModelReasoningResult(
+  id: string,
+  reasoning: Pick<OpenAiModel, 'reasoningEfforts' | 'defaultEffort' | 'canDisableThinking'>,
+): Pick<OpenAiModel, 'reasoningEfforts' | 'defaultEffort' | 'canDisableThinking'> {
+  if (!isDeepseekV41FlashModel(id)) return reasoning
+  let changed = false
+  let efforts = reasoning.reasoningEfforts
+  if (efforts !== undefined) {
+    const mapped: string[] = []
+    for (const e of efforts) {
+      const next = e === 'max' ? 'xhigh' : e
+      if (next !== e) changed = true
+      if (!mapped.includes(next)) mapped.push(next)
+      else if (next === e) changed = true
+    }
+    if (mapped.length !== efforts.length) changed = true
+    efforts = mapped
+  }
+  let def = reasoning.defaultEffort
+  if (def === 'max') {
+    def = 'xhigh'
+    changed = true
+  }
+  if (!changed) return reasoning
+  return {
+    ...reasoning,
+    ...(efforts === undefined ? {} : { reasoningEfforts: efforts }),
+    ...(def === undefined ? {} : { defaultEffort: def }),
+  }
+}
+
 /** 思考档位快照（取自 workbuddy2api-hub `wb_catalog.py` 的内置目录，国内/国际两表一致处合并；
  * 只收录明确列出 `supportedEfforts` 的模型，默认档位均为 `high`）。
  *
@@ -384,7 +436,7 @@ export function isNonChatModel(raw: string | Record<string, unknown>): boolean {
  * ⚠️ 只用于 WorkBuddy（`extractModels` 只解析 `/v3/config`）；实时目录给了列表就以实时为准。
  */
 const REASONING_SNAPSHOT: Readonly<Record<string, string>> = {
-  'deepseek-v4.1-flash': 'low,high,max',
+  'deepseek-v4.1-flash': 'low,medium,high,xhigh',
   'deepseek-v4-flash': 'high,xhigh',
   'deepseek-v4-pro': 'high,xhigh',
   'glm-5.3': 'low,high,max',
@@ -408,7 +460,7 @@ const REASONING_SNAPSHOT: Readonly<Record<string, string>> = {
 /**
  * 实时 `reasoning` 与快照逐字段合并（口径同 hub `merge_reasoning`）。
  *
- * - 实时给了档位列表 ⇒ 用实时的；
+ * - 实时给了档位列表 ⇒ 用实时的（对 `deepseek-v4.1-flash` 同步把 `max` 归一为 `xhigh`）；
  * - 实时没给列表、快照有 ⇒ 用快照列表；实时的 `effort`/`defaultEffort` 若在列表内则作默认档位
  *  （有列表时它是「默认值」而不是「锁定档位」），否则回落 `high`；
  * - 上游显式 `supportsReasoning: false` ⇒ 不套快照。
@@ -418,7 +470,7 @@ export function resolveReasoning(
   rawReasoning: unknown,
   supportsReasoning?: boolean,
 ): Pick<OpenAiModel, 'reasoningEfforts' | 'defaultEffort' | 'canDisableThinking'> {
-  const live = parseReasoning(rawReasoning)
+  const live = normalizeModelReasoningResult(id, parseReasoning(rawReasoning))
   if (live.reasoningEfforts !== undefined || supportsReasoning === false) return live
   const lower = id.trim().toLowerCase()
   // `-sg` 区域变体若实时目录缺失 reasoning，可复用去 `-sg` 基础模型的思考档位快照

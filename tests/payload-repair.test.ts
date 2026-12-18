@@ -20,6 +20,7 @@ import {
   isDeepseekThinking,
   mergeAdjacentToolCalls,
   mirrorReasoningContent,
+  normalizeReasoningEffort,
   normalizeStop,
   normalizeToolChoice,
   normalizeTools,
@@ -932,5 +933,86 @@ test('🔴 Issue #25：超长首行计费头（>400 字符）精准剥离头部�
     'Follow the repository guidelines strictly.',
   ].join('\n')
   assert.equal(scrubFingerprintText(multilineHeader), 'Follow the repository guidelines strictly.')
+})
+
+test('🔴 normalizeReasoningEffort：deepseek-v4.1-flash（含 -sg）max→xhigh，并统一驼峰/嵌套字段为蛇形 reasoning_effort', () => {
+  // 0) fillDeepseekEffort 对嵌套 reasoning.effort 同样视为客户端已指定档位
+  const b8: M = { model: 'deepseek-v4.1-flash', thinking: { type: 'enabled' }, reasoning: { effort: 'xhigh' } }
+  assert.equal(fillDeepseekEffort(b8), false, '嵌套 reasoning.effort 也算客户端给了')
+
+  // 1) deepseek-v4.1-flash 与 -sg：显式 max（含大小写与空白）映射为 xhigh
+  const r1 = prepareChatBody({
+    model: 'workbuddy/deepseek-v4.1-flash',
+    reasoning_effort: ' MAX ',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  const b1 = JSON.parse(r1.body) as M
+  assert.equal(b1.reasoning_effort, 'xhigh')
+  assert.ok(r1.applied.includes('reasoning_effort=xhigh'))
+  assert.equal(isDeepseekThinking(b1), true, 'xhigh 必须仍被视为开启思考以触发多轮回填')
+
+  const r1Sg = prepareChatBody({
+    model: 'deepseek-v4.1-flash-sg',
+    reasoning_effort: 'max',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal((JSON.parse(r1Sg.body) as M).reasoning_effort, 'xhigh')
+
+  // 2) 驼峰 reasoningEffort 与嵌套 reasoning.effort 均归一到顶层 reasoning_effort，防止上游静默忽略成 r_tok=0
+  const rCamel = prepareChatBody({
+    model: 'workbuddy/deepseek-v4.1-flash',
+    reasoningEffort: 'max',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  const bCamel = JSON.parse(rCamel.body) as M
+  assert.equal(bCamel.reasoning_effort, 'xhigh')
+  assert.equal('reasoningEffort' in bCamel, false)
+
+  const nestedIn = { effort: 'max' }
+  const rNested = prepareChatBody({
+    model: 'deepseek-v4.1-flash',
+    reasoning: nestedIn,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  const bNested = JSON.parse(rNested.body) as M
+  assert.equal(bNested.reasoning_effort, 'xhigh')
+  assert.equal('reasoning' in bNested, false, '仅含 effort 的嵌套壳提取后应清理')
+  assert.deepEqual(nestedIn, { effort: 'max' }, '不得就地修改入参子对象')
+
+  // 3) 嵌套 reasoning 含其他键（如 summary）与 thinking.effort 同样安全深拷贝归一
+  const richReasoning = { effort: 'max', summary: 'auto' }
+  const richThinking = { type: 'enabled', effort: 'MAX' }
+  const rRich = prepareChatBody({
+    model: 'deepseek-v4.1-flash',
+    reasoning: richReasoning,
+    thinking: richThinking,
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  const bRich = JSON.parse(rRich.body) as M
+  assert.equal(bRich.reasoning_effort, 'xhigh')
+  assert.deepEqual(bRich.reasoning, { effort: 'xhigh', summary: 'auto' })
+  assert.deepEqual(bRich.thinking, { type: 'enabled', effort: 'xhigh' })
+  assert.deepEqual(richReasoning, { effort: 'max', summary: 'auto' })
+  assert.deepEqual(richThinking, { type: 'enabled', effort: 'MAX' })
+
+  // 4) 非 deepseek-v4.1-flash 模型：max 原样保留，但驼峰/嵌套同样提炼为顶层 reasoning_effort
+  const rGlm = prepareChatBody({
+    model: 'glm-5.3',
+    reasoning_effort: 'max',
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal((JSON.parse(rGlm.body) as M).reasoning_effort, 'max')
+  assert.ok(!rGlm.applied.some((a) => a.startsWith('reasoning_effort')))
+
+  const rGlmNested = prepareChatBody({
+    model: 'glm-5.3',
+    reasoning: { effort: 'max' },
+    messages: [{ role: 'user', content: 'hi' }],
+  })
+  assert.equal((JSON.parse(rGlmNested.body) as M).reasoning_effort, 'max')
+
+  // 5) 严格幂等 + isDeepseekThinking 识别嵌套 none
+  assert.equal(normalizeReasoningEffort(bRich), false, '二次归一必须严格幂等')
+  assert.equal(isDeepseekThinking({ model: 'deepseek-v4.1-flash', reasoning: { effort: 'none' } }), false)
 })
 

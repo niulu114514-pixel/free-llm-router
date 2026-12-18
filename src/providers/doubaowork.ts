@@ -61,8 +61,22 @@ export const DOUBAOWORK_QR_GET_URL = `${DOUBAOWORK_ACCOUNTS_BASE_URL}/passport/w
 export const DOUBAOWORK_QR_CHECK_URL = `${DOUBAOWORK_ACCOUNTS_BASE_URL}/passport/web/check_qrconnect/`
 export const DOUBAOWORK_QR_AID = '582478'
 
-export const DOUBAOWORK_DEFAULT_APP_ID = '1044603'
+/**
+ * 豆包工作网页对话应用（aid=497858，`/chat/` 页面 `_ROUTER_DATA.aid` 实测值）。
+ *
+ * ⚠️ 粘贴浏览器 Cookie 导入时没有显式 app_id，默认必须用 **web 档**
+ * （497858 + `web_platform=browser` + 纯 Chrome UA）—— 对齐 magpie 与
+ * yyydsz 的 cookie 探测口径；旧默认 1044603 是桌面客户端产品线，拿网页
+ * Cookie 打它会被上游回 710012001 / 拿不到工作版模型菜单。
+ */
+export const DOUBAOWORK_DEFAULT_APP_ID = '497858'
+/** 桌面客户端产品线 aid（二维码/客户端 JSON 显式带 desktop 时默认用它）。 */
+export const DOUBAOWORK_DESKTOP_APP_ID = '1044603'
 export const DOUBAOWORK_DEFAULT_PC_VERSION = '2.36.11'
+/** `/chat/` 页面实测的 web 端 pc_version（会随页面升级；解析到就以页面为准）。 */
+export const DOUBAOWORK_DEFAULT_WEB_PC_VERSION = '3.50.1'
+export const DOUBAOWORK_DEFAULT_RUNTIME_VERSION = '3.45.3'
+export const DOUBAOWORK_DEFAULT_CHROMIUM_VERSION = '147.0.7727.149'
 export const DOUBAOWORK_DEFAULT_BOT_ID = '7338286299411103781'
 export const DOUBAOWORK_DEFAULT_MODEL = 'person-deepseek-v4-1-flash-261017'
 export const DOUBAOWORK_DEFAULT_CAMPAIGN_GROUP = 'pc_incentive_task_mvp_v3'
@@ -577,15 +591,22 @@ export function parseDoubaoWorkCredential(raw: unknown): ProviderCredential {
     : (/^[1-9]\d*$/.test(rawWebId) ? rawWebId : fallbackNumericId)
   const webId = /^[1-9]\d*$/.test(rawWebId) ? rawWebId : deviceId
 
-  const appId = pickString(merged, 'app_id', 'appId', 'aid') || DOUBAOWORK_DEFAULT_APP_ID
-  const pcVersion =
-    pickString(merged, 'pc_version', 'pcVersion', 'client_version', 'clientVersion')
-    || DOUBAOWORK_DEFAULT_PC_VERSION
+  // 默认 web 档（粘贴浏览器 Cookie 场景）：aid=497858，纯 Chrome UA。
+  // 只有显式声明 desktop 时才回到桌面客户端档（1044603 + SamanthaDoubaoWork UA）。
   const rawProfile = pickString(merged, 'client_profile', 'clientProfile').toLowerCase()
-  const clientProfile: DoubaoWorkClientProfile = rawProfile === 'web' ? 'web' : 'desktop'
+  const clientProfile: DoubaoWorkClientProfile = (rawProfile === 'desktop' || rawProfile === 'pc' || rawProfile === 'client')
+    ? 'desktop'
+    : 'web'
+  const explicitAppId = pickString(merged, 'app_id', 'appId', 'aid')
+  const appId = explicitAppId
+    || (clientProfile === 'web' ? DOUBAOWORK_DEFAULT_APP_ID : DOUBAOWORK_DESKTOP_APP_ID)
+  const explicitPcVersion = pickString(merged, 'pc_version', 'pcVersion', 'client_version', 'clientVersion')
+  const pcVersion = explicitPcVersion
+    || (clientProfile === 'web' ? DOUBAOWORK_DEFAULT_WEB_PC_VERSION : DOUBAOWORK_DEFAULT_PC_VERSION)
   const botId = pickString(merged, 'bot_id', 'botId', 'assistant_bot_id') || ''
   const userAgent = pickString(merged, 'user_agent', 'userAgent') || ''
   const campaignGroupCode = pickString(merged, 'campaign_group_code', 'campaignGroupCode') || ''
+  const ttwid = pickString(merged, 'ttwid') || cookies['ttwid'] || ''
 
   const explicitUid = pickString(merged, 'user_id_str', 'user_id', 'userId', 'uid')
   const uid = explicitUid !== '' && explicitUid !== '0'
@@ -603,9 +624,24 @@ export function parseDoubaoWorkCredential(raw: unknown): ProviderCredential {
   if (sVWebId && !cookies['s_v_web_id']) {
     cookies['s_v_web_id'] = sVWebId
   }
+  if (ttwid && !cookies['ttwid']) {
+    cookies['ttwid'] = ttwid
+  }
+  // ttwid 也可能藏在客户端导出 JSON 的 cookies 里
+  const cookieTtwid = cookies['ttwid'] || ''
 
   const cookieHeader = serializeCookieMap(cookies)
   const expiresAt = normalizeEpochMs(merged['expires_at'] ?? merged['expiresAt'])
+
+  // 服务端 device 上下文（launch 的 config.web_id / ttwid）是否已经解析过：
+  // 只有显式带 web_id/device_id（如扫码从 /chat/ 页面拿到）或已解析过的才算 resolved；
+  // 纯 Cookie 导入先走稳定派生 id，首次调用时由 enrichDoubaoWorkContext 用 launch 补齐。
+  const hasExplicitDevice = /^[1-9]\d*$/.test(rawWebId) || /^[1-9]\d*$/.test(rawDeviceId)
+  const explicitResolved = merged['context_resolved'] === true
+    || merged['context_resolved'] === '1'
+    || merged['contextResolved'] === true
+  const hasTtwid = (ttwid || cookieTtwid) !== ''
+  const contextResolved = explicitResolved || (hasExplicitDevice && hasTtwid)
 
   const extras: Record<string, string> = {
     app_id: appId,
@@ -619,6 +655,8 @@ export function parseDoubaoWorkCredential(raw: unknown): ProviderCredential {
   if (botId) extras['bot_id'] = botId
   if (userAgent) extras['user_agent'] = userAgent
   if (campaignGroupCode) extras['campaign_group_code'] = campaignGroupCode
+  if (ttwid || cookieTtwid) extras['ttwid'] = ttwid || cookieTtwid
+  if (contextResolved) extras['context_resolved'] = '1'
 
   return {
     provider: DOUBAOWORK_PROVIDER_ID,
@@ -646,12 +684,15 @@ export function buildDoubaoWorkQuery(
   credential: ProviderCredential,
   extra: Record<string, string> = {},
 ): URLSearchParams {
-  const appId = credential.extras['app_id'] || DOUBAOWORK_DEFAULT_APP_ID
-  const pcVersion = credential.extras['pc_version'] || DOUBAOWORK_DEFAULT_PC_VERSION
-  const profile: DoubaoWorkClientProfile = credential.extras['client_profile'] === 'web' ? 'web' : 'desktop'
+  const profile: DoubaoWorkClientProfile = credential.extras['client_profile'] === 'desktop' ? 'desktop' : 'web'
+  const appId = credential.extras['app_id']
+    || (profile === 'web' ? DOUBAOWORK_DEFAULT_APP_ID : DOUBAOWORK_DESKTOP_APP_ID)
+  const pcVersion = credential.extras['pc_version']
+    || (profile === 'web' ? DOUBAOWORK_DEFAULT_WEB_PC_VERSION : DOUBAOWORK_DEFAULT_PC_VERSION)
   const deviceId = credential.extras['device_id'] || deriveNumericId(`doubaowork-dev:${credential.uid}`)
   const webId = credential.extras['web_id'] || deviceId
-  const sVWebId = credential.extras['s_v_web_id'] || ''
+  const sVWebId = credential.extras['s_v_web_id'] || parseCookieString(credential.accessToken)['s_v_web_id'] || ''
+  const ttwid = credential.extras['ttwid'] || parseCookieString(credential.accessToken)['ttwid'] || ''
 
   const params: Record<string, string> = {
     aid: appId,
@@ -671,16 +712,22 @@ export function buildDoubaoWorkQuery(
     doubao_pc_version: pcVersion,
     samantha_web: '1',
     'use-olympus-account': '1',
+    channel: 'win',
     tz_name: 'Asia/Shanghai',
     web_tab_id: crypto.randomUUID(),
   }
 
   if (profile === 'desktop') {
     params['client_platform'] = 'pc_client'
-    params['channel'] = 'win'
+    params['runtime'] = 'web'
+    params['runtime_version'] = DOUBAOWORK_DEFAULT_RUNTIME_VERSION
+    params['chromium_version'] = DOUBAOWORK_DEFAULT_CHROMIUM_VERSION
   }
   if (sVWebId) {
     params['fp'] = sVWebId
+  }
+  if (ttwid) {
+    params['ttwid'] = ttwid
   }
 
   for (const [k, v] of Object.entries(extra)) {
@@ -700,8 +747,9 @@ export function buildDoubaoWorkHeaders(
   credential: ProviderCredential,
   options: { accept?: string; stream?: boolean } = {},
 ): Record<string, string> {
-  const pcVersion = credential.extras['pc_version'] || DOUBAOWORK_DEFAULT_PC_VERSION
-  const profile: DoubaoWorkClientProfile = credential.extras['client_profile'] === 'web' ? 'web' : 'desktop'
+  const profile: DoubaoWorkClientProfile = credential.extras['client_profile'] === 'desktop' ? 'desktop' : 'web'
+  const pcVersion = credential.extras['pc_version']
+    || (profile === 'web' ? DOUBAOWORK_DEFAULT_WEB_PC_VERSION : DOUBAOWORK_DEFAULT_PC_VERSION)
   const ua = credential.extras['user_agent'] || buildDoubaoWorkUserAgent(pcVersion, profile)
   const csrf =
     credential.extras['passport_csrf_token']
@@ -725,6 +773,7 @@ export function buildDoubaoWorkHeaders(
     headers['last-event-id'] = 'undefined'
     headers['x-lgw-req-sdk-type'] = '3'
     headers['x-net-sdk-domain-dispatch'] = '1'
+    headers['x-ttnet-bypass-decompression'] = '1'
   }
   if (csrf) {
     headers['x-tt-passport-csrf-token'] = csrf
@@ -930,8 +979,14 @@ function toDoubaoProviderError(
 
 // ─────────────────────────── HTTP 200 正文额度墙拦截 ───────────────────────────
 
-/** 额度墙核心正则（与需求对齐）。 */
-export const DOUBAOWORK_QUOTA_WALL_REGEX = /免费额度已用完|额度已用尽|预计.*恢复/
+/**
+ * 额度墙核心正则：只认「明确说额度耗尽」的表达。
+ *
+ * ⚠️ 旧版把 `预计.*恢复` 也并进来 —— 正常回复只要开头是「预计…恢复」就会被当成
+ * 额度墙拦截并冷却账号（假阳性比漏判更糟）。恢复时间只用来补 `resetsAt`，不是墙的判据。
+ */
+export const DOUBAOWORK_QUOTA_WALL_REGEX =
+  /(?:近\s*7\s*天\s*)?免费额度已(?:经)?(?:使用)?(?:用完|用尽|耗尽|完)|额度已(?:经)?(?:使用)?(?:用完|用尽|耗尽|完)/
 
 /** 扩展耗尽表达正则（覆盖「近7天免费额度已用完」「免费额度已使用完」「额度已耗尽」等变体）。 */
 const QUOTA_EXHAUSTED_PREFIX_RE =
@@ -960,7 +1015,6 @@ const QUOTA_WALL_CANDIDATE_HEADS: readonly string[] = [
   '抱歉您的免费额度已用完',
   '抱歉您的额度已用尽',
   '抱歉当前免费额度已用完',
-  '预计',
 ]
 
 function squeezeQuotaPrefix(text: string): string {
@@ -1074,7 +1128,7 @@ export interface QuotaWallProbeResult {
 export function probeDoubaoWorkQuotaWall(text: string, nowMs = Date.now()): QuotaWallProbeResult {
   const head = String(text ?? '').slice(0, DOUBAOWORK_QUOTA_WALL_PROBE_LIMIT)
 
-  if (DOUBAOWORK_QUOTA_WALL_REGEX.test(head) || QUOTA_EXHAUSTED_PREFIX_RE.test(head.slice(0, 60))) {
+  if (QUOTA_EXHAUSTED_PREFIX_RE.test(head.slice(0, 60))) {
     const resetsAt = parseDoubaoWorkResetAt(text, nowMs)
     const awaitingResetTime = resetsAt === undefined && !/恢复|重置/.test(text) && text.length < DOUBAOWORK_QUOTA_WALL_PROBE_LIMIT
     return {
@@ -1094,10 +1148,9 @@ export function probeDoubaoWorkQuotaWall(text: string, nowMs = Date.now()): Quot
     return { wall: false, hold: true }
   }
 
-  // 只要仍是任一候选墙文起手语的前缀（或前缀中已有「预计」等待「恢复」），短暂保留缓冲
+  // 只要仍是任一候选墙文起手语的前缀，短暂保留缓冲
   const maybeHead = QUOTA_WALL_CANDIDATE_HEADS.some((cand) => cand.startsWith(squeezed) || squeezed.startsWith(cand))
-  const maybeExpectRecover = squeezed.includes('预计') && squeezed.length < 48
-  return { wall: false, hold: maybeHead || maybeExpectRecover }
+  return { wall: false, hold: maybeHead }
 }
 
 /** 构造额度墙 429 异常（附带可读 UTC+8 恢复时刻，便于网关 `parseResetAt` 自动冷却到恢复点）。 */
@@ -1142,7 +1195,6 @@ export interface DoubaoWorkQrPollResult {
 const QR_COMMON_QUERY: Readonly<Record<string, string>> = Object.freeze({
   aid: DOUBAOWORK_QR_AID,
   language: 'zh',
-  service: `${DOUBAOWORK_BASE_URL}/`,
   next: `${DOUBAOWORK_BASE_URL}/`,
   is_from_ttaccountsdk: '1',
   passport_jssdk_version: '4.4.6',
@@ -1353,15 +1405,20 @@ export async function pollDoubaoWorkQrLogin(
       ? (checkJson['data'] as Record<string, unknown>)
       : {}
 
-  // 严禁吞掉上游业务错误（如 error_code=2035 非法请求）：此前漏检 error_code 会把空 status 静默映成 waiting 死转圈
+  // 严禁吞掉上游业务错误（如 error_code=2035 非法请求）：此前漏检 error_code 会把空 status 静默映成 waiting 死转圈。
+  // 2156 是 Passport 短时频控（同 IP 轮询过密），按可重试处理保住登录会话并让面板退避，
+  // 而不是把它当终态错误销毁二维码（yyydsz 实测：等 15~30 秒后同一 token 继续可用）。
   const checkErrCode = pickString(data, 'error_code')
   if (checkErrCode !== '' && checkErrCode !== '0') {
     const desc = pickString(data, 'description', 'message') || '未知错误'
+    const rateLimited = checkErrCode === '2156'
     throw new ProviderError({
       provider: DOUBAOWORK_PROVIDER_ID,
       httpStatus: checkRes.status,
-      retryable: false,
-      message: `豆包扫码状态校验失败（error_code=${checkErrCode}）：${desc}`,
+      retryable: rateLimited,
+      message: rateLimited
+        ? `豆包扫码状态查询触发频控（error_code=2156）：请等待 15~30 秒后重试；若多次出现，说明当前出口 IP 被字节风控，建议在本机浏览器登录 www.doubao.com 后复制 Cookie 到面板「导入凭据」`
+        : `豆包扫码状态校验失败（error_code=${checkErrCode}）：${desc}`,
     })
   }
 
@@ -1384,7 +1441,7 @@ export async function pollDoubaoWorkQrLogin(
       })
     }
   }
-  for (let hop = 0; hop < 5 && redirectUrl; hop += 1) {
+  for (let hop = 0; hop < 8 && redirectUrl; hop += 1) {
     if (!isTrustedDoubaoUrl(redirectUrl)) {
       throw new ProviderError({
         provider: DOUBAOWORK_PROVIDER_ID,
@@ -1619,12 +1676,15 @@ export function parseDoubaoWorkModels(payload: unknown): ProviderModel[] {
         : undefined
 
     if (key && name && subConf?.['need_upgrade'] !== true) {
-      const modes = Array.isArray(rec['conversation_mode_list'])
-        ? rec['conversation_mode_list'].map((m) => String(m))
-        : []
+      const modesRaw = Array.isArray(rec['conversation_mode_list'])
+        ? rec['conversation_mode_list']
+        : (Array.isArray(rec['modes']) ? rec['modes'] : [])
+      // 兼容字符串数组（['office']）与对象数组（[{ mode_id: '3', ... }]）
+      const modes = modesRaw.map((m) => (typeof m === 'string' ? m : JSON.stringify(m ?? '')))
       const agentMode = rec['agent_mode']
       const validAgent = agentMode === undefined || agentMode === null || String(agentMode) === '1'
-      const validMode = modes.length === 0 || modes.some((m) => ['3', 'office', 'creation', 'work'].includes(m))
+      const validMode = modes.length === 0
+        || modes.some((m) => ['3', 'office', 'creation', 'work'].includes(m) || /"office"|"mode_id"\s*:\s*"?(3|office)\b/.test(m))
 
       if (validAgent && validMode && !/^\d+$/.test(key)) {
         const base = knownById.get(key)
@@ -1702,10 +1762,159 @@ export function parseDoubaoWorkModels(payload: unknown): ProviderModel[] {
   return [...found.values()]
 }
 
+/** 找到 `{` 起始的 JSON 对象结束位置（字符串内的花括号不计）。 */
+function findJsonObjectEnd(source: string, start: number): number {
+  let depth = 0
+  let quoted = false
+  let escaped = false
+  for (let i = start; i < source.length; i += 1) {
+    const ch = source[i]
+    if (escaped) { escaped = false; continue }
+    if (quoted && ch === '\\') { escaped = true; continue }
+    if (ch === '"') { quoted = !quoted; continue }
+    if (quoted) continue
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) return i + 1
+    }
+  }
+  return -1
+}
+
 /**
- * 动态拉取模型目录：先 `/alice/user/launch` 取 `assistant_bot_id` 与 `campaign_group_code`，
- * 再 `/alice/slot/action_bar_v3/brief_list` 解析 `active_switch_conf.menu_conf_v2`；
- * 非鉴权类失败时优雅回退 8 个已实测模型。
+ * 从 `/chat/` 的 SSR HTML 提取工作版完整模型菜单（`minified` 页面内联 `"modeSelectData"`）。
+ *
+ * 对齐 magpie `parseSsrModels`：`/alice/slot/action_bar_v3/brief_list` 现在通常只回
+ * `entry_list`（底部工具条），真正的 office 多模型菜单由服务端内联在页面 SSR 里。
+ */
+export function parseDoubaoWorkSsrModels(html: string): ProviderModel[] {
+  if (typeof html !== 'string' || html === '') return []
+  const key = '"modeSelectData"'
+  for (let at = 0; ;) {
+    const found = html.indexOf(key, at)
+    if (found < 0) return []
+    at = found + key.length
+    let i = at
+    while (i < html.length && /\s/.test(html[i] ?? '')) i += 1
+    if (html[i] !== ':') continue
+    i += 1
+    while (i < html.length && /\s/.test(html[i] ?? '')) i += 1
+    if (html[i] !== '{') continue
+    const end = findJsonObjectEnd(html, i)
+    if (end < 0) continue
+    try {
+      const data = JSON.parse(html.slice(i, end)) as unknown
+      const models = parseDoubaoWorkModels({ modeSelectData: data })
+      if (models.length > 0) return models
+    } catch {
+      // 尝试下一个 modeSelectData
+    }
+  }
+}
+
+/** 合并动态目录（按出现顺序优先）+ 兜底 8 模型（只补缺，不全量覆盖账号实际菜单）。 */
+function mergeDoubaoWorkModels(...lists: ReadonlyArray<readonly ProviderModel[]>): ProviderModel[] {
+  const merged = new Map<string, ProviderModel>()
+  for (const list of lists) {
+    for (const model of list) {
+      if (!merged.has(model.id)) merged.set(model.id, model)
+    }
+  }
+  return [...merged.values()]
+}
+
+/**
+ * 用 `/alice/user/launch` 补齐账号级服务端上下文（`config.web_id` / `ttwid` / `bot_id` / 活动组）。
+ *
+ * 纯 Cookie 导入时没有服务端下发的设备号；用稳定派生值也能请求，但用 launch 返回的
+ * 服务端认可值（`web_id` / `ttwid`）更符合官方网页会话，能避免「缺设备标识」型风控
+ * （magpie `session.mjs` 的实测记录）。结果写回 `credential.extras` 供调用方持久化。
+ */
+export async function enrichDoubaoWorkContext(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+): Promise<void> {
+  if (credential.extras['context_resolved'] === '1') return
+  let launch: Record<string, unknown>
+  try {
+    launch = await doubaoPostJson(credential, DOUBAOWORK_LAUNCH_PATH, {}, signal)
+  } catch (err) {
+    if (err instanceof DoubaoWorkProviderError && err.category === 'auth') throw err
+    return
+  }
+  const data =
+    launch['data'] !== null && typeof launch['data'] === 'object' && !Array.isArray(launch['data'])
+      ? (launch['data'] as Record<string, unknown>)
+      : launch
+  const config =
+    data['config'] !== null && typeof data['config'] === 'object' && !Array.isArray(data['config'])
+      ? (data['config'] as Record<string, unknown>)
+      : undefined
+  const webId = pickString(config ?? {}, 'web_id', 'webId') || pickString(data, 'web_id', 'webId')
+  const ttwid = pickString(config ?? {}, 'ttwid') || pickString(data, 'ttwid')
+  const botId = pickString(data, 'assistant_bot_id')
+  const ugInfo = data['ug_campaign_info']
+  const groupCode = ugInfo !== null && typeof ugInfo === 'object'
+    ? pickString(ugInfo as Record<string, unknown>, 'campaign_group_code')
+    : ''
+  if (/^[1-9]\d*$/.test(webId)) {
+    credential.extras['device_id'] = webId
+    credential.extras['web_id'] = webId
+  }
+  if (ttwid) {
+    credential.extras['ttwid'] = ttwid
+    const cookieMap = parseCookieString(credential.accessToken)
+    if (cookieMap['ttwid'] === undefined) {
+      cookieMap['ttwid'] = ttwid
+      credential.accessToken = serializeCookieMap(cookieMap)
+    }
+  }
+  if (/^[1-9]\d*$/.test(botId)) credential.extras['bot_id'] = botId
+  if (groupCode) credential.extras['campaign_group_code'] = groupCode
+  credential.extras['context_resolved'] = '1'
+}
+
+/** 拉取 `/chat/` HTML（用于 SSR 模型菜单；非关键路径，失败返回空串）。 */
+async function fetchDoubaoWorkChatHtml(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+): Promise<string> {
+  let url = `${DOUBAOWORK_BASE_URL}/chat/`
+  try {
+    for (let hop = 0; hop < 4; hop += 1) {
+      if (!isTrustedDoubaoUrl(url)) return ''
+      const res = await fetch(url, {
+        method: 'GET',
+        redirect: 'manual',
+        headers: buildDoubaoWorkHeaders(credential, { accept: 'text/html,application/xhtml+xml,*/*;q=0.8', stream: false }),
+        signal: buildTimedSignal(signal, DOUBAOWORK_API_TIMEOUT_MS),
+      })
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get('location')
+        await res.body?.cancel().catch(() => {})
+        if (!loc) return ''
+        const next = new URL(loc, url).toString()
+        if (!isTrustedDoubaoUrl(next)) return ''
+        url = next
+        continue
+      }
+      if (!res.ok) {
+        await res.body?.cancel().catch(() => {})
+        return ''
+      }
+      return await res.text()
+    }
+    return ''
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * 动态拉取模型目录：先 `/alice/user/launch` 取 `assistant_bot_id`、`campaign_group_code`
+ * 与设备上下文，再依次尝试 `/alice/slot/action_bar_v3/brief_list` 与 `/chat/` SSR
+ * `modeSelectData`；非鉴权类失败时优雅回退 8 个已实测模型（与动态项合并，只补缺）。
  */
 export async function listModels(
   credential: ProviderCredential,
@@ -1715,18 +1924,36 @@ export async function listModels(
   let campaignGroupCode = credential.extras['campaign_group_code'] || ''
 
   try {
+    await enrichDoubaoWorkContext(credential, signal)
     const launch = await doubaoPostJson(credential, DOUBAOWORK_LAUNCH_PATH, {}, signal)
     const launchData =
       launch['data'] !== null && typeof launch['data'] === 'object'
         ? (launch['data'] as Record<string, unknown>)
         : launch
     const discoveredBot = pickString(launchData, 'assistant_bot_id')
-    if (/^[1-9]\d*$/.test(discoveredBot)) botId = discoveredBot
+    if (/^[1-9]\d*$/.test(discoveredBot)) {
+      botId = discoveredBot
+      credential.extras['bot_id'] = botId
+    }
     const ugInfo = launchData['ug_campaign_info']
     if (ugInfo !== null && typeof ugInfo === 'object') {
       const code = pickString(ugInfo as Record<string, unknown>, 'campaign_group_code')
-      if (code) campaignGroupCode = code
+      if (code) {
+        campaignGroupCode = code
+        credential.extras['campaign_group_code'] = code
+      }
     }
+    const config = launchData['config'] !== null && typeof launchData['config'] === 'object'
+      ? (launchData['config'] as Record<string, unknown>)
+      : undefined
+    const launchWebId = pickString(config ?? {}, 'web_id') || pickString(launchData, 'web_id')
+    if (/^[1-9]\d*$/.test(launchWebId)) {
+      credential.extras['device_id'] = launchWebId
+      credential.extras['web_id'] = launchWebId
+    }
+    const launchTtwid = pickString(config ?? {}, 'ttwid') || pickString(launchData, 'ttwid')
+    if (launchTtwid) credential.extras['ttwid'] = launchTtwid
+    credential.extras['context_resolved'] = '1'
   } catch (err) {
     if (err instanceof DoubaoWorkProviderError && err.category === 'auth') {
       throw err
@@ -1734,6 +1961,7 @@ export async function listModels(
     // launch 临时失败不阻断目录拉取，沿用默认 bot_id
   }
 
+  let live: ProviderModel[] = []
   try {
     const brief = await doubaoPostJson(
       credential,
@@ -1745,15 +1973,20 @@ export async function listModels(
       },
       signal,
     )
-    const live = parseDoubaoWorkModels(brief)
-    if (live.length > 0) return live
+    live = parseDoubaoWorkModels(brief)
   } catch (err) {
     if (err instanceof DoubaoWorkProviderError && err.category === 'auth') {
       throw err
     }
   }
 
-  return DOUBAOWORK_FALLBACK_MODELS.map((m) => ({ ...m }))
+  let ssr: ProviderModel[] = []
+  if (live.length === 0) {
+    const html = await fetchDoubaoWorkChatHtml(credential, signal)
+    if (html) ssr = parseDoubaoWorkSsrModels(html)
+  }
+
+  return mergeDoubaoWorkModels(live, ssr, DOUBAOWORK_FALLBACK_MODELS)
 }
 
 // ─────────────────────────── 对话请求组装 ───────────────────────────
@@ -1775,6 +2008,95 @@ function extractOpenAiMessageText(content: unknown): string {
   return parts.join('')
 }
 
+/** 工具桥接指令（对齐 magpie `protocol.mjs` 的文本约定，豆包上游不支持原生 function tools）。 */
+export const DOUBAOWORK_TOOL_INSTRUCTION =
+  '工具传输协议：需要调用外部工具时，只输出一个完整 JSON 对象，不加 Markdown、不加解释，格式为'
+  + '{"content":"要说的文字或空字符串","tool_calls":[{"name":"工具名","arguments":{}}]}。'
+  + '工具名和参数必须严格使用 tools 中给出的名称与 parameters Schema；只能提出调用，不要编造执行结果。'
+  + 'tool_choice 为 required 或指定了工具名时必须返回对应调用；parallel_tool_calls 为 false 时最多一个。'
+  + 'tool_choice 为 auto 且无需调用工具时，直接输出答复正文，不要包成 JSON。'
+
+export function doubaoWorkToolsEnabled(body: Record<string, unknown>): boolean {
+  return Array.isArray(body['tools']) && body['tools'].length > 0 && body['tool_choice'] !== 'none'
+}
+
+/** 从 OpenAI `tools` 数组提取给模型的精简定义。 */
+function buildDoubaoWorkToolSpecs(body: Record<string, unknown>): Array<Record<string, unknown>> {
+  if (!Array.isArray(body['tools'])) return []
+  const out: Array<Record<string, unknown>> = []
+  for (const raw of body['tools']) {
+    if (raw === null || typeof raw !== 'object') continue
+    const rec = raw as Record<string, unknown>
+    const fn = rec['function'] !== null && typeof rec['function'] === 'object' && !Array.isArray(rec['function'])
+      ? (rec['function'] as Record<string, unknown>)
+      : rec
+    const name = typeof fn['name'] === 'string' ? fn['name'].trim() : ''
+    if (!name) continue
+    out.push({
+      name,
+      ...(typeof fn['description'] === 'string' && fn['description'] !== '' ? { description: fn['description'] } : {}),
+      ...(fn['parameters'] !== undefined && fn['parameters'] !== null ? { parameters: fn['parameters'] } : {}),
+    })
+  }
+  return out
+}
+
+/** 解析模型按工具传输协议返回的 JSON；不是该形状时返回 undefined（按普通正文处理）。 */
+export function decodeDoubaoWorkToolReply(text: string): {
+  content: string
+  toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }>
+} | undefined {
+  const trimmed = String(text ?? '').trim()
+  if (!trimmed) return undefined
+  const attempts: string[] = []
+  const fenced = trimmed.match(/```[a-zA-Z]*\s*([\s\S]*?)```/)
+  if (fenced && fenced[1]) attempts.push(fenced[1].trim())
+  attempts.push(trimmed)
+  const first = trimmed.indexOf('{')
+  const last = trimmed.lastIndexOf('}')
+  if (first >= 0 && last > first) attempts.push(trimmed.slice(first, last + 1))
+  for (const candidate of attempts) {
+    let value: unknown
+    try {
+      value = JSON.parse(candidate)
+    } catch {
+      continue
+    }
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) continue
+    const rec = value as Record<string, unknown>
+    if (!('tool_calls' in rec) && !('content' in rec)) continue
+    const rawCalls = Array.isArray(rec['tool_calls']) ? rec['tool_calls'] : []
+    const toolCalls: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> = []
+    for (const rawCall of rawCalls) {
+      if (rawCall === null || typeof rawCall !== 'object' || Array.isArray(rawCall)) continue
+      const call = rawCall as Record<string, unknown>
+      const nestedFn = call['function'] !== null && typeof call['function'] === 'object'
+        ? (call['function'] as Record<string, unknown>)
+        : undefined
+      const name = typeof call['name'] === 'string'
+        ? call['name'].trim()
+        : (typeof nestedFn?.['name'] === 'string' ? nestedFn['name'].trim() : '')
+      if (!name) continue
+      const rawArgs = call['arguments'] ?? nestedFn?.['arguments']
+      let argsText = '{}'
+      if (typeof rawArgs === 'string' && rawArgs.trim() !== '') argsText = rawArgs
+      else if (rawArgs !== undefined && rawArgs !== null) {
+        try { argsText = JSON.stringify(rawArgs) } catch { argsText = '{}' }
+      }
+      toolCalls.push({
+        id: `call_${crypto.randomUUID().replaceAll('-', '').slice(0, 24)}`,
+        type: 'function',
+        function: { name, arguments: argsText },
+      })
+    }
+    const content = typeof rec['content'] === 'string' ? rec['content'] : ''
+    if (toolCalls.length === 0 && !('content' in rec)) continue
+    // 普通回答被包成 {"content": "..."} 也拆出正文（工具场景下模型偶尔这样回）
+    return { content, toolCalls }
+  }
+  return undefined
+}
+
 function buildDoubaoPrompt(body: Record<string, unknown>): string {
   const rawMessages = Array.isArray(body['messages']) ? body['messages'] : []
   if (rawMessages.length === 0) {
@@ -1793,6 +2115,22 @@ function buildDoubaoPrompt(body: Record<string, unknown>): string {
     if (item === null || typeof item !== 'object') continue
     const rec = item as Record<string, unknown>
     const role = String(rec['role'] ?? 'user')
+    if (Array.isArray(rec['content'])) {
+      for (const part of rec['content']) {
+        if (part !== null && typeof part === 'object') {
+          const t = (part as Record<string, unknown>)['type']
+          if (t === 'image_url' || t === 'image' || t === 'input_image') {
+            throw new DoubaoWorkProviderError({
+              message: '豆包工作当前适配器尚未实现图片上传（attachment_block），请改用纯文本或切换到其他供应商',
+              httpStatus: 400,
+              retryable: false,
+              code: 'image_not_supported',
+              category: 'bad_request',
+            })
+          }
+        }
+      }
+    }
     const text = extractOpenAiMessageText(rec['content'])
     if (role === 'system' || role === 'developer') {
       if (text) instructions.push(text)
@@ -1818,6 +2156,33 @@ function buildDoubaoPrompt(body: Record<string, unknown>): string {
     conversationText = sections.join('\n\n')
   }
 
+  // 工具桥接 / 结构化输出：上游豆包工作接口不接受原生 tools，必须把协议编进提示词
+  const preamble: string[] = []
+  if (doubaoWorkToolsEnabled(body)) {
+    const specs = buildDoubaoWorkToolSpecs(body)
+    if (specs.length > 0) {
+      preamble.push(DOUBAOWORK_TOOL_INSTRUCTION)
+      preamble.push(`可用工具：${JSON.stringify(specs)}`)
+      const choice = body['tool_choice']
+      const parallel = body['parallel_tool_calls']
+      preamble.push(
+        `当前 tool_choice=${JSON.stringify(choice ?? 'auto')}；parallel_tool_calls=${JSON.stringify(parallel ?? true)}。`
+        + '现在输出下一条 assistant 回复。',
+      )
+    }
+  }
+  const format = body['response_format']
+  if (format !== null && typeof format === 'object') {
+    const fmt = format as Record<string, unknown>
+    if (fmt['type'] === 'json_object') preamble.push('只输出一个合法 JSON 对象，不加 Markdown。')
+    else if (fmt['type'] === 'json_schema' && typeof fmt['json_schema'] === 'object' && fmt['json_schema'] !== null) {
+      const schema = (fmt['json_schema'] as Record<string, unknown>)['schema']
+      if (schema !== undefined) preamble.push(`只输出符合下面 JSON Schema 的 JSON，不加 Markdown：${JSON.stringify(schema)}`)
+    }
+  }
+  if (preamble.length > 0) {
+    return `${preamble.join('\n')}\n\n${conversationText}`
+  }
   return conversationText
 }
 
@@ -1909,13 +2274,27 @@ export function buildDoubaoWorkChatPayload(
       },
       message_from: 0,
       scene_type: 0,
+      collect_id: '',
       is_audio: false,
       answer_with_suggest: false,
+      click_clear_context: false,
+      from_suggest: false,
       tts_switch: false,
+      is_from_click_option: false,
+      is_from_click_softlink: false,
       is_regen: false,
       is_replace: false,
       disable_sse_cache: false,
+      select_text_action: '',
       start_seq: 0,
+      regen_query_id: [],
+      edit_query_id: [],
+      regen_instruction: '',
+      is_ai_playground: false,
+      is_old_user: true,
+      message_storage_type: 0,
+      related_deleted_message_ids: {},
+      connector_info_list: [],
     },
     chat_ability: {},
     user_context: [],
@@ -1923,6 +2302,9 @@ export function buildDoubaoWorkChatPayload(
       is_finish: '1',
       agent_mode: '1',
       use_deep_think: String(itemId),
+      sub_conv_firstmet_type: '1',
+      collection_id: '',
+      commerce_credit_config_enable: '0',
     },
   }
 
@@ -2312,11 +2694,14 @@ export async function chat(
   credential: ProviderCredential,
   request: ChatRequest,
 ): Promise<Response> {
+  // 纯 Cookie 导入缺服务端设备上下文时，先用 launch 补齐 config.web_id / ttwid
+  await enrichDoubaoWorkContext(credential, request.signal)
   const { payload, resolvedModel, promptText } = buildDoubaoWorkChatPayload(
     credential,
     request.model || DOUBAOWORK_DEFAULT_MODEL,
     request.body,
   )
+  const toolMode = doubaoWorkToolsEnabled(request.body)
 
   const url = `${DOUBAOWORK_BASE_URL}${DOUBAOWORK_CHAT_PATH}?${buildDoubaoWorkQuery(credential).toString()}`
   const connectAbort = new AbortController()
@@ -2397,7 +2782,19 @@ export async function chat(
   let wallPrefix = ''
   let wallHitWaitChunks = 0
   let totalOutputText = ''
+  let toolText = ''
   const queuedFrames: string[] = []
+
+  const emitContent = (text: string): void => {
+    if (!text) return
+    if (toolMode) {
+      totalOutputText += text
+      toolText += text
+      return
+    }
+    totalOutputText += text
+    queuedFrames.push(buildOpenAiSseChunk(meta, { content: text }, null))
+  }
 
   const processAvailableEvents = (): boolean => {
     for (;;) {
@@ -2428,13 +2825,11 @@ export async function chat(
             }
             if (!probe.hold) {
               wallProbing = false
-              totalOutputText += wallPrefix
-              queuedFrames.push(buildOpenAiSseChunk(meta, { content: wallPrefix }, null))
+              emitContent(wallPrefix)
               wallPrefix = ''
             }
           } else {
-            totalOutputText += delta.content
-            queuedFrames.push(buildOpenAiSseChunk(meta, { content: delta.content }, null))
+            emitContent(delta.content)
           }
         }
       }
@@ -2484,8 +2879,7 @@ export async function chat(
         throw buildDoubaoWorkQuotaWallError(wallPrefix)
       }
       wallProbing = false
-      totalOutputText += wallPrefix
-      queuedFrames.push(buildOpenAiSseChunk(meta, { content: wallPrefix }, null))
+      emitContent(wallPrefix)
       wallPrefix = ''
     }
   } catch (err) {
@@ -2494,6 +2888,25 @@ export async function chat(
   }
 
   const buildFinalFrames = (): string[] => {
+    const out: string[] = []
+    let finishReason = 'stop'
+    if (toolMode) {
+      const decoded = decodeDoubaoWorkToolReply(toolText)
+      if (decoded?.toolCalls && decoded.toolCalls.length > 0) {
+        if (decoded.content) out.push(buildOpenAiSseChunk(meta, { content: decoded.content }, null))
+        out.push(
+          buildOpenAiSseChunk(
+            meta,
+            { tool_calls: decoded.toolCalls.map((call, index) => ({ index, ...call })) },
+            null,
+          ),
+        )
+        finishReason = 'tool_calls'
+      } else {
+        const contentText = decoded !== undefined ? decoded.content : toolText
+        if (contentText) out.push(buildOpenAiSseChunk(meta, { content: contentText }, null))
+      }
+    }
     const promptTokens = parser.reportedPromptTokens ?? estimateTokens(promptText)
     const completionTokens = estimateTokens(totalOutputText)
     const usage: DoubaoUsage = {
@@ -2501,12 +2914,11 @@ export async function chat(
       completion_tokens: completionTokens,
       total_tokens: promptTokens + completionTokens,
     }
-    return [
-      buildOpenAiSseChunk(meta, {}, 'stop'),
-      // 尾部 usage 帧显式带空 delta: {}，不发 choices: []
-      buildOpenAiSseChunk(meta, {}, null, usage),
-      'data: [DONE]\n\n',
-    ]
+    out.push(buildOpenAiSseChunk(meta, {}, finishReason))
+    // 尾部 usage 帧显式带空 delta: {}，不发 choices: []
+    out.push(buildOpenAiSseChunk(meta, {}, null, usage))
+    out.push('data: [DONE]\n\n')
+    return out
   }
 
   let closed = false
@@ -2550,8 +2962,7 @@ export async function chat(
                   queuedFrames.push(buildOpenAiSseChunk(meta, { reasoning_content: d.reasoning_content }, null))
                 }
                 if (d.content) {
-                  totalOutputText += d.content
-                  queuedFrames.push(buildOpenAiSseChunk(meta, { content: d.content }, null))
+                  emitContent(d.content)
                 }
               }
             }
@@ -2686,6 +3097,7 @@ export async function balance(
   credential: ProviderCredential,
   signal: AbortSignal,
 ): Promise<ProviderBalance> {
+  await enrichDoubaoWorkContext(credential, signal)
   const [summaryRes, overviewRes, cardsRes] = await Promise.allSettled([
     doubaoPostJson(credential, DOUBAOWORK_QUOTA_SUMMARY_PATH, {}, signal),
     doubaoPostJson(credential, DOUBAOWORK_SUBSCRIPTION_OVERVIEW_PATH, { product_line: 'membership' }, signal),
@@ -2807,6 +3219,7 @@ export async function checkin(
   credential: ProviderCredential,
   signal: AbortSignal,
 ): Promise<CheckinResult> {
+  await enrichDoubaoWorkContext(credential, signal)
   let group = credential.extras['campaign_group_code'] || ''
   if (!group) {
     try {
@@ -2858,7 +3271,8 @@ export async function checkin(
     return {
       alreadyDone: false,
       gained: 0,
-      detail: '只读查询：当前账号活动详情中未发现 daily_signin 每日签到任务（不调用 Web 写签到接口）。',
+      requiresManual: true,
+      detail: '只读查询：当前账号活动详情中未发现 daily_signin 每日签到任务（不调用 Web 写签到接口）。该账号可能未投放签到活动或需在官方电脑端查看。',
     }
   }
 
@@ -2872,6 +3286,7 @@ export async function checkin(
   const rewardPoints = asNonNegativeNumber(rewardObj?.['reward_amount'])
   const streakText = streak !== undefined ? `（连续签到 ${streak} 天）` : ''
   const rewardText = rewardPoints !== undefined ? `，可领 ${rewardPoints} 额度` : ''
+  const taskStatus = asNonNegativeNumber(task['task_status'])
 
   if (checkedInToday) {
     return {
@@ -2881,9 +3296,19 @@ export async function checkin(
     }
   }
 
+  if (taskStatus !== undefined && taskStatus !== 2) {
+    return {
+      alreadyDone: false,
+      gained: 0,
+      requiresManual: true,
+      detail: `只读查询：今日签到暂不可领（task_status=${taskStatus}${streakText}${rewardText}）。豆包按账号投放该活动，请到 DoubaoWork 官方电脑端确认。`,
+    }
+  }
+
   return {
     alreadyDone: false,
     gained: 0,
+    requiresManual: true,
     detail: `只读查询：今日尚未在官方电脑端签到${streakText}${rewardText}。请打开 DoubaoWork 官方桌面端手动签到（严禁通过 Web 接口代签，否则会触发 710010702 不可逆作废当天 200 额度）。`,
   }
 }

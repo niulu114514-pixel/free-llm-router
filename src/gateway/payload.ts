@@ -768,6 +768,94 @@ function bareModel(model: unknown): string {
   return (i >= 0 ? model.slice(i + 1) : model).trim().toLowerCase()
 }
 
+/** 是否为 WorkBuddy/Buddy 的 `deepseek-v4.1-flash`（含 `-sg` 区域变体）。 */
+function isDeepseekV41Flash(model: unknown): boolean {
+  const bare = bareModel(model)
+  return bare === 'deepseek-v4.1-flash' || bare === 'deepseek-v4.1-flash-sg'
+}
+
+/** 读取请求体里客户端以任意常见形式（蛇形 / 驼峰 / 嵌套 `reasoning.effort`）传入的思考档位。 */
+function readRawEffort(body: Record<string, unknown>): unknown {
+  const snake = body.reasoning_effort
+  if (typeof snake === 'string' ? snake.trim() !== '' : snake !== undefined && snake !== null) return snake
+  const camel = body.reasoningEffort
+  if (typeof camel === 'string' ? camel.trim() !== '' : camel !== undefined && camel !== null) return camel
+  if (isObj(body.reasoning)) {
+    const nested = body.reasoning.effort
+    if (typeof nested === 'string' ? nested.trim() !== '' : nested !== undefined && nested !== null) return nested
+  }
+  return undefined
+}
+
+/**
+ * 规整出站给 Buddy/WorkBuddy 上游的思考档位字段（幂等、不就地修改入参子对象）。
+ *
+ * 解决两类线上实测问题：
+ * 1. 上游只识别顶层蛇形 `reasoning_effort`，客户端在 `/v1/chat/completions` 发驼峰
+ *    `reasoningEffort` 或嵌套 `reasoning: { effort }` 会被静默忽略退化成 `r_tok=0` 不开思考；
+ * 2. 对 `deepseek-v4.1-flash`（含 `-sg`）将 `max` 自动映射为最稳定的最强有效档位 `xhigh`，
+ *    并统一去除首尾空白与大小写差异，避免触发上游白名单 400。
+ *
+ * @returns 是否改动
+ */
+export function normalizeReasoningEffort(body: Record<string, unknown>): boolean {
+  let changed = false
+  const isDsFlash = isDeepseekV41Flash(body.model)
+  const mapEffort = (raw: string): string => {
+    const norm = raw.trim().toLowerCase()
+    return isDsFlash && norm === 'max' ? 'xhigh' : norm
+  }
+
+  // ① 提取有效档位：优先顶层 reasoning_effort，缺省依次回落驼峰 reasoningEffort 与嵌套 reasoning.effort
+  const hasSnake = typeof body.reasoning_effort === 'string' && body.reasoning_effort.trim() !== ''
+  if (hasSnake) {
+    const raw = body.reasoning_effort as string
+    const next = mapEffort(raw)
+    if (next !== raw) {
+      body.reasoning_effort = next
+      changed = true
+    }
+  } else if (typeof body.reasoningEffort === 'string' && body.reasoningEffort.trim() !== '') {
+    body.reasoning_effort = mapEffort(body.reasoningEffort)
+    changed = true
+  } else if (isObj(body.reasoning) && typeof body.reasoning.effort === 'string' && body.reasoning.effort.trim() !== '') {
+    body.reasoning_effort = mapEffort(body.reasoning.effort)
+    changed = true
+  }
+
+  // ② 清理上游不认的驼峰 reasoningEffort
+  if ('reasoningEffort' in body) {
+    delete body.reasoningEffort
+    changed = true
+  }
+
+  // ③ 清理已提取的嵌套 reasoning.effort（仅含 effort 时直接删壳；含 summary 等其他键时浅拷贝同步归一，避免修改入参对象）
+  if (isObj(body.reasoning) && typeof body.reasoning.effort === 'string' && body.reasoning.effort.trim() !== '') {
+    const keys = Object.keys(body.reasoning)
+    if (keys.length === 1 && keys[0] === 'effort') {
+      delete body.reasoning
+      changed = true
+    } else {
+      const next = mapEffort(body.reasoning.effort)
+      if (next !== body.reasoning.effort) {
+        body.reasoning = { ...body.reasoning, effort: next }
+        changed = true
+      }
+    }
+  }
+
+  // ④ 若 thinking 对象里显式带了 effort（如 thinking.effort = "max"），同样做深拷贝归一
+  if (isObj(body.thinking) && typeof body.thinking.effort === 'string' && body.thinking.effort.trim() !== '') {
+    const next = mapEffort(body.thinking.effort)
+    if (next !== body.thinking.effort) {
+      body.thinking = { ...body.thinking, effort: next }
+      changed = true
+    }
+  }
+
+  return changed
+}
+
 /**
  * DeepSeek 本轮是否处于**思考模式**（口径同 workbuddy2api-hub `build_upstream_body`）：
  * `thinking.type === 'enabled'`，或没有显式关闭（`type !== 'disabled'` 且 `reasoning_effort !== 'none'`）。
@@ -777,7 +865,7 @@ export function isDeepseekThinking(body: Record<string, unknown>): boolean {
   const thinking = body.thinking
   const type = isObj(thinking) && typeof thinking.type === 'string' ? thinking.type.trim().toLowerCase() : ''
   if (type === 'enabled') return true
-  const effort = body.reasoning_effort ?? body.reasoningEffort
+  const effort = readRawEffort(body)
   const effortText = typeof effort === 'string' ? effort.trim().toLowerCase() : ''
   return type !== 'disabled' && effortText !== 'none'
 }
@@ -796,7 +884,7 @@ export function fillDeepseekEffort(body: Record<string, unknown>): boolean {
   if (!bareModel(body.model).startsWith('deepseek')) return false
   const thinking = body.thinking
   if (!isObj(thinking) || typeof thinking.type !== 'string' || thinking.type.trim().toLowerCase() !== 'enabled') return false
-  const effort = body.reasoning_effort ?? body.reasoningEffort
+  const effort = readRawEffort(body)
   if (typeof effort === 'string' ? effort.trim() !== '' : effort !== undefined && effort !== null) return false
   body.reasoning_effort = 'high'
   delete body.reasoningEffort
@@ -1803,9 +1891,13 @@ export function prepareChatBody(input: unknown): PrepareResult {
     if (body.tool_choice !== before) applied.push('tool_choice')
   }
 
-  // ⑤ tools / stop 归一化（schema 不合法 11129、stop 字符串 11101）
+  // ⑤ tools / stop / reasoning_effort 归一化（schema 不合法 11129、stop 字符串 11101、思考档位兼容）
   if (normalizeTools(body)) applied.push('tools')
   if (normalizeStop(body)) applied.push('stop[]')
+  if (normalizeReasoningEffort(body)) {
+    const eff = typeof body.reasoning_effort === 'string' && body.reasoning_effort !== '' ? `=${body.reasoning_effort}` : ''
+    applied.push(`reasoning_effort${eff}`)
+  }
   if (fillDeepseekEffort(body)) applied.push('reasoning_effort=high')
 
   // ⑥ 消息历史：指纹脱敏 → 工具配对修复 → DeepSeek 思考回填

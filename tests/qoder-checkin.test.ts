@@ -84,19 +84,74 @@ test('🔴 中国版带了（过期）machine 头却拿不到 CLAIM_BENEFIT → 
 })
 
 test('🔴 没有可领项时**抛错**而不是报「今日已领」（调用方会据返回值记签到日）', async () => {
-  const m = mockFetch(() => json(viewOnly))
+  const m = mockFetch((c) => c.url.includes('/daily-check-in/status') ? json({ status: 'DISABLED' }) : json(viewOnly))
   try {
     await assert.rejects(qodercnProvider.checkin!(bare, AbortSignal.timeout(5_000)), /没有可领取的签到活动/)
-    assert.equal(m.calls.length, 1)
+    assert.equal(m.calls.length, 2)
+    assert.match(m.calls[1]!.url, /\/sash\/api\/v1\/me\/daily-check-in\/status$/)
   } finally { m.restore() }
 })
 
-test('🔴 国际版缺 machine 头且无可领项 → 抛错说明要配 machineToken/machineType，不发 claim', async () => {
+test('🔴 国际版缺 machine 头且无可领项 → 用最小机器头重试一次后仍无 → 抛错说明要配 machineToken/machineType，不发 claim', async () => {
   const m = mockFetch(() => json(viewOnly))
   try {
     await assert.rejects(qoderProvider.checkin!(bare, AbortSignal.timeout(5_000)), /machineToken/)
-    assert.equal(m.calls.length, 1)
+    assert.equal(m.calls.length, 2)
     assert.match(m.calls[0]!.url, /^https:\/\/openapi\.qoder\.sh\//)
+    assert.equal(m.calls[1]!.headers['cosy-machineos'], 'win32')
+    assert.equal(m.calls[1]!.headers['cosy-machinehostname'], 'DESKTOP-QODER')
+    assert.equal(m.calls[1]!.headers['cosy-machinetoken'], undefined)
+    assert.equal(m.calls[0]!.headers['cosy-version'], '0.4.8', '活动列表必须携带官方桌面端 Cosy-Version')
+    assert.equal(m.calls[1]!.headers['cosy-version'], '0.4.8')
+  } finally { m.restore() }
+})
+
+test('国际版最小机器头（OS+Hostname）可恢复 CLAIM_BENEFIT 并领取', async () => {
+  const m = mockFetch((c) => {
+    if (c.method === 'GET') {
+      return json(c.headers['cosy-machinehostname'] === 'DESKTOP-QODER' ? claimable : viewOnly)
+    }
+    return json({ status: 'CLAIMED', benefit: { amount: 100 } })
+  })
+  try {
+    const r = await qoderProvider.checkin!(bare, AbortSignal.timeout(5_000))
+    assert.equal(r.alreadyDone, false)
+    assert.equal(r.gained, 100)
+    assert.equal(m.calls.length, 3)
+    assert.equal(m.calls[2]!.headers['cosy-machinehostname'], 'DESKTOP-QODER', '领取必须沿用恢复出可领项的那套头')
+  } finally { m.restore() }
+})
+
+test('中国版活动平台无可领项时回退 /daily-check-in/status + /claim 成功领取', async () => {
+  const m = mockFetch((c) => {
+    if (c.url.includes('/campaigns')) return json(viewOnly)
+    if (c.url.includes('/daily-check-in/status')) return json({ status: 'CLAIMABLE', rewardCredits: 100 })
+    if (c.url.includes('/daily-check-in/claim')) return json({ success: true, rewardCredits: 100, result: 'CLAIMED' })
+    return new Response('not found', { status: 404 })
+  })
+  try {
+    const r = await qodercnProvider.checkin!(bare, AbortSignal.timeout(5_000))
+    assert.equal(r.alreadyDone, false)
+    assert.equal(r.gained, 100)
+    assert.match(r.detail, /\+100/)
+    assert.equal(m.calls.length, 3)
+    assert.equal(m.calls[2]!.method, 'POST')
+    assert.equal(m.calls[2]!.body, '{}')
+  } finally { m.restore() }
+})
+
+test('中国版 /daily-check-in/status 为 CLAIMED 且 lastClaimedAt 今日 → alreadyDone', async () => {
+  const m = mockFetch((c) => {
+    if (c.url.includes('/campaigns')) return json(viewOnly)
+    if (c.url.includes('/daily-check-in/status')) {
+      return json({ status: 'CLAIMED', lastClaimedAt: Math.floor(Date.now() / 1000), rewardCredits: 100 })
+    }
+    return new Response('unexpected', { status: 500 })
+  })
+  try {
+    const r = await qodercnProvider.checkin!(bare, AbortSignal.timeout(5_000))
+    assert.equal(r.alreadyDone, true)
+    assert.equal(m.calls.length, 2)
   } finally { m.restore() }
 })
 

@@ -13,7 +13,13 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
-import { extractModels, parseReasoning, resolveReasoning } from '../src/gateway/models.ts'
+import {
+  extractModels,
+  isDeepseekV41FlashModel,
+  normalizeWorkbuddyReasoningEffort,
+  parseReasoning,
+  resolveReasoning,
+} from '../src/gateway/models.ts'
 import { toProviderModels } from '../src/providers/buddy.ts'
 import { splitModelName } from '../src/providers/types.ts'
 import { annotateModelEntry } from '../src/index.ts'
@@ -41,17 +47,17 @@ test('parseReasoning：读 supportedEfforts / defaultEffort / canDisableThinking
   for (const bad of [undefined, null, 'high', ['low'], 1]) assert.deepEqual(parseReasoning(bad), {})
 })
 
-test('🔴 /v1/models 透出 reasoning_efforts（/v3/config → ProviderModel → annotate）', () => {
+test('🔴 /v1/models 透出 reasoning_efforts（/v3/config → ProviderModel → annotate，deepseek-v4.1-flash 归一 max→xhigh）', () => {
   const [m] = extractModels({ data: { data: { models: [WB_FLASH, { id: 'glm-4.6' }] } } })
-  assert.deepEqual(m?.reasoningEfforts, ['low', 'high', 'max'])
+  assert.deepEqual(m?.reasoningEfforts, ['low', 'high', 'xhigh'])
   assert.equal(m?.defaultEffort, 'high')
 
   const pm = toProviderModels(extractModels({ data: { data: { models: [WB_FLASH, { id: 'glm-4.6' }] } } }))
-  assert.deepEqual(pm[0]?.reasoningEfforts, ['low', 'high', 'max'])
+  assert.deepEqual(pm[0]?.reasoningEfforts, ['low', 'high', 'xhigh'])
   assert.equal('reasoningEfforts' in (pm[1] ?? {}), false, '上游没给档位、快照也没有的模型不该凭空多出字段')
 
   const out = annotateModelEntry({ ...pm[0], id: `workbuddy/${pm[0]?.id}` } as Record<string, unknown>, 'workbuddy')
-  assert.deepEqual(out.reasoning_efforts, ['low', 'high', 'max'])
+  assert.deepEqual(out.reasoning_efforts, ['low', 'high', 'xhigh'])
   assert.equal(out.reasoning_default_effort, 'high')
   assert.equal('reasoning_can_disable' in out, false)
   const plain = annotateModelEntry({ id: 'workbuddy/glm-5.3', name: 'GLM' }, 'workbuddy')
@@ -59,22 +65,41 @@ test('🔴 /v1/models 透出 reasoning_efforts（/v3/config → ProviderModel �
 })
 
 test('resolveReasoning：实时目录缺档位时按快照逐字段回落（口径同 hub merge_reasoning）', () => {
-  // 实时给了列表 ⇒ 以实时为准（即使和快照不同）
+  // 实时给了列表 ⇒ 以实时为准（即使和快照不同）；deepseek-v4.1-flash（含 -sg）把 max 归一为 xhigh 并去重保序
   assert.deepEqual(resolveReasoning('deepseek-v4.1-flash', { supportedEfforts: ['high'], defaultEffort: 'high' }), {
     reasoningEfforts: ['high'],
     defaultEffort: 'high',
   })
-  // 整块缺失 ⇒ 快照列表，默认 high
+  assert.deepEqual(
+    resolveReasoning('deepseek-v4.1-flash', { supportedEfforts: ['low', 'high', 'max'], defaultEffort: 'max' }),
+    {
+      reasoningEfforts: ['low', 'high', 'xhigh'],
+      defaultEffort: 'xhigh',
+    },
+  )
+  assert.deepEqual(
+    resolveReasoning('deepseek-v4.1-flash-sg', { supportedEfforts: ['low', 'high', 'xhigh', 'max'], defaultEffort: 'high' }),
+    {
+      reasoningEfforts: ['low', 'high', 'xhigh'],
+      defaultEffort: 'high',
+    },
+  )
+  // 整块缺失 ⇒ 快照列表，默认 high（deepseek-v4.1-flash 含 medium 与 xhigh，不含 max）
   assert.deepEqual(resolveReasoning('deepseek-v4.1-flash', undefined), {
-    reasoningEfforts: ['low', 'high', 'max'],
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
     defaultEffort: 'high',
   })
-  // 只给裸 effort ⇒ 列表取快照，effort 在列表内就当默认档位；不在列表内回落 high
+  assert.deepEqual(resolveReasoning('deepseek-v4.1-flash-sg', undefined), {
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    defaultEffort: 'high',
+  })
+  // 只给裸 effort ⇒ 列表取快照，effort 在列表内就当默认档位；不在列表内回落 high；max 归一为 xhigh
   assert.deepEqual(resolveReasoning('DeepSeek-V4.1-Flash', { effort: 'low' }), {
-    reasoningEfforts: ['low', 'high', 'max'],
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
     defaultEffort: 'low',
   })
-  assert.equal(resolveReasoning('deepseek-v4.1-flash', { effort: 'medium' }).defaultEffort, 'high')
+  assert.equal(resolveReasoning('deepseek-v4.1-flash', { effort: 'max' }).defaultEffort, 'xhigh')
+  assert.equal(resolveReasoning('deepseek-v4.1-flash', { effort: 'minimal' }).defaultEffort, 'high')
   // 快照里没有 high 的模型 ⇒ 取第一档
   assert.deepEqual(resolveReasoning('hy4-preview', null), { reasoningEfforts: ['high'], defaultEffort: 'high' })
   // canDisableThinking 等实时字段保留
@@ -82,6 +107,12 @@ test('resolveReasoning：实时目录缺档位时按快照逐字段回落（口�
   // 上游明确说不支持思考 ⇒ 不套快照；未知 id ⇒ 不套
   assert.deepEqual(resolveReasoning('deepseek-v4.1-flash', undefined, false), {})
   assert.deepEqual(resolveReasoning('glm-4.6', undefined, true), {})
+  // 其他模型保持原配置不受误伤
+  assert.equal(isDeepseekV41FlashModel('workbuddy/DeepSeek-V4.1-Flash'), true)
+  assert.equal(isDeepseekV41FlashModel('deepseek-v4.1-flash-sg'), true)
+  assert.equal(isDeepseekV41FlashModel('glm-5.3'), false)
+  assert.equal(normalizeWorkbuddyReasoningEffort('workbuddy/deepseek-v4.1-flash', 'MAX'), 'xhigh')
+  assert.equal(normalizeWorkbuddyReasoningEffort('glm-5.3', 'MAX'), 'max')
   // 经 extractModels 端到端：缺 reasoning 块的已知模型也能拿到档位
   const [m] = extractModels({ data: { data: { models: [{ id: 'glm-5.3', supportsReasoning: true }] } } })
   assert.deepEqual(m?.reasoningEfforts, ['low', 'high', 'max'])

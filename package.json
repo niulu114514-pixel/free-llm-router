@@ -1,6 +1,6 @@
 {
   "name": "free-llm-router",
-  "version": "2.1.4",
+  "version": "2.1.8",
   "private": true,
   "type": "module",
   "description": "free-llm-router —— 多供应商账号池 + 任务自动化 + OpenAI 兼容 API 聚合（Cloudflare Workers）",
@@ -19,8 +19,8 @@
     "build:local": "node scripts/build-local-release.mjs"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261016.1",
+    "@cloudflare/workers-types": "^5.20261214.1",
     "typescript": "^5.6.3",
-    "wrangler": "^4.0.0"
+    "wrangler": "^4.173.1"
   }
 }

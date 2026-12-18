@@ -51,7 +51,8 @@ export const CSP =
   // 由面板 `<img src>` 直接加载。只写 `'self' data:` 会让该图被 CSP 拦截
   // ⇒ 二维码显示为破碎图标、且不报「我们的」错误（只有浏览器控制台一条 CSP 违规）。
   // ❗ 仅放开**这一个** HTTPS 域名（微信官方、可信）；不要用通配 `https:`。
-  "img-src 'self' data: https://open.weixin.qq.com; " +
+  // `blob:` 供媒体预览：带鉴权 fetch 取回同源代理字节后转 blob URL（<img> 不会带 Authorization 头）。
+  "img-src 'self' data: blob: https://open.weixin.qq.com; " +
   "media-src 'self' blob:; " +
   "form-action 'self'; " +
   "frame-ancestors 'none'; " +

@@ -285,7 +285,7 @@ function rowsOf(last: Last, nameOf: (uid: string, n?: string) => string): Row[] 
   if (last.kind === 'checkin')
     return last.data.results.map((r) => ({
       key: r.realm + r.uid,
-      mark: r.ok ? 'ok' : r.skipped ? 'skip' : 'fail',
+      mark: r.requiresManual ? 'skip' : r.ok ? 'ok' : r.skipped ? 'skip' : 'fail',
       provider: r.provider,
       who: nameOf(r.uid, r.nickname),
       detail: r.detail || (r.ok ? (r.alreadyDone ? '今天已签过' : r.gained ? `+${r.gained} 积分` : '已签到') : ''),

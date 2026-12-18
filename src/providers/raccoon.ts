@@ -1439,6 +1439,7 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
     return {
       alreadyDone: false,
       gained: desktopGained,
+      requiresManual: true,
       detail: notes.join('；'),
     }
   }
@@ -1507,6 +1508,7 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
   return {
     alreadyDone: false,
     gained: desktopGained,
+    requiresManual: desktopGained === 0,
     detail: notes.join('；'),
   }
 }

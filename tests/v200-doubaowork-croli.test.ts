@@ -23,6 +23,7 @@ import {
   DOUBAOWORK_PROVIDER_ID,
   DOUBAOWORK_DEFAULT_APP_ID,
   DOUBAOWORK_DEFAULT_PC_VERSION,
+  DOUBAOWORK_DEFAULT_WEB_PC_VERSION,
   DOUBAOWORK_FALLBACK_MODELS,
   DoubaoWorkProviderError,
   looksLikeDoubaoWorkCredential,
@@ -33,6 +34,9 @@ import {
   resolveDoubaoWorkModel,
   mapDoubaoWorkReasoningLevel,
   parseDoubaoWorkModels,
+  parseDoubaoWorkSsrModels,
+  decodeDoubaoWorkToolReply,
+  DOUBAOWORK_TOOL_INSTRUCTION,
   parseDoubaoWorkResetAt,
   probeDoubaoWorkQuotaWall,
   classifyDoubaoWorkError,
@@ -150,8 +154,8 @@ test('DoubaoWork: 凭据解析（裸 Cookie / Cookie JSON / 完整 JSON）与防
   assert.equal(c1.extras['passport_csrf_token'], 'csrf_999')
   assert.equal(c1.extras['s_v_web_id'], 'verify_xyz')
   assert.equal(c1.extras['app_id'], DOUBAOWORK_DEFAULT_APP_ID)
-  assert.equal(c1.extras['pc_version'], DOUBAOWORK_DEFAULT_PC_VERSION)
-  assert.equal(c1.extras['client_profile'], 'desktop')
+  assert.equal(c1.extras['pc_version'], DOUBAOWORK_DEFAULT_WEB_PC_VERSION)
+  assert.equal(c1.extras['client_profile'], 'web', '纯 Cookie 导入默认 web 档（aid=497858）')
   assert.ok(/^[1-9]\d{18}$/.test(c1.extras['device_id'] ?? ''))
   assert.ok(c1.uid.startsWith('doubaowork-'))
   assert.ok(!c1.uid.includes('sess_abc123'), 'uid 不得泄露原始 sessionid')
@@ -222,7 +226,7 @@ test('DoubaoWork: 纯 HTTP 扫码登录完整链路与非 *.doubao.com 跳链拦
       const hdrs = new Headers(init?.headers)
       assert.equal(hdrs.get('x-tt-passport-csrf-token'), 'csrf_qr', 'check_qrconnect 必须携带 x-tt-passport-csrf-token 防 2035 非法请求')
       assert.equal(hdrs.get('origin'), 'https://www.doubao.com')
-      assert.ok(url.includes('service='), 'check_qrconnect 必须携带 service 参数')
+      assert.ok(!url.includes('service='), '对齐上游 QR_PARAMS：不携带多余 service 参数')
       return new Response(
         JSON.stringify({
           data: {
@@ -300,6 +304,17 @@ test('DoubaoWork: 纯 HTTP 扫码登录完整链路与非 *.doubao.com 跳链拦
     () => pollDoubaoWorkQrLogin({ token: 'tok', cookies: { passport_csrf_token: 'c1' } }, undefined, err2035Fetch),
     (err: unknown) => err instanceof ProviderError && /2035/.test(err.message) && err.retryable === false,
   )
+
+  // 2156 是 Passport 短时频控：必须 retryable=true（保住登录会话），不能当终态销毁二维码
+  const err2156Fetch = (async () =>
+    new Response(
+      JSON.stringify({ data: { error_code: 2156, description: '请求过于频繁' }, message: 'error' }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    )) as typeof fetch
+  await assert.rejects(
+    () => pollDoubaoWorkQrLogin({ token: 'tok', cookies: { passport_csrf_token: 'c1' } }, undefined, err2156Fetch),
+    (err: unknown) => err instanceof ProviderError && /2156/.test(err.message) && err.retryable === true,
+  )
 })
 
 test('DoubaoWork: 动态模型目录解析、8 模型兜底表、别名映射与思考档位映射', async () => {
@@ -360,6 +375,38 @@ test('DoubaoWork: 动态模型目录解析、8 模型兜底表、别名映射与
   assert.equal(parsed[0]?.priceFactor, 0.01)
   assert.deepEqual(parsed[0]?.reasoningEfforts, ['low', 'medium', 'high', 'xhigh', 'max'])
 
+  // magpie 结构：/chat/ SSR 内联 modeSelectData.menuConfV2.mode_list.item_list[].model_list.item_list
+  const ssrData = {
+    modeSelectData: {
+      menuConfV2: {
+        mode_list: {
+          item_list: [{
+            mode_id: '3',
+            default_conversation_mode: 'office',
+            agent_mode: 1,
+            model_list: {
+              item_list: [{
+                model_item_key: 'person-kimi-k3-261111',
+                name: 'Kimi K3',
+                agent_mode: 1,
+                item_id: 10001,
+                conversation_mode_list: ['office'],
+                tag_list: [{ text: '1.48x' }],
+                model_extra_params: { total_window_size: '300000', memory_profile: '300k_230' },
+                reasoning_effort_config: { default_level: 5, option_list: [{ level: 3 }, { level: 4 }, { level: 5 }, { level: 6 }, { level: 7 }] },
+              }],
+            },
+          }],
+        },
+      },
+    },
+  }
+  const html = `<html><script>window.__x = ${JSON.stringify(ssrData)};</script></html>`
+  const ssrModels = parseDoubaoWorkSsrModels(html)
+  assert.equal(ssrModels.length, 1)
+  assert.equal(ssrModels[0]?.id, 'person-kimi-k3-261111')
+  assert.equal(ssrModels[0]?.priceFactor, 1.48)
+
   // 动态接口失败回退 8 个已实测模型
   const cred = parseDoubaoWorkCredential('sessionid=s_models; passport_csrf_token=csrf1')
   const fallbackList = await withMockFetch(
@@ -371,6 +418,65 @@ test('DoubaoWork: 动态模型目录解析、8 模型兜底表、别名映射与
     fallbackList.map((m) => m.id),
     DOUBAOWORK_FALLBACK_MODELS.map((m) => m.id),
   )
+})
+
+test('DoubaoWork: 工具桥接（tools → 提示协议 → JSON 解析为 OpenAI tool_calls）', async () => {
+  assert.ok(DOUBAOWORK_TOOL_INSTRUCTION.includes('tool_calls'))
+  const parsed = decodeDoubaoWorkToolReply(
+    '好的，我来调用：\n```json\n{"content":"","tool_calls":[{"name":"get_weather","arguments":{"city":"北京"}}]}\n```',
+  )
+  assert.ok(parsed !== undefined)
+  assert.equal(parsed!.toolCalls.length, 1)
+  assert.equal(parsed!.toolCalls[0]!.function.name, 'get_weather')
+  assert.deepEqual(JSON.parse(parsed!.toolCalls[0]!.function.arguments), { city: '北京' })
+  // 普通正文原样（不误判）
+  assert.equal(decodeDoubaoWorkToolReply('你好，这是一段普通回答'), undefined)
+  // 包裹成 {"content":"..."} 的普通回答也被拆出正文
+  const wrapped = decodeDoubaoWorkToolReply('{"content":"你好"}')
+  assert.equal(wrapped?.content, '你好')
+  assert.equal(wrapped?.toolCalls.length, 0)
+
+  // 真实 chat() 路径：带 tools 时必须把工具指令注入提示词，并输出 tool_calls 帧
+  const cred = parseDoubaoWorkCredential({
+    provider: 'doubaowork',
+    cookie: 'sessionid=s_tool; passport_csrf_token=csrf_tool',
+    context_resolved: '1',
+  })
+  let capturedPrompt = ''
+  let capturedBody: Record<string, unknown> = {}
+  const sse = [
+    'event: STREAM_CHUNK\ndata: {"message_id":"m1","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"b1","block_type":10000,"content":{"text_block":{"text":"{\\"content\\":\\"\\",\\"tool_calls\\":[{\\"name\\":\\"get_weather\\",\\"arguments\\":{\\"city\\":\\"北京\\"}}]}"}}}]}}]}\n\n',
+    'event: SSE_REPLY_END\ndata: {"end_type":3}\n\n',
+  ]
+  const res = await withMockFetch(
+    async (url, init) => {
+      if (url.includes('/alice/user/launch')) return new Response('{"code":0,"data":{}}', { status: 200 })
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      const option = capturedBody['option'] as Record<string, unknown>
+      const msgs = capturedBody['messages'] as Array<Record<string, unknown>>
+      const blocks = msgs[0]?.['content_block'] as Array<Record<string, unknown>>
+      const content = blocks?.[0]?.['content'] as Record<string, unknown>
+      capturedPrompt = String((content['text_block'] as Record<string, unknown>)['text'] ?? '')
+      return new Response(makeSseStream(sse), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    },
+    () =>
+      doubaoworkProvider.chat(cred, {
+        model: 'deepseek-v4.1-flash',
+        body: {
+          messages: [{ role: 'user', content: '北京天气如何' }],
+          tools: [{ type: 'function', function: { name: 'get_weather', description: '查天气', parameters: { type: 'object', properties: { city: { type: 'string' } } } } }],
+          tool_choice: 'auto',
+          stream: true,
+        },
+        signal: new AbortController().signal,
+      }),
+  )
+  assert.ok(capturedPrompt.includes('工具传输协议'))
+  assert.ok(capturedPrompt.includes('get_weather'))
+  const raw = await readStreamText(res)
+  assert.match(raw, /"tool_calls":\[\{"index":0,"id":"call_/ )
+  assert.match(raw, /"finish_reason":"tool_calls"/)
+  assert.match(raw, /"name":"get_weather"/)
 })
 
 test('DoubaoWork: SSE 精确分离 block_type 10040 (思考) 与 10000 (正文)，尾部 usage 帧带空 delta 不发 choices:[]', async () => {
@@ -393,6 +499,9 @@ test('DoubaoWork: SSE 精确分离 block_type 10040 (思考) 与 10000 (正文)�
 
   const res = await withMockFetch(
     async (url, init) => {
+      if (url.includes('/alice/user/launch')) {
+        return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
       capturedUrl = url
       capturedHeaders = (init?.headers ?? {}) as Record<string, string>
       capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
@@ -413,11 +522,15 @@ test('DoubaoWork: SSE 精确分离 block_type 10040 (思考) 与 10000 (正文)�
       }),
   )
 
-  // 验证公共 Query、官方桌面头与思考档位
-  assert.ok(capturedUrl.includes('pc_version=2.36.11'))
+  // 验证公共 Query、官方 Web 档请求头与思考档位
+  assert.ok(capturedUrl.includes('aid=497858'), '默认 web 档使用 aid=497858')
+  assert.ok(capturedUrl.includes('web_platform=browser'))
+  assert.ok(capturedUrl.includes('pc_version=3.50.1'))
   assert.ok(capturedUrl.includes('tz_name=Asia%2FShanghai'))
-  assert.ok((capturedHeaders['User-Agent'] ?? '').includes('SamanthaDoubaoWork/2.36.11'))
+  assert.ok(!(capturedHeaders['User-Agent'] ?? '').includes('SamanthaDoubaoWork'), 'web 档 UA 是纯 Chrome')
+  assert.ok((capturedHeaders['User-Agent'] ?? '').includes('Chrome/147.0.0.0'))
   assert.equal(capturedHeaders['x-tt-passport-csrf-token'], 'csrf_chat')
+  assert.equal(capturedHeaders['x-ttnet-bypass-decompression'], '1')
   const option = capturedBody['option'] as Record<string, unknown>
   const modelConfig = option['model_config'] as Record<string, unknown>
   assert.equal(modelConfig['model_item_key'], 'person-deepseek-v4-1-flash-261017')
@@ -472,6 +585,9 @@ test('🔴 DoubaoWork: HTTP 200 正文额度墙前缀拦截、UTC+8 恢复时间
   const fastPass = probeDoubaoWorkQuotaWall('好的，我来帮你写一个快速排序算法')
   assert.equal(fastPass.wall, false)
   assert.equal(fastPass.hold, false)
+  // 正常回复以「预计…恢复」开头不得被误判成额度墙
+  const notWall = probeDoubaoWorkQuotaWall('预计明天 08:30 恢复后可以继续做这件事，建议先备份')
+  assert.equal(notWall.wall, false)
 
   // 3. 真实流式场景：HTTP 200 分片吐出额度墙 → 中止流并抛 429 retryable=true + resetsAt
   const cred = parseDoubaoWorkCredential('sessionid=s_wall')
@@ -497,11 +613,15 @@ test('🔴 DoubaoWork: HTTP 200 正文额度墙前缀拦截、UTC+8 恢复时间
   await assert.rejects(
     () =>
       withMockFetch(
-        async () =>
-          new Response(wallStream, {
+        async (url) => {
+          if (String(url).includes('/alice/user/launch')) {
+            return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+          }
+          return new Response(wallStream, {
             status: 200,
             headers: { 'content-type': 'text/event-stream' },
-          }),
+          })
+        },
         () =>
           doubaoworkProvider.chat(cred, {
             model: 'deepseek-v4.1-flash',
@@ -523,7 +643,7 @@ test('🔴 DoubaoWork: HTTP 200 正文额度墙前缀拦截、UTC+8 恢复时间
 })
 
 test('DoubaoWork: 错误码精准分流（鉴权 / 风控含 decision / 限流无 decision / 参数错不罚号）', () => {
-  // 鉴权失效
+  // 鉴权失效（含 passport 账号接口的 data.error_code=13 信封形态）
   for (const code of [710012000, 710012001]) {
     const c = classifyDoubaoWorkError(200, { error_code: code, error_msg: 'login invalid' })
     assert.equal(c.category, 'auth')
@@ -531,6 +651,10 @@ test('DoubaoWork: 错误码精准分流（鉴权 / 风控含 decision / 限流�
     assert.equal(c.retryable, false)
   }
   assert.equal(classifyDoubaoWorkError(401, {}).category, 'auth')
+  const code13 = classifyDoubaoWorkError(200, { message: 'error', data: { error_code: 13, description: '会话过期，请重新登录' } })
+  assert.equal(code13.category, 'auth')
+  assert.equal(code13.httpStatus, 401)
+  assert.match(code13.message, /会话过期/)
 
   // 风控冷却（403 / 412 / 710022002 / 710022004 / 712010702 / 含 decision 的 710012004）
   for (const code of [710022002, 710022004, 712010702]) {
@@ -665,6 +789,7 @@ test('DoubaoWork: balance() 三接口聚合（含免费体验次数卡）与 che
 
   assert.equal(ck.alreadyDone, false)
   assert.equal(ck.gained, 0)
+  assert.equal(ck.requiresManual, true, '只读查询未代签：必须标记 requiresManual，调用方不得记签到日')
   assert.ok(ck.detail.includes('连续签到 4 天'))
   assert.ok(ck.detail.includes('710010702'))
   assert.ok(!checkinPaths.some((p) => p.includes('landing/checkin')), '绝不能调用写签到接口')
@@ -1228,16 +1353,16 @@ test('Croli: balance() 404 → bootstrap 自动开户重查 & checkin() 每日�
 
 test('DoubaoWork: STREAM_ERROR 帧精准映射为对应 ProviderError，父块 10040 子块仍归入 reasoning_content', async () => {
   const cred = parseDoubaoWorkCredential('sessionid=s_err')
+  const sseOrLaunch = (url: string, body: string): Response =>
+    url.includes('/alice/user/launch')
+      ? new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+      : new Response(makeSseStream([body]), { status: 200, headers: { 'content-type': 'text/event-stream' } })
 
   // 1. STREAM_ERROR (710022004 风控)
   await assert.rejects(
     () =>
       withMockFetch(
-        async () =>
-          new Response(
-            makeSseStream(['event: STREAM_ERROR\ndata: {"error_code":710022004,"error_msg":"captcha required"}\n\n']),
-            { status: 200, headers: { 'content-type': 'text/event-stream' } },
-          ),
+        async (url) => sseOrLaunch(String(url), 'event: STREAM_ERROR\ndata: {"error_code":710022004,"error_msg":"captcha required"}\n\n'),
         () =>
           doubaoworkProvider.chat(cred, {
             model: 'deepseek-v4.1-flash',
@@ -1254,15 +1379,19 @@ test('DoubaoWork: STREAM_ERROR 帧精准映射为对应 ProviderError，父块 1
 
   // 2. 父块为 10040，子块即使标 10000 但 parent_id 指向 10040，也归入 reasoning_content
   const res = await withMockFetch(
-    async () =>
-      new Response(
+    async (url) => {
+      if (String(url).includes('/alice/user/launch')) {
+        return new Response('{"code":0,"data":{}}', { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(
         makeSseStream([
           'event: STREAM_CHUNK\ndata: {"message_id":"m2","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"p_think","block_type":10040,"content":{}},{"block_id":"c_think","block_type":10000,"parent_id":"p_think","content":{"text_block":{"text":"子思考片段"}}}]}}]}\n\n',
           'event: STREAM_CHUNK\ndata: {"message_id":"m2","patch_op":[{"patch_object":1,"patch_type":2,"patch_value":{"content_block":[{"block_id":"b_ans","block_type":10000,"content":{"text_block":{"text":"最终答案"}}}]}}]}\n\n',
           'event: SSE_REPLY_END\ndata: {"end_type":3}\n\n',
         ]),
         { status: 200, headers: { 'content-type': 'text/event-stream' } },
-      ),
+      )
+    },
     () =>
       doubaoworkProvider.chat(cred, {
         model: 'deepseek-v4.1-flash',

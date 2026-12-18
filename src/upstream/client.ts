@@ -179,6 +179,13 @@ const CODE_KIND: Record<number, ErrorKind> = {
    * 并携带 `resetAt`（次日 00:00），让它只冷却该模型而不是账号。
    */
   110: 'rate_limited',
+  /**
+   * qoder 业务码 `112`（`{"pricingUrl":"https://qoder.com/pricing?client=qoder"}`）：
+   * 与 110 同属套餐/额度限制族（dsh `BILLING_BUSINESS_CODES = ['110', '112']`）。
+   * 同样映射成 `rate_limited` 而不是 auth/credit_exhausted：避免一次 112 触发
+   * 无意义续期或把健康账号硬锁到次日。
+   */
+  112: 'rate_limited',
   14017: 'rate_limited',
   11158: 'model_denied',
   11140: 'request_illegal',
