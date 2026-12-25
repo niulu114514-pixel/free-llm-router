@@ -41,7 +41,7 @@ import {
 import { deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { deriveIntlConversationId, newTurnRequestId } from '../upstream/conversation.js'
 import { deriveStickySessionKey, extractCallerScope, isGenericCallerUser } from '../providers/conversation.js'
-import { wrapContinuationStream } from './continuation.js'
+import { KEEPALIVE_FRAME, wrapContinuationStream } from './continuation.js'
 import {
   cleanupToolPairing,
   mirrorReasoningContent,
@@ -72,29 +72,37 @@ import {
   type RescueStage,
 } from './rescue.js'
 import { DEFAULT_PROVIDER, findProvider, providerIds } from '../providers/index.js'
-import { bindBuddy, getConfirmedCatalogFreeModels } from '../providers/buddy.js'
+import {
+  bindBuddy,
+  getCachedCatalogModels,
+  getConfirmedCatalogFreeModels,
+  resolveIntlAdaptiveModel,
+} from '../providers/buddy.js'
 // ⚠️ 裸名别名（官方拼写 → 聚合规范名）—— 与 canonical-models 共用同一张表，
 // 免得「面板显示的规范名」与「路由认识的别名」两处各写一份、慢慢分叉。
 import { aggregateAliasForBareModel } from '../providers/canonical-models.js'
 import {
   AGGREGATE_AUTO,
   AGGREGATE_PROVIDER_ID,
+  EXPIRY_NEVER,
   EXPIRY_UNUSABLE,
+  applyCustomAggregateGroups,
   buildVirtualModels,
   rankCandidates,
   type AggregateCandidate,
+  type CustomAggregateGroup,
   type ProviderCatalog,
 } from './aggregate.js'
 import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
-import { hasCroliClerkJwt, probeCroliFreeTrial } from '../providers/croli.js'
-import type { LoginCredential } from '../upstream/auth.js'
+import { isRefreshRevokedError, type LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
 import {
   healthyForFreeModel,
   healthyForModel,
   isConfirmedZeroCostModel,
   isExclusiveProModel,
+  healthy,
 } from '../pool/state.js'
 import type { SafetyOverride } from '../pool/state.js'
 import {
@@ -181,6 +189,21 @@ export async function isAutoContinuationEnabled(env: Env, now = Date.now()): Pro
  * ⚠️ 此前这些调用都是 `.catch(() => {})`：写入失败时冷却、熔断、用量**静默丢失**，
  * 表现为「账号明明坏了还在被选」「对话成功但用量为 0」，且没有任何日志可查。
  */
+/** 安全回写凭据 extras：优先走 patchCredentialExtras 合并到库内最新令牌，防慢请求覆写并发刷新的 refreshToken。 */
+async function syncCredentialExtras(
+  pool: DurableObjectStub<AccountPoolDO>,
+  uid: string,
+  cred: ProviderCredential,
+  now: number,
+): Promise<void> {
+  const maybePatch = (pool as { patchCredentialExtras?: (u: string, p: Record<string, string>, n: number) => Promise<boolean> }).patchCredentialExtras
+  if (typeof maybePatch === 'function') {
+    await maybePatch.call(pool, uid, cred.extras ?? {}, now).catch(logPoolError('patchCredentialExtras'))
+    return
+  }
+  await pool.putCredential(uid, cred, now).catch(logPoolError('putCredential'))
+}
+
 function logPoolError(op: string): (error: unknown) => void {
   return (error: unknown) => {
     console.error(`[pool] ${op} 写入失败：`, error instanceof Error ? `${error.name}: ${error.message}` : String(error))
@@ -383,7 +406,7 @@ export function discardBlame(blame: BlameEntry[], reason: string): void {
   if (blame.length === 0) return
   console.warn(
     `[blame] ${reason}，丢弃 ${blame.length} 条失败记录（不记熔断）: ` +
-      blame.map((b) => `${b.uid.slice(0, 8)}/${b.kind}`).join(','),
+      blame.map((b) => `${b.uid.slice(0, 8)}/${b.kind}${b.reason ? `: ${b.reason.slice(0, 120)}` : ''}`).join(','),
   )
 }
 
@@ -477,13 +500,28 @@ function scheduleDelayed500Refresh(params: {
       try {
         const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
         if (provider?.refresh === undefined) return
+        const latestState = (await pool.listAccounts(params.realm, Date.now()).catch(() => []))
+          .find((a) => a.uid === uid)
+        if (latestState?.disabled === true || latestState?.needsRelogin === true || latestState?.nonRenewable === true) {
+          return
+        }
         const latest = (await pool.getCredential(uid)) as ProviderCredential | undefined
         if (latest === undefined || typeof latest.refreshToken !== 'string' || latest.refreshToken.trim() === '') return
         const fresh = await provider.refresh(latest, AbortSignal.timeout(30_000))
         await pool.putCredential(uid, fresh, Date.now())
         console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
-      } catch {
-        // 后台兜底刷新失败不抛出、不罚号
+      } catch (err) {
+        if (isRefreshRevokedError(err) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(err))) {
+          const reason = err instanceof Error ? err.message : String(err)
+          await pool
+            .markNeedsRelogin(
+              uid,
+              reason,
+              Date.now(),
+              isRefreshRevokedError(err) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+            )
+            .catch(() => false)
+        }
       }
     })()
   }, DELAYED_500_REFRESH_WAIT_MS)
@@ -701,7 +739,7 @@ export function refineModelScoped(
   if (/model\s*busy|switch\s+(?:to\s+the\s+other|models?\b)|other model/i.test(bodyText)) {
     return { dimension: 'model', code, resetAt }
   }
-  if (/切换(?:其他|别的|其它)?模型|其他模型(?:继续)?(?:使用|可用)|换个模型/i.test(bodyText)) {
+  if (/切换(?:其他|别的|其它)?模型|其他模型(?:继续)?(?:使用|可用)|换个模型|模型服务当前繁忙|服务当前繁忙/i.test(bodyText)) {
     return { dimension: 'model', code, resetAt }
   }
   return { dimension: 'soft', code, resetAt }
@@ -1023,8 +1061,9 @@ export interface GatewayResult {
 function recordRequestFailure(
   pool: { recordUsage: (record: UsageRecord) => Promise<unknown> },
   input: { uid: string; model: string; errorKind: string; startedAt: number },
+  ctx?: ExecutionContext,
 ): void {
-  void pool
+  const p = pool
     .recordUsage({
       at: Date.now(),
       uid: input.uid,
@@ -1036,6 +1075,8 @@ function recordRequestFailure(
       ms: Math.max(0, Date.now() - input.startedAt),
     })
     .catch(() => undefined)
+  if (ctx !== undefined) ctx.waitUntil(p)
+  else void p
 }
 
 /**
@@ -1291,7 +1332,9 @@ export async function handleChatCompletions(
   // ⚠️ 只在**裸名**（不含 `/`）时生效：显式写 `buddy/xxx` 的用户意图明确，不该被改写。
   // ⚠️ 查不到别名就保持原行为（回落默认供应商并如实报错），
   //   不让「随便写写也能通」成为预期。
-  const bareAlias = effectiveModel.includes('/') ? undefined : aggregateAliasForBareModel(effectiveModel)
+  // 容灾重入（failoverDepth > 0）时绝不触发 bareAlias 劫持进聚合路径（防 workbuddy->buddy 容灾刷 401）
+  const bareAlias =
+    failoverDepth > 0 || effectiveModel.includes('/') ? undefined : aggregateAliasForBareModel(effectiveModel)
 
   if (effectiveLower === AGGREGATE_PROVIDER_ID || effectiveLower.startsWith(AGG_PREFIX)) {
     return await handleAggregateChat({
@@ -1758,37 +1801,38 @@ export async function handleChatCompletions(
       // 反向容灾形成无限相互递归（`buddy→workbuddy→buddy→…`）。
       if (failoverDepth === 0 && model !== '') {
         try {
-          const intlPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
-          const intlFree = isConfirmedZeroCostModel(
-            'workbuddy',
-            model,
-            undefined,
-            getConfirmedCatalogFreeModels('workbuddy'),
-          )
-          const hasIntlUsable = (await intlPool.listAccounts('global', now)).some(
-            (a) =>
-              (a.provider ?? DEFAULT_PROVIDER) === 'workbuddy' &&
-              (intlFree ? healthyForFreeModel(a, now, model) : healthyForModel(a, now, model)),
-          )
-          if (hasIntlUsable) {
-            console.log(`[failover] 国内版 ${DEFAULT_PROVIDER} 全部不可用或已限流，自动无缝跨渠道容灾至国际版 workbuddy (模型: ${model})`)
-            // ⚠️ 容灾是**早退出口**（S11）：`handleProviderChat` 有它**自己的**空
-            // `blame` 收件箱，本路径挂起的失败不会跟着过去 ⇒ 必须在这里显式丢弃，
-            // 否则它们静默消失（既不结算也不打日志）。
-            discardBlame(blame, '已跨渠道容灾至国际版（blame 不移交）')
-            return await handleProviderChat({
-              providerId: 'workbuddy',
+          const intlClosed = await isProviderClosedByUser(env, 'workbuddy')
+          if (!intlClosed) {
+            const intlPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+            const intlDisabled = await intlPool.getDisabledModels('workbuddy').catch(() => [] as string[])
+            const intlFree = isConfirmedZeroCostModel(
+              'workbuddy',
               model,
-              wantsStream,
-              rawBody,
-              request,
-              env,
-              realm: 'global',
-              ...(ctx !== undefined ? { ctx } : {}),
-              tried: [],
-              sessionKey,
-              failoverDepth: 1,
-            })
+              undefined,
+              getConfirmedCatalogFreeModels('workbuddy'),
+            )
+            const hasIntlUsable = !intlDisabled.includes(model) && (await intlPool.listAccounts('global', now)).some(
+              (a) =>
+                (a.provider ?? DEFAULT_PROVIDER) === 'workbuddy' &&
+                (intlFree ? healthyForFreeModel(a, now, model) : healthyForModel(a, now, model)),
+            )
+            if (hasIntlUsable) {
+              console.log(`[failover] 国内版 ${DEFAULT_PROVIDER} 全部不可用或已限流，自动无缝跨渠道容灾至国际版 workbuddy (模型: ${model})`)
+              discardBlame(blame, '已跨渠道容灾至国际版（blame 不移交）')
+              return await handleProviderChat({
+                providerId: 'workbuddy',
+                model,
+                wantsStream,
+                rawBody,
+                request,
+                env,
+                realm: 'global',
+                ...(ctx !== undefined ? { ctx } : {}),
+                tried: [],
+                sessionKey,
+                failoverDepth: 1,
+              })
+            }
           }
         } catch (failoverError) {
           console.warn('[failover] 跨渠道容灾检查失败：', failoverError)
@@ -1803,7 +1847,7 @@ export async function handleChatCompletions(
         model,
         errorKind: lastError?.kind ?? 'no_available_account',
         startedAt: requestStartedAt,
-      })
+      }, ctx)
       // ⚠️ **下面两条 return 都是早退出口**（S11），一起在这里丢弃 blame。
       //
       // 放在 `if` **之前**而不是各分支里：只有一条会执行（if/else），
@@ -1863,7 +1907,8 @@ export async function handleChatCompletions(
     // ⚠️ 换号重试时 `appliedLimit` 会记录已用过的上限：若新账号的上限**不小于**
     // 已用过的，就不必重算（裁剪是单调的，更宽的上限结果与未裁剪等价）。
     let effectivePrepared = prepared
-    if (acctSafety.maxContextMessages > 0
+    if (providerId === 'workbuddy'
+      && acctSafety.maxContextMessages > 0
       && (appliedLimit === 0 || acctSafety.maxContextMessages < appliedLimit)) {
       const rebuilt = rebuildPreparedForLimit(acctSafety.maxContextMessages, providerId)
       if (rebuilt !== undefined) {
@@ -1912,29 +1957,48 @@ export async function handleChatCompletions(
     const sessionId = await deriveDeviceId(candidate.uid, 'session')
     const conversationRequestId = crypto.randomUUID().replaceAll('-', '')
 
-    const sendBuddyFetch = (bodyStr: string): Promise<Response> =>
-      fetch(`${bases.chat}/v2/chat/completions`, {
-        method: 'POST',
-        // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
-        // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
-        headers: referenceChatHeaders({
-          uid: candidate.uid,
-          accessToken: candidate.credential.accessToken,
-          variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
-          // ⚠️ 会话/轮级 id 必须传进来：国际服强校验会话头族（缺了就 11-128），
-          // 且**同一会话必须复用同一个 id**（每请求现生成等于伪造上千个一次性会话）。
-          // 两者都在重试循环**第 0 轮**算一次（见函数开头的说明）。
-          conversationId,
-          turnRequestId,
-          // ⚠️ 与 `/v3/config` 同源（同一账号 ⇒ 同一台设备），见上面的说明。
-          machineId,
-          sessionId,
-          // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
-          sessionTrace: acctSafety.sessionTrace,
-        }),
-        body: bodyStr,
-        signal: request.signal,
-      })
+    const sendBuddyFetch = async (bodyStr: string, accessToken = candidate.credential.accessToken): Promise<Response> => {
+      const FIRST_FRAME_TIMEOUT_MS = 120_000
+      const controller = new AbortController()
+      const onClientAbort = (): void => controller.abort(request.signal.reason)
+      if (request.signal.aborted) controller.abort(request.signal.reason)
+      else request.signal.addEventListener('abort', onClientAbort, { once: true })
+      const timer = setTimeout(() => {
+        const timeout = new Error(`buddy first frame timeout after ${FIRST_FRAME_TIMEOUT_MS}ms`)
+        timeout.name = 'TimeoutError'
+        controller.abort(timeout)
+      }, FIRST_FRAME_TIMEOUT_MS)
+      let gotResponse = false
+      try {
+        const response = await fetch(`${bases.chat}/v2/chat/completions`, {
+          method: 'POST',
+          // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
+          // 两条 chat 路径的口径必须一致，否则国内版与国际版会表现不同。
+          headers: referenceChatHeaders({
+            uid: candidate.uid,
+            accessToken,
+            variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
+            // ⚠️ 会话/轮级 id 必须传进来：国际服强校验会话头族（缺了就 11-128），
+            // 且**同一会话必须复用同一个 id**（每请求现生成等于伪造上千个一次性会话）。
+            // 两者都在重试循环**第 0 轮**算一次（见函数开头的说明）。
+            conversationId,
+            turnRequestId,
+            // ⚠️ 与 `/v3/config` 同源（同一账号 ⇒ 同一台设备），见上面的说明。
+            machineId,
+            sessionId,
+            // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
+            sessionTrace: acctSafety.sessionTrace,
+          }),
+          body: bodyStr,
+          signal: controller.signal,
+        })
+        gotResponse = response.ok && response.body !== null
+        return response
+      } finally {
+        clearTimeout(timer)
+        if (!gotResponse) request.signal.removeEventListener('abort', onClientAbort)
+      }
+    }
 
     let upstream: Response
     try {
@@ -1960,6 +2024,10 @@ export async function handleChatCompletions(
       upstream = await sendBuddyFetch(effectivePrepared)
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
+      if (request.signal.aborted) {
+        lastError = { status: 499, message: '客户端已取消请求', kind: 'client_aborted' }
+        break
+      }
       const { punish } = mapErrorToPunishment('network')
       // 网络层：**不罚号**（抖动量不构成「这个号坏了」的证据）
       void punish
@@ -1969,10 +2037,60 @@ export async function handleChatCompletions(
 
     let readyStream: ReadableStream<Uint8Array> | undefined
 
-    // ③ 上游错误：分类 → 记账 → 决定是否换号
+    // ③ 上游错误：先处理 auth_error 续期重放（仅 1 次，排除 WAF/11140/11128），再分类记账决定换号
     if (!upstream.ok) {
-      const text = await upstream.text().catch(() => '')
-      const { kind, msg, code: classifiedCode } = classify(upstream.status, text)
+      let text = await upstream.text().catch(() => '')
+      let { kind, msg, code: classifiedCode } = classify(upstream.status, text)
+      if (kind === 'auth_error' && candidate.credential.refreshToken && !request.signal.aborted) {
+        const boundBuddy = bindBuddy(env)
+        if (boundBuddy.refresh !== undefined) {
+          try {
+            // 先读库内完整最新凭据，保留 nickname 与全部 extras（绝不硬编码空 nickname 覆写）
+            const stored = (await pool.getCredential(candidate.uid)) as ProviderCredential | undefined
+            const credInput: ProviderCredential = stored !== undefined
+              ? stored
+              : {
+                  provider: DEFAULT_PROVIDER,
+                  uid: candidate.uid,
+                  accessToken: candidate.credential.accessToken,
+                  refreshToken: candidate.credential.refreshToken,
+                  expiresAt: candidate.credential.expiresAt,
+                  nickname: '',
+                  extras: {
+                    realm: candidate.credential.realm || realm,
+                    domain: candidate.credential.domain ?? '',
+                    enterpriseId: candidate.credential.enterpriseId ?? '',
+                  },
+                }
+            const fresh = await boundBuddy.refresh(credInput, AbortSignal.timeout(30_000))
+            await pool.putCredential(candidate.uid, fresh, Date.now())
+            candidate.credential.accessToken = fresh.accessToken
+            candidate.credential.refreshToken = fresh.refreshToken
+            candidate.credential.expiresAt = fresh.expiresAt
+            if (request.signal.aborted) {
+              lastError = { status: 499, message: '客户端已取消请求', kind: 'client_aborted' }
+              break
+            }
+            const retried = await sendBuddyFetch(effectivePrepared, fresh.accessToken)
+            if (retried.ok) {
+              upstream = retried
+            } else {
+              upstream = retried
+              text = await upstream.text().catch(() => '')
+              ;({ kind, msg, code: classifiedCode } = classify(upstream.status, text))
+            }
+          } catch (refreshErr) {
+            const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+            console.error(`[refresh] ${DEFAULT_PROVIDER} ${candidate.uid} 对话续期失败：`, refreshMsg)
+            if (isRefreshRevokedError(refreshErr)) {
+              await pool
+                .markNeedsRelogin(candidate.uid, refreshMsg, Date.now(), { nonRenewable: true, refreshRevoked: true })
+                .catch(logPoolError('markNeedsRelogin'))
+            }
+          }
+        }
+      }
+      if (!upstream.ok) {
       // 无业务码 HTTP 500：触发去重 60s 后台 OAuth 刷新（PR #94）
       if (upstream.status === 500 && classifiedCode === undefined) {
         scheduleDelayed500Refresh({
@@ -2118,6 +2236,7 @@ export async function handleChatCompletions(
         break // 不该换号（参数错/WAF/网络已单独处理）
       } else {
         continue // 换号重试
+      }
       }
     }
 
@@ -2307,7 +2426,7 @@ export async function handleChatCompletions(
         clientGone: () => request.signal.aborted,
         onFirstChunk: () => {
           // 首帧到达即算成功（清熔断/降权）
-          const okTask = pool.noteSuccess(candidate.uid, Date.now(), undefined, model).catch(logPoolError('noteSuccess'))
+          const okTask = pool.noteSuccess(candidate.uid, Date.now(), undefined, model, undefined, false).catch(logPoolError('noteSuccess'))
           if (ctx !== undefined) ctx.waitUntil(okTask)
           else void okTask
           // ✅ **结算 blame**：这个号成功了 ⇒ 之前那些失败确实是那几个号的问题，
@@ -2388,7 +2507,7 @@ export async function handleChatCompletions(
         },
         onError: (message) => {
           // 流**内**错误：无法改 HTTP 状态码了，但要记账
-          void pool
+          const failureTask = pool
             // ⚠️ 按**错误类别**罚正确的维度，不能一律 breaker。
             //
             // 实测缺陷：渠道拦截（11128，被分类为 `waf_blocked`）原本会走到
@@ -2402,6 +2521,8 @@ export async function handleChatCompletions(
               reason: message.slice(0, 200),
             })
             .catch(logPoolError('applyFailure'))
+          if (ctx !== undefined) ctx.waitUntil(failureTask)
+          else void failureTask
 
           // ⚠️ 流内失败也要记**用量**（否则面板成功率虚高，见 recordStreamFailure）
           recordStreamFailure(
@@ -2447,12 +2568,27 @@ export async function handleChatCompletions(
 }
 
 /**
+ * 上游静默期间向客户端发射 SSE 注释心跳（`: keepalive\n\n`）的默认间隔。
+ *
+ * ## 为什么需要（长思考 / 首帧前静默）
+ *
+ * 上游在「模型思考」阶段可能长时间没有任何数据帧；而 Caddy / 本地代理（FlClash TUN 等）/
+ * 客户端 fetch 栈对**长时间无字节**的连接可能有空闲超时。注释行是 SSE 规范的一部分，
+ * 客户端一律忽略，不会污染正文或工具调用。
+ *
+ * ⚠️ 这只解决「静默期间被空闲超时切断」；如果连接是在**有数据流动时**被中间代理重置
+ *（`Caddy: reading: context canceled` + Node `clientGone=true`），那是客户端↔代理链路的问题，
+ * 服务端无法修复。
+ */
+export const SSE_IDLE_KEEPALIVE_INTERVAL_MS = 10_000
+
+/**
  * 把上游 body 逐帧转换成给客户端的 SSE 流。
  *
  * ⚠️ **绝不缓冲**：不 `await response.text()`，否则 Free 计划的 10ms CPU
  * 会在长回答上超限，且客户端失去逐字输出。
  */
-function streamResponse(
+export function streamResponse(
   upstreamBody: ReadableStream<Uint8Array>,
   hooks: {
     onFirstChunk: () => void
@@ -2473,6 +2609,8 @@ function streamResponse(
    * JSON 响应（见 `aggregateSse` 的说明）。
    */
   nonStreaming?: { model: string },
+  /** 测试可覆写心跳间隔；生产默认 {@link SSE_IDLE_KEEPALIVE_INTERVAL_MS}。 */
+  options?: { keepaliveIntervalMs?: number },
 ): Response | Promise<Response> {
   let notified = false
 
@@ -2482,6 +2620,11 @@ function streamResponse(
   if (nonStreaming !== undefined) {
     return nonStreamingResponse(upstreamBody, nonStreaming.model, hooks)
   }
+
+  const keepaliveIntervalMs =
+    options?.keepaliveIntervalMs !== undefined && options.keepaliveIntervalMs > 0
+      ? options.keepaliveIntervalMs
+      : SSE_IDLE_KEEPALIVE_INTERVAL_MS
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -2508,6 +2651,26 @@ function streamResponse(
       let usage: { input: number; output: number } | undefined
       /** 本次消耗的积分（上游 `usage.credit`；未知时 `undefined`，**不得当成 0**）。 */
       let usageCredit: number | undefined
+      let streamClosed = false
+      let lastDownstreamWriteAt = streamStartedAt
+
+      /** 写入下游并刷新「最近一次有字节发出」的时间（心跳判据用）。 */
+      const write = (text: string): void => {
+        controller.enqueue(encoder.encode(text))
+        lastDownstreamWriteAt = Date.now()
+      }
+
+      // 上游静默超过 keepaliveIntervalMs 时补发 `: keepalive\n\n` 注释帧。
+      // 注释帧不改变 SSE 语义，只保证连接上持续有字节流动。
+      const keepaliveTimer = setInterval(() => {
+        if (streamClosed || errorDetected || hooks.clientGone?.()) return
+        if (Date.now() - lastDownstreamWriteAt < keepaliveIntervalMs) return
+        try {
+          write(KEEPALIVE_FRAME)
+        } catch {
+          // 流已关闭/被取消：忽略，等待 finally 清理
+        }
+      }, keepaliveIntervalMs)
 
       try {
         for (;;) {
@@ -2523,7 +2686,7 @@ function streamResponse(
             start = nl + 1
             const trimmedComment = line.trim()
             if (trimmedComment.startsWith(':')) {
-              controller.enqueue(encoder.encode(`${trimmedComment}\n\n`))
+              write(`${trimmedComment}\n\n`)
               nl = buffer.indexOf('\n', start)
               continue
             }
@@ -2531,7 +2694,7 @@ function streamResponse(
 
             if (frame.kind === 'done') {
               sawDone = true
-              controller.enqueue(encoder.encode(doneFrame()))
+              write(doneFrame())
             } else if (frame.kind === 'chunk' && frame.data !== undefined) {
               if (!notified) {
                 notified = true
@@ -2543,7 +2706,7 @@ function streamResponse(
                 const errMsg = tryDetectError(frame.data)
                 if (errMsg !== undefined) {
                   hooks.onError(errMsg)
-                  controller.enqueue(encoder.encode(errorFrame(errMsg)))
+                  write(errorFrame(errMsg))
                   // ⚠️ 必须是 break（终止整条流），不能是 continue：
                   // continue 只回到 while 判断，上游在 HTTP 200 下「先发错误帧、
                   // 后续正常帧照发」时，客户端会**同时**收到 error 帧与 choices 帧，
@@ -2582,12 +2745,12 @@ function streamResponse(
                   // usage 解析失败不影响转发
                 }
               }
-              controller.enqueue(encoder.encode(translator.translate(frame.data)))
+              write(translator.translate(frame.data))
             } else if (frame.kind === 'error') {
               // ⚠️ 非预期形状必须让客户端看到（不静默丢）。
               // 错误帧是**终态**：不再继续读上游，也不补 finish / usage / [DONE]
               // （OpenAI SSE 里 error 之后的内容一律没有语义）。
-              controller.enqueue(encoder.encode(errorFrame(frame.error ?? '非预期帧')))
+              write(errorFrame(frame.error ?? '非预期帧'))
               errorDetected = true
               break
             }
@@ -2605,13 +2768,13 @@ function streamResponse(
           if (!hooks.clientGone?.()) {
             hooks.onError(msg)
             try {
-              controller.enqueue(encoder.encode(errorFrame(msg)))
+              write(errorFrame(msg))
             } catch {}
           }
         }
         if (!errorDetected && !sawDone && !hooks.clientGone?.()) {
           try {
-            controller.enqueue(encoder.encode(doneFrame()))
+            write(doneFrame())
           } catch {}
         }
         // ⚠️ **诊断日志**（排查「长回答突然停止」用）：
@@ -2640,12 +2803,14 @@ function streamResponse(
           hooks.onFinish?.(undefined)
           try {
             // 错误帧是终态，不再补 [DONE]（与流内 error 的处理保持同一语义）。
-            controller.enqueue(encoder.encode(errorFrame(msg)))
+            write(errorFrame(msg))
           } catch {
             // 忽略向已关闭流 enqueue 的异常
           }
         }
       } finally {
+        streamClosed = true
+        clearInterval(keepaliveTimer)
         try {
           reader.releaseLock()
         } catch {
@@ -3085,20 +3250,55 @@ export async function handleProviderChat(input: {
     // `preferred` 只是「排到最前」，不可用时自然回落 —— 不会因为它挂了就报「无可用账号」。
     // ⚠️ 只在**首轮**（`tried` 为空）用粘性：已经在换号了还粘回去会死循环。
     const preferred = tried.length === 0 ? (sessionKey === '' ? '' : await pool.getSession(sessionKey, now)) : ''
+    let activeModel = providerId === 'workbuddy' ? resolveIntlAdaptiveModel(model) : model
     const isProviderFreeModel = isConfirmedZeroCostModel(
       providerId,
-      model,
+      activeModel,
       undefined,
       getConfirmedCatalogFreeModels(providerId),
     )
-    const picked = await pool.pick({
-      realm: activeRealm, provider: providerId, model, exclude: tried, now,
+    let picked = await pool.pick({
+      realm: activeRealm, provider: providerId, model: activeModel, exclude: tried, now,
       ...(preferred !== undefined && preferred !== '' ? { preferred } : {}),
       ...(pinnedHeader !== '' ? { pinned: pinnedHeader } : {}),
       ...(expiringOnly === true ? { expiringOnly: true } : {}),
       ...(expiringStrict === true ? { expiringStrict: true } : {}),
       ...(isProviderFreeModel ? { isFreeModel: true } : {}),
     })
+    // 防误扣费红线：仅当原模型非免费或对偶变体同为 x0.00 免费模型且未停用时，才自动切换 deepseek-v4.1-flash ↔ -sg
+    if (
+      picked === undefined &&
+      providerId === 'workbuddy' &&
+      (activeModel.toLowerCase() === 'deepseek-v4.1-flash' || activeModel.toLowerCase() === 'deepseek-v4.1-flash-sg')
+    ) {
+      const dualModel = activeModel.toLowerCase() === 'deepseek-v4.1-flash'
+        ? 'deepseek-v4.1-flash-sg'
+        : 'deepseek-v4.1-flash'
+      const intlCatalog = getCachedCatalogModels('workbuddy')
+      const intlFreeSet = getConfirmedCatalogFreeModels('workbuddy')
+      const dualIsFree = isConfirmedZeroCostModel('workbuddy', dualModel, undefined, intlFreeSet)
+      const disabledList = await pool.getDisabledModels('workbuddy').catch(() => [] as string[])
+      const disabledLower = new Set(disabledList.map((d) => d.toLowerCase()))
+      const allowDual = (!isProviderFreeModel || dualIsFree)
+        && intlCatalog.has(dualModel.toLowerCase())
+        && !disabledLower.has(dualModel.toLowerCase())
+      if (allowDual) {
+        const dualPicked = await pool.pick({
+          realm: activeRealm, provider: providerId, model: dualModel, exclude: tried, now,
+          ...(preferred !== undefined && preferred !== '' ? { preferred } : {}),
+          ...(pinnedHeader !== '' ? { pinned: pinnedHeader } : {}),
+          ...(expiringOnly === true ? { expiringOnly: true } : {}),
+          ...(expiringStrict === true ? { expiringStrict: true } : {}),
+          ...(dualIsFree ? { isFreeModel: true } : {}),
+        })
+        if (dualPicked !== undefined) {
+          console.log(`[adaptive] workbuddy ${activeModel} 全部冷却，自动切换对偶模型 ${dualModel}`)
+          activeModel = dualModel
+          picked = dualPicked
+        }
+      }
+    }
+    const modelForAttempt = activeModel
     // ── 只用指定账号但它不可用：显式报原因，**不换号、不跨渠道容灾** ──
     if (picked !== undefined && picked.pinnedUnavailable === true) {
       pinBlocked = true
@@ -3162,56 +3362,7 @@ export async function handleProviderChat(input: {
       continue
     }
 
-    // ── Croli 实时「仅用今日免费额度 / 保护永久积分」守卫 ──
-    // Croli 服务端在每日 1,000 免费试用额度耗尽后不会报 429，而是静默转扣永久积分；
-    // 当用户在面板开启了 Croli 永久积分锁（或单账号设了 freeTrialOnly）时，发对话前做带短时缓存的实时核验，
-    // 一旦归零立即写回 SQLite（expiring=0）并切下一个还有今日免费额度的账号，绝不误扣永久积分且不罚健康分。
-    let activeCredential = credential
-    if (providerId === 'croli' && !isProviderFreeModel && hasCroliClerkJwt(activeCredential)) {
-      const permLocks = await pool.getPermanentLocks().catch(() => ({} as Record<string, boolean>))
-      const enforceFreeTrial =
-        permLocks['croli'] === true
-        || activeCredential.extras['freeTrialOnly'] === 'true'
-        || activeCredential.extras['freeTrialOnly'] === '1'
-      if (enforceFreeTrial) {
-        let probe: Awaited<ReturnType<typeof probeCroliFreeTrial>> | undefined
-        try {
-          probe = await probeCroliFreeTrial(activeCredential, request.signal)
-        } catch (probeErr) {
-          const msg = probeErr instanceof Error ? probeErr.message : String(probeErr)
-          const st = (probeErr as { httpStatus?: number })?.httpStatus ?? 0
-          if (isProviderAuthFailure('croli', st, msg) && provider.refresh !== undefined) {
-            try {
-              const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
-              await pool.putCredential(picked.uid, fresh, Date.now())
-              activeCredential = fresh
-              probe = await probeCroliFreeTrial(activeCredential, request.signal, { bypassCache: true })
-            } catch {
-              // 续期失败交由后续 chat 路径按既有鉴权策略处理
-            }
-          }
-        }
-        if (probe !== undefined) {
-          if (!probe.fromCache || !probe.allowed) {
-            const syncTask = pool.updateBalance(picked.uid, Date.now(), {
-              credits: probe.total,
-              expiring: probe.expiring,
-              earliestExpiry: probe.earliestExpiry,
-            }).catch(logPoolError('updateBalance'))
-            if (!probe.allowed) await syncTask
-            else if (ctx !== undefined) ctx.waitUntil(syncTask)
-          }
-          if (!probe.allowed) {
-            console.log(`[croli:free-trial-lock] uid=${picked.uid} 今日免费额度已用完（永久积分 ${probe.balance} 受保护），自动切下一个账号`)
-            lastError = {
-              status: 429,
-              message: 'Croli 账号今日免费试用额度已用完，永久积分已被「永久积分锁」保护；若需继续消耗永久积分请在面板关闭该锁。',
-            }
-            continue
-          }
-        }
-      }
-    }
+    const activeCredential = credential
 
     /**
      * 该账号实际生效的防封配置（全局 + 账号级覆盖）。
@@ -3279,19 +3430,24 @@ export async function handleProviderChat(input: {
       // 防封：按账号排队 + 抖动 —— **只对 workbuddy 生效**（见 throttle.ts）。
       await throttleUpstream(picked.uid, undefined, undefined, providerId,
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs })
+      const attemptBody =
+        providerId === 'workbuddy' && modelForAttempt !== model
+          ? { ...sendBody, model: modelForAttempt }
+          : sendBody
       try {
         upstream = await provider.chat(activeCredential, {
-          model, body: sendBody, signal: request.signal,
+          model: modelForAttempt, body: attemptBody, signal: request.signal,
+          sessionTrace: acctSafety.sessionTrace,
           conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
         })
       } finally {
         if (snapshotCredentialExtras(activeCredential) !== beforeChatExtras) {
-          await pool.putCredential(picked.uid, activeCredential, Date.now()).catch(logPoolError('putCredential'))
+          await syncCredentialExtras(pool, picked.uid, activeCredential, Date.now())
         }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
-      const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown }
+      const pe = error as { name?: string; httpStatus?: number; code?: unknown; retryable?: unknown; kind?: unknown }
       const peStatus = typeof pe?.httpStatus === 'number' ? pe.httpStatus : 0
 
       // ⚠️ **续期也要在 catch 分支里做**（实测踩到的架构不一致）。
@@ -3312,25 +3468,39 @@ export async function handleProviderChat(input: {
         { qps: acctSafety.rateLimitQps, jitterMs: acctSafety.rateJitterMs })
           const beforeRetryExtras = snapshotCredentialExtras(fresh)
           let retry: Response
+          const attemptBody =
+            providerId === 'workbuddy' && modelForAttempt !== model
+              ? { ...sendBody, model: modelForAttempt }
+              : sendBody
           try {
             retry = await provider.chat(fresh, {
-              model, body, signal: request.signal,
+              model: modelForAttempt, body: attemptBody, signal: request.signal,
+              sessionTrace: acctSafety.sessionTrace,
               conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
             })
           } finally {
             if (snapshotCredentialExtras(fresh) !== beforeRetryExtras) {
-              await pool.putCredential(picked.uid, fresh, Date.now()).catch(logPoolError('putCredential'))
+              await syncCredentialExtras(pool, picked.uid, fresh, Date.now())
             }
           }
           if (retry.ok && retry.body !== null) {
+            const peekedRetry = await peekStreamForError(retry.body)
+            if (peekedRetry.error !== undefined) {
+              const errMsg = peekedRetry.cleanJson ?? peekedRetry.rawText ?? peekedRetry.error
+              lastError = {
+                status: clientStatusFor(200, classify(200, errMsg).kind),
+                message: `${providerId} sse: ${errMsg.slice(0, 200)}`,
+              }
+              continue
+            }
             const startedAt2 = Date.now()
             return {
-              response: await streamResponse(retry.body, {
+              response: await streamResponse(peekedRetry.stream, {
                 // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
                 //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
                 clientGone: () => request.signal.aborted,
                 onFirstChunk: () => {
-                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, model).catch(logPoolError('noteSuccess'))
+                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
                   // ✅ **结算 blame**：这个号成功了 ⇒ 之前那些失败确实是那几个号的问题。
                   const settle = settleBlame(pool, blame, Date.now())
@@ -3368,7 +3538,7 @@ export async function handleProviderChat(input: {
                   settleSubkeyUsage(ctx, env, usage?.input ?? 0, usage?.output ?? 0, `${providerId}/${model}`)
                   // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
                   const settled = pool
-                    .noteSuccess(picked.uid, Date.now(), usage, model, credit)
+                    .noteSuccess(picked.uid, Date.now(), usage, modelForAttempt, credit)
                     .catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(settled)
                   else void settled
@@ -3409,9 +3579,14 @@ export async function handleProviderChat(input: {
         } catch (refreshError) {
           const refreshErrMsg = refreshError instanceof Error ? refreshError.message : String(refreshError)
           console.error(`[refresh] ${providerId} 续期失败：`, refreshErrMsg)
-          if (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshError)) {
+          if (isRefreshRevokedError(refreshError) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshError))) {
             await pool
-              .markNeedsRelogin(picked.uid, refreshErrMsg, Date.now())
+              .markNeedsRelogin(
+                picked.uid,
+                refreshErrMsg,
+                Date.now(),
+                isRefreshRevokedError(refreshError) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+              )
               .catch(logPoolError('markNeedsRelogin'))
           }
         }
@@ -3439,8 +3614,8 @@ export async function handleProviderChat(input: {
       // 修法：把 `ProviderError` 的原始 message 交给 `classify()`（它本来就是
       // 按文本解析业务码的），只有**确实解析不出业务码**时才退回传输层语义。
       if (
-        (providerId === 'croli' && pe?.code === 'croli_account_banned')
-        || (providerId === 'raccoon' && pe?.code === 'raccoon_risk_restricted')
+        (providerId === 'raccoon' && pe?.code === 'raccoon_risk_restricted')
+        || (providerId === 'lobsterai' && pe?.code === 'lobsterai_account_restricted')
       ) {
         await pool
           .applyFailure({
@@ -3451,16 +3626,24 @@ export async function handleProviderChat(input: {
           })
           .catch(logPoolError('applyFailure'))
         lastError = {
-          status: providerId === 'croli' ? 403 : 429,
+          status: 429,
           message,
-          kind: providerId === 'croli' ? 'account_banned' : 'risk_restricted',
+          kind: 'risk_restricted',
         }
         continue
       }
 
+      // 客户端在请求或 provider 退避期间主动取消：零误罚号，立即中止轮转
+      if (request.signal.aborted) {
+        lastError = { status: 499, message: '客户端已取消请求', kind: 'client_aborted' }
+        break
+      }
+
       const isProviderErr = error instanceof ProviderError || pe?.name === 'ProviderError'
       if (isProviderErr) {
-        const c = classify(peStatus, message)
+        const c = typeof pe?.kind === 'string' && pe.kind !== ''
+          ? { kind: pe.kind as ErrorKind, msg: message }
+          : classify(peStatus, message)
         // ⚠️ **解析不出业务码时保留 provider 的原文**（实测缺陷）。
         // `classify()` 在没有信封时只会给出 `upstream 403` / `unexpected status 0`
         // 这种合成文案 —— 直接用它会把 ProviderError 里真正的原因（例如
@@ -3587,7 +3770,7 @@ export async function handleProviderChat(input: {
                 uid: picked.uid,
                 kind: pPunishKind,
                 now: Date.now(),
-                ...(model !== '' ? { model } : {}),
+                ...(modelForAttempt !== '' ? { model: modelForAttempt } : {}),
                 ...(pcause !== undefined ? { modelCause: pcause } : {}),
                 ...(pResetAt !== undefined ? { resetAt: pResetAt } : {}),
                 reason: `${c.kind}: ${detail.slice(0, 180)}`,
@@ -3662,16 +3845,30 @@ export async function handleProviderChat(input: {
           await pool.putCredential(picked.uid, fresh, Date.now())
           // ⚠️ 重放请求（用新凭据）。这里直接用 continue 会重新选号，
           // 但我们要的是**同一个号**换新令牌重试 —— 故显式再发一次。
+          const attemptBody =
+            providerId === 'workbuddy' && modelForAttempt !== model
+              ? { ...sendBody, model: modelForAttempt }
+              : sendBody
           const retry = await provider.chat(fresh, {
-            model, body, signal: request.signal,
+            model: modelForAttempt, body: attemptBody, signal: request.signal,
+            sessionTrace: acctSafety.sessionTrace,
             conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
           })
           if (retry.ok && retry.body !== null) {
+            const peekedRetry = await peekStreamForError(retry.body)
+            if (peekedRetry.error !== undefined) {
+              const errMsg = peekedRetry.cleanJson ?? peekedRetry.rawText ?? peekedRetry.error
+              lastError = {
+                status: clientStatusFor(200, classify(200, errMsg).kind),
+                message: `${providerId} sse: ${errMsg.slice(0, 200)}`,
+              }
+              continue
+            }
             const startedAt2 = Date.now()
             return {
-              response: await streamResponse(retry.body, {
+              response: await streamResponse(peekedRetry.stream, {
                 onFirstChunk: () => {
-                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, model).catch(logPoolError('noteSuccess'))
+                  const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
                   // ✅ **结算 blame**（2026-10-21 审查补，M1 指出）：
                   // 这个号成功了 ⇒ 之前那些失败确实是那几个号的问题，现在才记账。
@@ -3719,7 +3916,7 @@ export async function handleProviderChat(input: {
                   settleSubkeyUsage(ctx, env, usage?.input ?? 0, usage?.output ?? 0, `${providerId}/${model}`)
                   // ⚠️ `credit` 一并扣减本地额度快照（见 buddy 路径的说明）。
                   const settled = pool
-                    .noteSuccess(picked.uid, Date.now(), usage, model, credit)
+                    .noteSuccess(picked.uid, Date.now(), usage, modelForAttempt, credit)
                     .catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(settled)
                   else void settled
@@ -3760,9 +3957,14 @@ export async function handleProviderChat(input: {
         } catch (error) {
           refreshFailure = error instanceof Error ? error.message : String(error)
           console.error(`[refresh] ${providerId} 续期失败：`, refreshFailure)
-          if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
+          if (isRefreshRevokedError(error) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(error))) {
             await pool
-              .markNeedsRelogin(picked.uid, refreshFailure, Date.now())
+              .markNeedsRelogin(
+                picked.uid,
+                refreshFailure,
+                Date.now(),
+                isRefreshRevokedError(error) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+              )
               .catch(logPoolError('markNeedsRelogin'))
           }
         }
@@ -3899,7 +4101,7 @@ export async function handleProviderChat(input: {
             uid: picked.uid,
             kind: failureKind,
             now: Date.now(),
-            ...(model !== '' ? { model } : {}),
+            ...(modelForAttempt !== '' ? { model: modelForAttempt } : {}),
             // ⚠️ 带上上游给的重置时刻（文案里的 `reset at … UTC+8`，
             // 或标准 `Retry-After` 头）：模型级冷却据此对齐上游墙钟，
             // 而不是我们自己猜 6 小时。
@@ -3952,7 +4154,7 @@ export async function handleProviderChat(input: {
             uid: picked.uid,
             kind: kind === 'rate_limited' ? refined.dimension : mapped.dimension === 'model' ? 'model' : mapped.dimension,
             now: Date.now(),
-            ...(model !== '' ? { model } : {}),
+            ...(modelForAttempt !== '' ? { model: modelForAttempt } : {}),
             ...(resolvedResetAt !== undefined ? { resetAt: resolvedResetAt } : {}),
             reason: `${providerId} sse: ${(msg || errText).slice(0, 160)}`,
             ...(cause !== undefined ? { modelCause: cause } : {}),
@@ -4001,7 +4203,7 @@ export async function handleProviderChat(input: {
           uid: picked.uid,
           kind: 'model',
           now: Date.now(),
-          ...(model !== '' ? { model } : {}),
+          ...(modelForAttempt !== '' ? { model: modelForAttempt } : {}),
           // ⚠️ 显式给 `resetAt`：不走「11102 无此模型」那条 6h 指数退避
           //（越墙不是「上游没有这个模型」，6h 惩罚过重）。
           resetAt: Date.now() + ZERO_OUTPUT_COOLDOWN_MS,
@@ -4080,7 +4282,7 @@ export async function handleProviderChat(input: {
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
         onFirstChunk: () => {
-          const t = pool.noteSuccess(picked.uid, Date.now(), undefined, model).catch(logPoolError('noteSuccess'))
+          const t = pool.noteSuccess(picked.uid, Date.now(), undefined, model, undefined, false).catch(logPoolError('noteSuccess'))
           if (ctx !== undefined) ctx.waitUntil(t)
           /**
            * ✅ **结算 blame**（2026-10-21 审查补，M1 指出）。
@@ -4188,40 +4390,48 @@ export async function handleProviderChat(input: {
   //    `splitModelName` 会再次路由回 workbuddy，形成自我循环。
   if (providerId === 'workbuddy' && failoverDepth === 0 && model !== '' && !pinBlocked) {
     try {
-      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
-      const now = Date.now()
-      const hasCnUsable = (await cnPool.listAccounts('cn', now)).some(
-        (a) => (a.provider ?? DEFAULT_PROVIDER) === DEFAULT_PROVIDER && healthyForModel(a, now, model),
-      )
-      if (hasCnUsable) {
-        console.log(`[failover] 国际版 workbuddy 全部不可用或已限流，自动无缝跨渠道容灾至国内版 ${DEFAULT_PROVIDER} (模型: ${model})`)
-        const fallbackBody =
-          rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-            ? { ...(rawBody as Record<string, unknown>), model }
-            : rawBody
-        const fallbackRequest = new Request(request.url, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          /**
-           * 🔴 **必须带 `signal`**（2026-10-21 审查发现，M1 指出）。
-           *
-           * 重建 Request 时漏掉 `signal` ⇒ 内层 `handleChatCompletions` 的
-           * `clientGone()`（`request.signal.aborted`）**恒为 false**
-           * ⇒ 用户点「停止」造成的 AbortError 会被当成**上游/账号失败**记账
-           * ⇒ 健康号被记 breaker，3 次即熔断 30 分钟。
-           *
-           * 这正是本项目反复踩的「客户端取消被记成账号失败」在**合成 Request 入口的回归**：
-           * 两条主路径已经用 `clientGone` 修好了，但这里重建 Request 把判据废掉了。
-           */
-          signal: request.signal,
-          body: JSON.stringify(fallbackBody),
-        })
-        // ⚠️ 容灾是**早退出口**（S11）：`handleChatCompletions` 有它**自己的**空
-        // `blame` 收件箱，本路径挂起的失败不会跟着过去 ⇒ 必须在这里显式丢弃。
-        // 否则它们静默消失：既不在国际版结算、也不打日志、更不会走到下面那段
-        // 循环尾的「丢弃」日志（那段在 `return` 之后，永远执行不到）。
-        discardBlame(blame, '已跨渠道容灾至国内版（blame 不移交）')
-        return await handleChatCompletions(fallbackRequest, env, 'cn', ctx, 1)
+      // ⚠️ 默认关闭（2026-12-24 事故后）：国际服限流时不再把流量自动压到国服，
+      // 否则 12 个 global 号的瞬时流量会击穿 4 个 CN 会话并触发上游集中吊销。
+      // 需要时可在 /admin/config/routing 显式打开 intlToCnFailover。
+      const cnPoolCheck = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const routing = await cnPoolCheck.getRoutingConfig()
+      if (routing.intlToCnFailover !== true) {
+        console.log('[failover] 国际版→国内版容灾已关闭（intlToCnFailover=false），直接向客户端报错')
+      } else {
+        const cnClosed = await isProviderClosedByUser(env, DEFAULT_PROVIDER)
+        if (!cnClosed) {
+          const cnModel = model.toLowerCase() === 'deepseek-v4.1-flash-sg' ? 'deepseek-v4.1-flash' : model
+          const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+          const cnDisabled = await cnPool.getDisabledModels(DEFAULT_PROVIDER).catch(() => [] as string[])
+          const now = Date.now()
+          const cnFree = isConfirmedZeroCostModel(
+            DEFAULT_PROVIDER,
+            cnModel,
+            undefined,
+            getConfirmedCatalogFreeModels(DEFAULT_PROVIDER),
+          )
+          const hasCnUsable = !cnDisabled.includes(cnModel) && (await cnPool.listAccounts('cn', now)).some(
+            (a) =>
+              (a.provider ?? DEFAULT_PROVIDER) === DEFAULT_PROVIDER &&
+              (cnFree ? healthyForFreeModel(a, now, cnModel) : healthyForModel(a, now, cnModel)),
+          )
+          if (hasCnUsable) {
+            console.log(`[failover] 国际版 workbuddy 全部不可用或已限流，自动无缝跨渠道容灾至国内版 ${DEFAULT_PROVIDER} (模型: ${cnModel})`)
+            const fallbackBody =
+              rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+                ? { ...(rawBody as Record<string, unknown>), model: cnModel }
+                : rawBody
+            const fallbackRequest = new Request(request.url, {
+              method: 'POST',
+              // 仅保留最小必要请求头，避免将 host/cookie/content-encoding/x-flr-account 跨渠道透传
+              headers: { 'content-type': 'application/json' },
+              signal: request.signal,
+              body: JSON.stringify(fallbackBody),
+            })
+            discardBlame(blame, '已跨渠道容灾至国内版（blame 不移交）')
+            return await handleChatCompletions(fallbackRequest, env, 'cn', ctx, 1)
+          }
+        }
       }
     } catch (failoverError) {
       console.warn('[failover] 国际版->国内版容灾检查失败：', failoverError)
@@ -4242,7 +4452,7 @@ export async function handleProviderChat(input: {
     model: `${providerId}/${model}`,
     errorKind: lastError?.kind ?? 'provider_error',
     startedAt: requestStartedAt,
-  })
+  }, ctx)
   return {
     response: jsonError(
       lastError?.status ?? 503,
@@ -4407,18 +4617,16 @@ function isProviderAuthFailure(providerId: string, status: number, detail: strin
   if (providerId === 'codearts') {
     return isCodeArtsAuthFailure(status, detail)
   }
+  if (providerId === 'buddy' || providerId === 'workbuddy') {
+    // 排除 WAF 403、11140 账号风控限制与 11128 渠道指纹拦截，防止白白轮换 OAuth refreshToken 触发并发踩踏
+    if (status === 403) {
+      return classify(status, detail).kind === 'auth_error'
+    }
+  }
   if (providerId === 'qoder' || providerId === 'qodercn') {
     // 业务码 110/112（额度/套餐限制）与排队 10605 都不是鉴权失败：
     // 不能因为上游用 403 返回就触发一次无意义的 refresh（会白白轮换 refresh_token）。
     if (/'?code'?\s*:\s*"?(?:110|112)"?|"pricingUrl"\s*:|billing daily count exceeded/i.test(detail)) return false
-  }
-  if (providerId === 'croli') {
-    // Croli 设备签名门槛 / 3 台设备上限 / 账号封禁均返回 HTTP 403，属于设备或账号状态而非 JWT 过期，
-    // 绝不能误触发 Clerk 一次性 refresh_token 续期导致令牌白白消耗。
-    if (/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(detail)) {
-      return false
-    }
-    return status === 401 || /session_expired|unauthor|invalid[\W_]+(?:\w+[\W_]+){0,2}?token|token[\W_]+(?:\w+[\W_]+){0,2}?expir/i.test(detail)
   }
   return isAuthLikeFailure(status, detail)
 }
@@ -4426,24 +4634,7 @@ function isProviderAuthFailure(providerId: string, status: number, detail: strin
 export function isAuthLikeFailure(status: number, detail: string): boolean {
   // 状态码：401/403 是标准鉴权失败；400 也可能（CodeArts 就是这样）
   if (status === 401 || status === 403) return true
-  // ⚠️ 除了状态码，**内容**也要判（CodeArts 的 `APIG.0602` 走 HTTP 400）。
-  //
-  // ## 🔴 实测缺陷：`invalid.?token` 漏掉了 `invalid access token`
-  //
-  // 原判据是 `invalid.?token` —— `.?` 只允许**一个**字符，
-  // 而 minimax 的真实报错是 `invalid access token`（中间隔了 `access`，6 个字符）
-  // ⇒ **匹配失败** ⇒ 续期分支根本不进 ⇒ 表现为
-  // 「这个号用几分钟就 401，然后永远是 401」。
-  //
-  // 修法：改用 `invalid[\W_]+(?:\w+[\W_]+){0,2}?token` —— 允许中间夹最多两个词
-  //（覆盖 `invalid access token` / `invalid api key token` 这类），
-  // 同时**不放宽到任意长度**（`invalid.*token` 会误伤
-  // 「invalid model, but the token is fine」这类非鉴权错误）。
-  //
-  // ⚠️ 教训：用正则匹配**英文短语**时，`.` 与 `.?` 的跨度极易写窄，
-  // 而症状是「续期静默不触发」（不是报错）。故这里同时给
-  // 「状态码」与「关键字」两条独立通路，任一条命中即可。
-  return /auth_error|unauthor|forbidden|invalid[\W_]+(?:\w+[\W_]+){0,2}?token|token[\W_]+(?:\w+[\W_]+){0,2}?expir|expired|200003|APIG\.0602|42400/i.test(
+  return /auth_error|unauthor|forbidden|invalid[\W_]+(?:\w+[\W_]+){0,2}?token|token[\W_]+(?:\w+[\W_]+){0,2}?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|42400/i.test(
     detail,
   )
 }
@@ -4706,23 +4897,14 @@ async function nonStreamingResponse(
   }
 
   hooks.onFirstChunk()
-  const usage = completion.usage as
-    | { prompt_tokens?: number; completion_tokens?: number; credit?: number; points_consumed?: number }
-    | undefined
-  /**
-   * 本次消耗的积分。
-   *
-   * ⚠️ 非流式路径此前**完全不取值**（只传了 token），于是非流式请求的消耗
-   * 既不会扣本地快照，也不进用量统计 —— 面板上「今日消耗」会凭空少一半。
-   *
-   * 两个字段名都要认：`credit`（Buddy 小数）/ `points_consumed`（Loomy 整数）。
-   * 都没有 ⇒ `undefined`（**不编造 0**：0 表示免费，语义不同）。
-   */
+  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number; credit?: unknown } | undefined
+  const rawCredit = usage?.credit
+  const credit = typeof rawCredit === 'number' && Number.isFinite(rawCredit) ? rawCredit : undefined
   hooks.onFinish?.(
     usage === undefined
       ? undefined
       : { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 },
-    pickCostCredit(usage),
+    credit,
   )
   return new Response(JSON.stringify(completion), {
     status: 200,
@@ -4868,9 +5050,30 @@ async function handleAggregateChat(input: {
     }
   }
 
-  // 探测到期时刻并做临期优先排序。
+  // 探测到期时刻并做排序（支持免费优先与用户自定义候选优先级）。
+  let preferFree = true
+  let customOrder: string[] | undefined
+  if (env.ACCOUNT_POOL !== undefined) {
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const routingCfg = await cnPool.getRoutingConfig()
+      preferFree = routingCfg.aggregatePreferFree !== false
+      // aggregate/auto 为多模型并集，不套单键自定义顺序，仅应用免费优先
+      if (model !== AGGREGATE_AUTO && model !== '') {
+        const explicitPrio = routingCfg.aggregatePriority?.[model]
+        const customGroup = routingCfg.aggregateCustomGroups?.find((g) => g.key === model)
+        customOrder = explicitPrio ?? (customGroup && customGroup.models.length > 0 ? customGroup.models : undefined)
+      }
+    } catch {
+      // 读配置瞬时失败保持默认（免费优先 + 临期优先 + 新版 -1214 优先）
+    }
+  }
   const expiry = await probeExpiries(env, realm, routed, request.signal)
-  const rankedRaw = rankCandidates(routed, (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+  const rankedRaw = rankCandidates(
+    routed,
+    (c) => expiry.get(`${c.provider}\u0000${c.realId}`) ?? EXPIRY_UNUSABLE,
+    { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
+  )
 
   /**
    * 🔴 **全部「查不到」时不能直接 503**（线上稳定性修复）。
@@ -4882,17 +5085,17 @@ async function handleAggregateChat(input: {
   const ranked = rankedRaw.length > 0 ? rankedRaw : [...routed].sort((a, b) => a.price - b.price)
 
   if (ranked.length === 0) {
-    // ⚠️ 到这里只剩「真的没有候选」，与「查不到额度」是两件事，文案必须说准。
+    // ⚠️ 如实区分「查不到额度」与「没有候选」—— 用户的下一步动作不同。
     return {
       response: jsonError(
         503,
-        `聚合模型「${model}」当前没有任何可用候选渠道`
-          + '（可能凭据过期、账号全部冷却、或该模型在全部渠道都不可用）。请到面板检查账号状态。',
+        `聚合模型「${model}」的 ${candidates.length} 个候选渠道都查不到可用额度`
+          + '（可能是凭据过期、或该家不支持查余额）。请到面板检查账号状态。',
         'no_available_account',
       ),
     }
   }
-  if (rankedRaw.length === 0) {
+  if (rankedRaw.length === 0 && routed.length > 0) {
     console.warn(
       `[aggregate] ${model} 的 ${routed.length} 个候选都查不到到期时刻（余额探测失败或上游不返回），`
         + '已退回按价格序派发，避免无谓 503',
@@ -4989,11 +5192,11 @@ async function handleAggregateChat(input: {
  */
 const AGGREGATE_CATALOG_BUDGET_MS = 12_000
 
-async function loadAggregateCatalog(
+async function loadRawProviderCatalogs(
   env: Env,
   realm: string,
   options: { signal?: AbortSignal } = {},
-): Promise<ReturnType<typeof buildVirtualModels>> {
+): Promise<ProviderCatalog[]> {
   const catalogs: ProviderCatalog[] = []
   const startedAt = Date.now()
   const skipped: string[] = []
@@ -5029,7 +5232,29 @@ async function loadAggregateCatalog(
       `[aggregate] 目录预算 ${AGGREGATE_CATALOG_BUDGET_MS}ms 用尽或请求已取消，本次跳过：${skipped.join(', ')}`,
     )
   }
-  return buildVirtualModels(catalogs)
+  return catalogs
+}
+
+async function loadAggregateCatalog(
+  env: Env,
+  realm: string,
+  options: { signal?: AbortSignal } = {},
+): Promise<ReturnType<typeof buildVirtualModels>> {
+  const catalogs = await loadRawProviderCatalogs(env, realm, options)
+  const baseVirtuals = buildVirtualModels(catalogs)
+  let customGroups: CustomAggregateGroup[] = []
+  let hiddenGroups: string[] = []
+  if (env.ACCOUNT_POOL !== undefined) {
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const cfg = await cnPool.getRoutingConfig()
+      customGroups = cfg.aggregateCustomGroups ?? []
+      hiddenGroups = cfg.aggregateHiddenGroups ?? []
+    } catch {
+      // 忽略瞬时异常，回落内置目录
+    }
+  }
+  return applyCustomAggregateGroups(baseVirtuals, catalogs, { customGroups, hiddenGroups })
 }
 
 /**
@@ -5039,6 +5264,50 @@ async function loadAggregateCatalog(
  * 从聚合目录里消失。也**同样跳过用户已关闭的供应商** ——
  * 否则「我关了它」在聚合路径上失效。
  */
+/** 聚合目录短 TTL 进程内缓存与并发 singleflight 去重（避免聚合路径反复打爆上游或刷 401）。 */
+const AGG_CATALOG_TTL_MS = 60_000
+const AGG_CATALOG_MAX_ENTRIES = 128
+const aggregateCatalogCache = new Map<string, { models: import('../providers/types.js').ProviderModel[]; fetchedAt: number }>()
+const aggregateCatalogInflight = new Map<string, Promise<import('../providers/types.js').ProviderModel[]>>()
+
+function setAggregateCatalogEntry(key: string, models: import('../providers/types.js').ProviderModel[]): void {
+  const now = Date.now()
+  for (const [k, v] of aggregateCatalogCache) {
+    if (now - v.fetchedAt >= AGG_CATALOG_TTL_MS) aggregateCatalogCache.delete(k)
+  }
+  aggregateCatalogCache.delete(key)
+  if (aggregateCatalogCache.size >= AGG_CATALOG_MAX_ENTRIES) {
+    const oldest = aggregateCatalogCache.keys().next().value
+    if (oldest !== undefined) aggregateCatalogCache.delete(oldest)
+  }
+  aggregateCatalogCache.set(key, { models, fetchedAt: now })
+}
+
+function raceCatalogWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error('aborted'))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => reject(signal.reason ?? new Error('aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e)
+      },
+    )
+  })
+}
+
+/** 测试辅助：清空聚合目录缓存与并发去重表。 */
+export function resetAggregateCatalogCacheForTest(): void {
+  aggregateCatalogCache.clear()
+  aggregateCatalogInflight.clear()
+}
+
 async function listModelsForProvider(
   env: Env,
   realm: string,
@@ -5047,16 +5316,17 @@ async function listModelsForProvider(
 ): Promise<import('../providers/types.js').ProviderModel[]> {
   // ⚠️ 分片消歧：国际版在 global 分片，优先走其规范分片
   const targetRealm = providerId === 'workbuddy' ? 'global' : realm
+  const now = Date.now()
   let pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(targetRealm))
-  let accounts = await pool.listAccounts(targetRealm, Date.now())
-  let usable = accounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === providerId && !a.disabled)
+  let accounts = await pool.listAccounts(targetRealm, now)
+  let usable = accounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === providerId && !a.disabled && a.needsRelogin !== true)
 
   // 若目标分片未找到，自动回退探测另一个分片
   if (usable.length === 0) {
     const otherRealm = targetRealm === 'cn' ? 'global' : 'cn'
     const otherPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(otherRealm))
-    const otherAccounts = await otherPool.listAccounts(otherRealm, Date.now())
-    const otherUsable = otherAccounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === providerId && !a.disabled)
+    const otherAccounts = await otherPool.listAccounts(otherRealm, now)
+    const otherUsable = otherAccounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === providerId && !a.disabled && a.needsRelogin !== true)
     if (otherUsable.length > 0) {
       pool = otherPool
       usable = otherUsable
@@ -5071,27 +5341,80 @@ async function listModelsForProvider(
   // ⚠️ 用户关闭的家在聚合路径上也要跳过（关闭 = 彻底关掉）
   if (await isProviderClosedByUser(env, providerId)) return []
 
-  const account = usable[0] as (typeof usable)[number]
-  const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
-  if (credential === undefined) return []
+  const uidKey = usable.map((a) => a.uid).sort().join(',')
+  const baseKey = providerId === DEFAULT_PROVIDER ? `${env.UPSTREAM_CHAT_BASE ?? ''}|` : ''
+  const cacheKey = `${providerId}|${targetRealm}|${baseKey}${uidKey}`
+  const cached = aggregateCatalogCache.get(cacheKey)
+  if (cached !== undefined && now - cached.fetchedAt < AGG_CATALOG_TTL_MS) {
+    return cached.models
+  }
+  const existingInflight = aggregateCatalogInflight.get(cacheKey)
+  if (existingInflight !== undefined) return await raceCatalogWithSignal(existingInflight, outerSignal)
 
   const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-  // ⚠️ 单家 20s 上限 + **外层取消**：两者任一触发都要停（否则客户端走了我们还在等）
-  const timeoutSignal = AbortSignal.timeout(20_000)
-  const signal = outerSignal === undefined
-    ? timeoutSignal
-    : (typeof AbortSignal.any === 'function'
-        ? AbortSignal.any([timeoutSignal, outerSignal])
-        : timeoutSignal)
+  // 共享任务使用独立超时，避免 Caller 1 断开连带中止健康的 Caller 2
+  const signal = AbortSignal.timeout(20_000)
+
+  // 健康号优先，逐个候选尝试（首个号 401/429 不再拖垮整家目录）。
+  const ordered = [
+    ...usable.filter((a) => healthy(a, now)),
+    ...usable.filter((a) => !healthy(a, now)),
+  ]
+
+  const run = (async (): Promise<import('../providers/types.js').ProviderModel[]> => {
+    let lastError: unknown
+    for (const account of ordered) {
+      let credential: ProviderCredential | undefined
+      try {
+        credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+      } catch (error) {
+        lastError = error
+        continue
+      }
+      if (credential === undefined) continue
+      try {
+        const models = await bound.listModels(credential, signal)
+        setAggregateCatalogEntry(cacheKey, models)
+        return models
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error)
+        const peStatus = typeof (error as { httpStatus?: unknown })?.httpStatus === 'number'
+          ? (error as { httpStatus: number }).httpStatus
+          : 0
+        if (isProviderAuthFailure(providerId, peStatus, msg) && bound.refresh !== undefined && credential.refreshToken !== '') {
+          try {
+            const fresh = await bound.refresh(credential, AbortSignal.timeout(30_000))
+            await pool.putCredential(account.uid, fresh, Date.now())
+            const models = await bound.listModels(fresh, signal)
+            setAggregateCatalogEntry(cacheKey, models)
+            return models
+          } catch (refreshErr) {
+            if (isRefreshRevokedError(refreshErr) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr))) {
+              const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+              await pool.markNeedsRelogin(
+                account.uid,
+                reason,
+                Date.now(),
+                isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+              ).catch(() => false)
+            }
+            lastError = refreshErr
+            continue
+          }
+        }
+        lastError = error
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error(String(lastError ?? '模型目录拉取失败'))
+  })()
+
+  aggregateCatalogInflight.set(cacheKey, run)
   try {
-    return await bound.listModels(credential, signal)
-  } catch (error) {
-    // ⚠️ 目录拉取失败时**不在这里续期**：续期需要 `putCredential` 回写，
-    // 而那套逻辑在 `index.ts` 的 `withRefreshRetry` 里（私有的）。
-    // 这里**如实抛出**，由 `loadAggregateCatalog` 逐家兜错跳过 ——
-    // 一个令牌过期的家不该让整个聚合目录消失，但也不该在这里假装成功。
-    //（正常路径上令牌由 cron 的主动续期与网关的 401 兜底维护，很少走到这里。）
-    throw error
+    return await raceCatalogWithSignal(run, outerSignal)
+  } finally {
+    if (aggregateCatalogInflight.get(cacheKey) === run) {
+      aggregateCatalogInflight.delete(cacheKey)
+    }
   }
 }
 
@@ -5186,8 +5509,10 @@ async function probeExpiries(
   for (const c of candidates) {
     const key = `${c.provider}\u0000${c.realId}`
     if (seenProviders.has(c.provider)) {
-      // 同一家已探过：复用那家的结果（按 provider 记一份）
-      out.set(key, out.get(`${c.provider}\u0000*`) ?? EXPIRY_UNUSABLE)
+      // 同一家已探过：复用那家的结果（若该候选为免费且已有可用账号但余额为 0，仍视作长期可用）
+      const prev = out.get(`${c.provider}\u0000*`) ?? EXPIRY_UNUSABLE
+      const hasAcct = out.get(`${c.provider}\u0000#hasAcct`) === 1
+      out.set(key, prev === EXPIRY_UNUSABLE && c.isFree === true && hasAcct ? EXPIRY_NEVER : prev)
       continue
     }
     seenProviders.add(c.provider)
@@ -5218,21 +5543,37 @@ async function probeExpiries(
     }
 
     let expiry = EXPIRY_UNUSABLE
+    let hasUsableAccount = false
     try {
-      const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      const accounts = await pool.listAccounts(realm, Date.now())
-      const account = accounts.find((a) => (a.provider ?? DEFAULT_PROVIDER) === c.provider && !a.disabled)
-      if (account === undefined) {
+      // 分片消歧：workbuddy 规范分片在 global；其余先查请求 realm 再回退另一分片
+      const primaryRealm = c.provider === 'workbuddy' ? 'global' : realm
+      const otherRealm = primaryRealm === 'cn' ? 'global' : 'cn'
+      const nowProbe = Date.now()
+      let pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(primaryRealm))
+      let accounts = await pool.listAccounts(primaryRealm, nowProbe)
+      let matching = accounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === c.provider && !a.disabled && a.needsRelogin !== true)
+      if (matching.length === 0) {
+        const altPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(otherRealm))
+        const altAccounts = await altPool.listAccounts(otherRealm, nowProbe)
+        const altMatching = altAccounts.filter((a) => (a.provider ?? DEFAULT_PROVIDER) === c.provider && !a.disabled && a.needsRelogin !== true)
+        if (altMatching.length > 0) {
+          pool = altPool
+          accounts = altAccounts
+          matching = altMatching
+        }
+      }
+      // 健康号优先
+      matching = [
+        ...matching.filter((a) => healthy(a, nowProbe)),
+        ...matching.filter((a) => !healthy(a, nowProbe)),
+      ]
+      if (matching.length === 0) {
         out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
         out.set(key, EXPIRY_UNUSABLE)
         continue
       }
-      const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
-      if (credential === undefined) {
-        out.set(`${c.provider}\u0000*`, EXPIRY_UNUSABLE)
-        out.set(key, EXPIRY_UNUSABLE)
-        continue
-      }
+      hasUsableAccount = true
+      out.set(`${c.provider}\u0000#hasAcct`, 1)
       const bound = c.provider === DEFAULT_PROVIDER ? bindBuddy(env) : provider
       const balanceFn = bound.balance
       if (balanceFn === undefined) {
@@ -5240,22 +5581,41 @@ async function probeExpiries(
         out.set(key, EXPIRY_UNUSABLE)
         continue
       }
-      const beforeBalExtras = snapshotCredentialExtras(credential)
-      let balance: Awaited<ReturnType<typeof balanceFn>>
-      try {
-        balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
-      } finally {
-        if (snapshotCredentialExtras(credential) !== beforeBalExtras) {
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+      let probed = false
+      for (const account of matching) {
+        let credential: ProviderCredential | undefined
+        try {
+          credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+        } catch {
+          continue
+        }
+        if (credential === undefined) continue
+        try {
+          const beforeBalExtras = snapshotCredentialExtras(credential)
+          let balance: Awaited<ReturnType<typeof balanceFn>>
+          try {
+            balance = await balanceFn.call(bound, credential, AbortSignal.any([signal, AbortSignal.timeout(15_000)]))
+          } finally {
+            if (snapshotCredentialExtras(credential) !== beforeBalExtras) {
+              await syncCredentialExtras(pool, account.uid, credential, Date.now())
+            }
+          }
+          // ⚠️ `earliestExpiry` 是**绝对 epoch ms**；`0` = 未知（不是「已过期」）。
+          // 未知 ⇒ 用「长期」还是「查不到」？本项目取**查不到**（保守）：
+          // 我们没能确定它的临期情况，就不该假装它长期有效而去优先烧别家。
+          // earliestExpiry > 0 按实际到期排序；无明确到期时间但有可用余额时视为 EXPIRY_NEVER（长期可用），
+          // 避免 Loomy 等永久积分池被误判为「查不到」而遭聚合路由无条件剔除。
+          expiry = balance.earliestExpiry > 0
+            ? balance.earliestExpiry
+            : (balance.total > 0 ? EXPIRY_NEVER : EXPIRY_UNUSABLE)
+          probed = true
+          break
+        } catch {
+          if (signal.aborted) throw new Error('aborted')
+          // 该号失败，试下一个
         }
       }
-      // ⚠️ `earliestExpiry` 是**绝对 epoch ms**；`0` = 未知（不是「已过期」）。
-      // 未知 ⇒ 用「长期」还是「查不到」？本项目取**查不到**（保守）：
-      // 我们没能确定它的临期情况，就不该假装它长期有效而去优先烧别家。
-      expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
-      // 只缓存**探测成功**的结果：失败（catch）不缓存，否则一次抖动会把
-      // 「查不到」钉住 60 秒，正好放大我们要避免的那类 503。
-      rememberExpiry(cacheKey, expiry, now)
+      if (!probed) expiry = EXPIRY_UNUSABLE
     } catch (error) {
       // ⚠️ 客户端取消必须原样抛出（本项目既有纪律），不能吞成「查不到」
       if (signal.aborted) throw error
@@ -5265,10 +5625,236 @@ async function probeExpiries(
         error instanceof Error ? error.message : String(error),
       )
     }
+    // 只缓存**探测成功**的结果：失败（catch）不缓存，否则一次抖动会把
+    // 「查不到」钉住 60 秒，正好放大我们要避免的那类 503。
+    if (expiry !== EXPIRY_UNUSABLE) rememberExpiry(cacheKey, expiry, Date.now())
     out.set(`${c.provider}\u0000*`, expiry)
-    out.set(key, expiry)
+    // 免费模型只要存在可用账号，即使余额为 0 或查不到余额也不剔除
+    out.set(key, expiry === EXPIRY_UNUSABLE && c.isFree === true && hasUsableAccount ? EXPIRY_NEVER : expiry)
   }
   return out
+}
+
+/** 面板「聚合路由管理」接口返回的单个模型总览。 */
+export interface AggregateOverviewModel {
+  key: string
+  name: string
+  isBuiltin: boolean
+  isCustomized: boolean
+  candidates: Array<{
+    provider: string
+    realId: string
+    realName: string
+    isFree: boolean
+    price: number
+    supportsImage: boolean
+    disabled: boolean
+    online: boolean
+  }>
+}
+
+/** 面板「添加渠道模型」选择器可用的单个上游模型条目。 */
+export interface AggregateAvailableModel {
+  provider: string
+  realId: string
+  realName: string
+  isFree: boolean
+  price: number
+  disabled: boolean
+}
+
+/**
+ * 加载聚合分组全量明细（含自定义空分组、隐藏分组、可用模型池与停用状态）。
+ */
+export async function loadAggregateOverview(
+  env: Env,
+  realm: string,
+  signal?: AbortSignal,
+): Promise<{
+  preferFree: boolean
+  priority: Record<string, string[]>
+  customGroups: CustomAggregateGroup[]
+  hiddenGroups: string[]
+  builtinKeys: string[]
+  models: AggregateOverviewModel[]
+  availableModels: AggregateAvailableModel[]
+}> {
+  let preferFree = true
+  let priority: Record<string, string[]> = {}
+  let customGroups: CustomAggregateGroup[] = []
+  let hiddenGroups: string[] = []
+  if (env.ACCOUNT_POOL !== undefined) {
+    try {
+      const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+      const cfg = await cnPool.getRoutingConfig()
+      preferFree = cfg.aggregatePreferFree !== false
+      priority = cfg.aggregatePriority ?? {}
+      customGroups = cfg.aggregateCustomGroups ?? []
+      hiddenGroups = cfg.aggregateHiddenGroups ?? []
+    } catch {
+      // 回落默认配置
+    }
+  }
+
+  const catalogs = await loadRawProviderCatalogs(env, realm, signal !== undefined ? { signal } : {})
+  const baseVirtuals = buildVirtualModels(catalogs)
+  const builtinKeySet = new Set(baseVirtuals.map((v) => v.key))
+  const hiddenSet = new Set(hiddenGroups.map((k) => k.toLowerCase()))
+  const customMap = new Map(customGroups.map((g) => [g.key.toLowerCase(), g]))
+
+  const allProviders = new Set<string>()
+  const onlineMeta = new Map<string, { provider: string; realId: string; realName: string; isFree: boolean; price: number; supportsImage: boolean }>()
+  for (const cat of catalogs) {
+    allProviders.add(cat.provider)
+    for (const m of cat.models) {
+      if (typeof m.id !== 'string' || m.id.trim().length === 0) continue
+      const realName = typeof m.name === 'string' && m.name.length > 0 ? m.name : m.id
+      const hasFinite = typeof m.priceFactor === 'number' && Number.isFinite(m.priceFactor) && m.priceFactor >= 0
+      const isFree = m.isFree === true || m.priceFactor === 0
+      const price = isFree ? 0 : (hasFinite ? (m.priceFactor as number) : -1)
+      onlineMeta.set(`${cat.provider}/${m.id}`.toLowerCase(), {
+        provider: cat.provider,
+        realId: m.id,
+        realName,
+        isFree,
+        price,
+        supportsImage: m.supportsImage === true,
+      })
+    }
+  }
+  for (const g of customGroups) {
+    for (const item of g.models) {
+      const slash = item.indexOf('/')
+      if (slash > 0) allProviders.add(item.slice(0, slash).trim())
+    }
+  }
+
+  const disabledByProvider = new Map<string, Set<string>>()
+  if (env.ACCOUNT_POOL !== undefined) {
+    for (const providerId of allProviders) {
+      const set = new Set<string>()
+      for (const r of ['cn', 'global']) {
+        try {
+          const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(r))
+          for (const id of await pool.getDisabledModels(providerId)) set.add(id.toLowerCase())
+        } catch {
+          // 忽略瞬时读取异常
+        }
+      }
+      disabledByProvider.set(providerId, set)
+    }
+  }
+
+  const isDisabled = (provider: string, realId: string) =>
+    disabledByProvider.get(provider)?.has(realId.toLowerCase()) ?? false
+
+  const models: AggregateOverviewModel[] = []
+  const emittedKeys = new Set<string>()
+
+  // 1. 内置可见分组（若被 customGroups 覆盖，以自定义成员和名称为准）
+  for (const v of baseVirtuals) {
+    if (hiddenSet.has(v.key.toLowerCase())) continue
+    emittedKeys.add(v.key.toLowerCase())
+    const override = customMap.get(v.key.toLowerCase())
+    if (override !== undefined) {
+      const rawCandidates = override.models.map((item) => {
+        const slash = item.indexOf('/')
+        const provider = item.slice(0, slash).trim()
+        const realId = item.slice(slash + 1).trim()
+        const meta = onlineMeta.get(`${provider}/${realId}`.toLowerCase())
+        return {
+          provider,
+          realId,
+          realName: meta?.realName ?? realId,
+          isFree: meta?.isFree ?? false,
+          price: meta?.price ?? -1,
+          supportsImage: meta?.supportsImage ?? false,
+          disabled: isDisabled(provider, realId),
+          online: meta !== undefined,
+        }
+      })
+      models.push({
+        key: v.key,
+        name: override.name || v.name,
+        isBuiltin: true,
+        isCustomized: true,
+        candidates: rawCandidates,
+      })
+    } else {
+      const customOrder = priority[v.key]
+      const sorted = rankCandidates(
+        v.candidates,
+        () => EXPIRY_NEVER,
+        { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
+      )
+      models.push({
+        key: v.key,
+        name: v.name,
+        isBuiltin: true,
+        isCustomized: false,
+        candidates: sorted.map((c) => ({
+          provider: c.provider,
+          realId: c.realId,
+          realName: c.realName,
+          isFree: c.isFree === true || c.price === 0,
+          price: Number.isFinite(c.price) ? c.price : -1,
+          supportsImage: c.supportsImage,
+          disabled: isDisabled(c.provider, c.realId),
+          online: true,
+        })),
+      })
+    }
+  }
+
+  // 2. 用户新建的自定义分组（含暂未添加模型的空分组）
+  for (const g of customGroups) {
+    const lk = g.key.toLowerCase()
+    if (emittedKeys.has(lk) || hiddenSet.has(lk)) continue
+    emittedKeys.add(lk)
+    models.push({
+      key: g.key,
+      name: g.name || g.key,
+      isBuiltin: builtinKeySet.has(g.key),
+      isCustomized: true,
+      candidates: g.models.map((item) => {
+        const slash = item.indexOf('/')
+        const provider = item.slice(0, slash).trim()
+        const realId = item.slice(slash + 1).trim()
+        const meta = onlineMeta.get(`${provider}/${realId}`.toLowerCase())
+        return {
+          provider,
+          realId,
+          realName: meta?.realName ?? realId,
+          isFree: meta?.isFree ?? false,
+          price: meta?.price ?? -1,
+          supportsImage: meta?.supportsImage ?? false,
+          disabled: isDisabled(provider, realId),
+          online: meta !== undefined,
+        }
+      }),
+    })
+  }
+
+  const availableModels: AggregateAvailableModel[] = [...onlineMeta.values()]
+    .map((m) => ({
+      provider: m.provider,
+      realId: m.realId,
+      realName: m.realName,
+      isFree: m.isFree,
+      price: m.price,
+      disabled: isDisabled(m.provider, m.realId),
+    }))
+    .sort((a, b) => (a.provider !== b.provider ? a.provider.localeCompare(b.provider) : a.realId.localeCompare(b.realId)))
+
+  return {
+    preferFree,
+    priority,
+    customGroups,
+    hiddenGroups,
+    builtinKeys: [...builtinKeySet],
+    models,
+    availableModels,
+  }
 }
 
 /**

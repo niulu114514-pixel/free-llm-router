@@ -28,11 +28,15 @@ import sys, os
 ROOT = sys.argv[1] if len(sys.argv) > 1 else '/tmp/build/n9'
 fails = []
 
-def apply(path, old, new, expect=1, label=''):
+def apply(path, old, new, expect=1, label='', optional=False):
     p = os.path.join(ROOT, path)
     s = open(p, encoding='utf-8').read()
     n = s.count(old)
     if n != expect:
+        # 上游某版本内置了这项能力后，旧锚点会自然消失：标记 optional 的项按 SKIP 处理
+        if optional and n == 0:
+            print(f'SKIP {label:26s} {path}（上游已内置）')
+            return
         fails.append(f'[{label}] {path}: 期望 {expect} 次，实际 {n}')
         return
     open(p, 'w', encoding='utf-8').write(s.replace(old, new))
@@ -63,7 +67,7 @@ apply('src/store/db.ts',
     )
   `)
   sql.exec(`CREATE INDEX IF NOT EXISTS idx_log_at ON request_logs(at DESC)`)
-}""", label='db 建表')
+}""", label='db 建表', optional=True)
 
 apply('src/store/db.ts',
 """  sql.exec(
@@ -135,7 +139,7 @@ apply('src/pool/AccountPoolDO.ts',
   insertLogRow,
   selectLogRows,
   countLogRows,
-} from '../store/db.js'""", label='DO 导入')
+} from '../store/db.js'""", label='DO 导入', optional=True)
 
 apply('src/pool/AccountPoolDO.ts',
 """  /** 写入 / 覆盖一个账号的完整状态。 */
@@ -237,7 +241,7 @@ apply('src/pool/AccountPoolDO.ts',
         error instanceof Error ? error.message : String(error),
       )
     }
-  }""", label='DO 日志方法')
+  }""", label='DO 日志方法', optional=True)
 
 apply('src/pool/AccountPoolDO.ts',
 """  private async saveApiKeys(records: ApiKeyRecord[]): Promise<void> {
@@ -412,20 +416,18 @@ apply('src/gateway/server.ts',
                     })""", expect=2, label='server 流式记录带 credit')
 
 apply('src/gateway/server.ts',
-"""  const ranked = rankCandidates(routed, (c) => expiry.get(`${c.provider}\\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+"""  const ranked = rankCandidates(
+    routed,
+    (c) => expiry.get(`${c.provider}\\u0000${c.realId}`) ?? EXPIRY_UNUSABLE,
+    { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
+  )
 
-  if (ranked.length === 0) {
-    // ⚠️ 如实区分「查不到额度」与「没有候选」—— 用户的下一步动作不同。
-    return {
-      response: jsonError(
-        503,
-        `聚合模型「${model}」的 ${candidates.length} 个候选渠道都查不到可用额度`
-          + '（可能是凭据过期、或该家不支持查余额）。请到面板检查账号状态。',
-        'no_available_account',
-      ),
-    }
-  }""",
-"""  const rankedRaw = rankCandidates(routed, (c) => expiry.get(`${c.provider}\\u0000${c.realId}`) ?? EXPIRY_UNUSABLE)
+  if (ranked.length === 0) {""",
+"""  const rankedRaw = rankCandidates(
+    routed,
+    (c) => expiry.get(`${c.provider}\\u0000${c.realId}`) ?? EXPIRY_UNUSABLE,
+    { preferFree, ...(customOrder !== undefined ? { customOrder } : {}) },
+  )
 
   /**
    * 🔴 **全部「查不到」时不能直接 503**（线上稳定性修复）。
@@ -436,23 +438,21 @@ apply('src/gateway/server.ts',
    */
   const ranked = rankedRaw.length > 0 ? rankedRaw : [...routed].sort((a, b) => a.price - b.price)
 
-  if (ranked.length === 0) {
-    // ⚠️ 到这里只剩「真的没有候选」，与「查不到额度」是两件事，文案必须说准。
-    return {
-      response: jsonError(
-        503,
-        `聚合模型「${model}」当前没有任何可用候选渠道`
-          + '（可能凭据过期、账号全部冷却、或该模型在全部渠道都不可用）。请到面板检查账号状态。',
-        'no_available_account',
-      ),
-    }
-  }
-  if (rankedRaw.length === 0) {
+  if (ranked.length === 0) {""", label='聚合退回价格序')
+
+apply('src/gateway/server.ts',
+"""  }
+
+  // 逐个候选试。**只在「还没输出内容就失败」时换下一个**。""",
+"""  }
+  if (rankedRaw.length === 0 && routed.length > 0) {
     console.warn(
       `[aggregate] ${model} 的 ${routed.length} 个候选都查不到到期时刻（余额探测失败或上游不返回），`
         + '已退回按价格序派发，避免无谓 503',
     )
-  }""", label='聚合退回价格序')
+  }
+
+  // 逐个候选试。**只在「还没输出内容就失败」时换下一个**。""", label='聚合退回告警')
 
 apply('src/gateway/server.ts',
 """/**
@@ -516,17 +516,19 @@ apply('src/gateway/server.ts',
     const provider = findProvider(c.provider)""", label='到期缓存读取')
 
 apply('src/gateway/server.ts',
-"""      expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE""",
-"""      expiry = balance.earliestExpiry > 0 ? balance.earliestExpiry : EXPIRY_UNUSABLE
-      // 只缓存**探测成功**的结果：失败（catch）不缓存，否则一次抖动会把
-      // 「查不到」钉住 60 秒，正好放大我们要避免的那类 503。
-      rememberExpiry(cacheKey, expiry, now)""", label='到期缓存写入')
+"""    out.set(`${c.provider}\\u0000*`, expiry)
+    // 免费模型只要存在可用账号，即使余额为 0 或查不到余额也不剔除""",
+"""    // 只缓存**探测成功**的结果：失败（catch）不缓存，否则一次抖动会把
+    // 「查不到」钉住 60 秒，正好放大我们要避免的那类 503。
+    if (expiry !== EXPIRY_UNUSABLE) rememberExpiry(cacheKey, expiry, Date.now())
+    out.set(`${c.provider}\\u0000*`, expiry)
+    // 免费模型只要存在可用账号，即使余额为 0 或查不到余额也不剔除""", label='到期缓存写入')
 
 apply('src/gateway/server.ts',
 """    onError: (message: string) => void
     onFinish?: (usage: { input: number; output: number } | undefined) => void""",
 """    onError: (message: string) => void
-    onFinish?: (usage: { input: number; output: number } | undefined, credit?: number) => void""", label='非流式 hooks 签名')
+    onFinish?: (usage: { input: number; output: number } | undefined, credit?: number) => void""", label='非流式 hooks 签名', optional=True)
 
 apply('src/gateway/server.ts',
 """  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number } | undefined
@@ -552,7 +554,7 @@ apply('src/gateway/server.ts',
       ? undefined
       : { input: usage.prompt_tokens ?? 0, output: usage.completion_tokens ?? 0 },
     pickCostCredit(usage),
-  )""", label='非流式取 credit')
+  )""", label='非流式取 credit', optional=True)
 
 apply('src/gateway/server.ts',
 """                  const parsed = JSON.parse(frame.data) as {
@@ -625,7 +627,7 @@ apply('src/index.ts',
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const [logs, total] = await Promise.all([pool.readLogs(limit, offset), pool.countLogs()])
     return json({ realm, logs, total, limit, offset })
-  }""", label='index 日志分页')
+  }""", label='index 日志分页', optional=True)
 
 print()
 if fails:

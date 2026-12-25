@@ -142,6 +142,7 @@ test('CN_UPSTREAM_PROXY 分流域名判定与代理 URL 脱敏', async () => {
   assert.equal(isCnUpstreamHost('www.workbuddy.cn'), true)
   assert.equal(isCnUpstreamHost('copilot.tencent.com'), true)
   assert.equal(isCnUpstreamHost('www.codebuddy.cn'), true)
+  assert.equal(isCnUpstreamHost('xiaohuanxiong.com'), true, '商汤小浣熊须走国内出口')
   assert.equal(isCnUpstreamHost('www.workbuddy.ai'), false, '国际版绝不走国内出口代理')
   assert.equal(isCnUpstreamHost('127.0.0.1'), false, '本机回环绝不走代理')
   assert.equal(redactProxyUrl('http://user:secret@127.0.0.1:18118'), 'http://user:***@127.0.0.1:18118')

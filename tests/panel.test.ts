@@ -136,7 +136,10 @@ test('🔴 入口 HTML 引用的每个 /panel/ 资源都必须真的嵌进了 ma
   const html = panelAsset('/panel/')?.body ?? ''
   const refs = [...html.matchAll(/(?:src|href)="(\/panel\/[^"]+)"/g)].map((m) => m[1])
   assert.ok(refs.length >= 3, `入口应至少引用主题脚本、主 JS 与 CSS（实际 ${refs.length} 个）`)
-  for (const r of refs) assert.ok(panelAsset(r), `入口引用的 ${r} 不在嵌入产物里 —— 重新跑 npm run build:web`)
+  for (const r of refs) {
+    const clean = r.split('?')[0] ?? r
+    assert.ok(panelAsset(clean), `入口引用的 ${r} 不在嵌入产物里 —— 重新跑 npm run build:web`)
+  }
   assert.ok(refs.some((r) => r.endsWith('.css')), '应引用样式表')
   assert.ok(refs.some((r) => /\/assets\/index-[\w-]+\.js$/.test(r)), '应引用主 bundle')
 })
@@ -377,9 +380,14 @@ test('⚠️ 模型目录必须逐个账号尝试，不能只取第一个（商�
     !/accounts\.find\(/.test(block),
     '⚠️ 不得用 `accounts.find()` 只取第一个账号 —— 坏号会拖垮整个目录请求',
   )
-  // 必须是收集候选 + 逐个尝试
+  // 必须是收集候选 + 委托 fetchProviderModelsWithFallback 逐个尝试
   assert.ok(/candidates\.push\(/.test(block), '应收集全部候选账号')
-  assert.ok(/for \(const cand of candidates\)/.test(block), '应逐个尝试候选账号')
+  assert.ok(/fetchProviderModelsWithFallback\(/.test(block), '应委托 fetchProviderModelsWithFallback 拉取模型目录')
+
+  const helperIdx = src.indexOf('async function fetchProviderModelsWithFallback(')
+  assert.ok(helperIdx > 0, '应能找到 fetchProviderModelsWithFallback helper')
+  const helperBlock = stripComments(src.slice(helperIdx, helperIdx + 4000))
+  assert.ok(/for \(const cand of ordered\)/.test(helperBlock), '应按健康优先顺序逐个尝试候选账号')
 })
 
 test('⚠️ 模型目录的候选筛选必须与 chat 的健康判据一致', () => {
@@ -401,8 +409,8 @@ test('⚠️ 模型目录的候选筛选必须与 chat 的健康判据一致', (
    * 所以断言改成「必须调用 `healthy(`」＋「不得再出现手抄的字段比较」。
    */
   assert.ok(
-    /healthy\(a, Date\.now\(\)\)/.test(block),
-    '候选筛选必须复用 `healthy(a, Date.now())`，不要手抄一份判据',
+    /healthy\(a, (?:Date\.now\(\)|now)\)/.test(block),
+    '候选筛选必须复用 `healthy(a, now)` / `healthy(a, Date.now())`，不要手抄一份判据',
   )
   assert.ok(
     !/a\.(until|breakerUntil|restrictedUntil|degradeUntil)\s*>/.test(block),
@@ -527,8 +535,9 @@ test('⚠️ /favicon.ico 必须显式处理（否则每次访问多一条 401�
   const src = readFileSync('src/index.ts', 'utf8')
   assert.ok(/path === '\/favicon\.ico'/.test(src), '应显式处理 /favicon.ico')
   const i = src.indexOf("path === '/favicon.ico'")
-  const block = src.slice(i, i + 200)
-  assert.ok(/204/.test(block), '应返回 204 No Content')
+  const block = src.slice(i, i + 700)
+  assert.ok(/panelAsset\('\/panel\/favicon\.svg'\)/.test(block), '应优先返回站点图标')
+  assert.ok(/204/.test(block), '图标缺失时应回落 204 No Content')
   // ⚠️ 必须在**鉴权之前**：否则又变回 401（这正是要修的东西）
   const authIdx = src.indexOf('if (!(await authorized(request, env)))')
   assert.ok(authIdx > 0 && i < authIdx, '⚠️ favicon 处理必须在鉴权之前')

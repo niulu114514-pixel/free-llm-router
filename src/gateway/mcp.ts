@@ -1,11 +1,12 @@
 /**
  * MCP（Model Context Protocol）端点 —— Streamable HTTP 的**纯 POST 形态**。
  *
- * ## 支持的工具（共 7 个，全部走 `media-router.ts` 多账号容灾、401 续期与任务归属台账）
+ * ## 支持的工具（共 8 个，全部走 `media-router.ts` 多账号容灾、401 续期与任务归属台账）
  *
  * - `web_search`：联网实时检索（含答案卡片多卡去重与相关性重排）
  * - `web_fetch`：网页正文抓取并转 Markdown（含反爬回退）
  * - `generate_image`：文生图（同步返回 COS 签名直链）
+ * - `edit_image`：图生图 / 图像编辑（同步返回 COS 签名直链）
  * - `generate_video`：文生视频 / 首尾帧图生视频（异步提交返回 `task_id`，可选 `wait=true`）
  * - `get_video_task`：按 `task_id` 回到原提交账号查视频进度与直链（终态幂等记账）
  * - `generate_3d`：混元 3D 模型生成（文生/图生/多视角，`OBJ`/`GLB`/`USDZ`/`FBX`/`STL`，自动签发临时云凭证）

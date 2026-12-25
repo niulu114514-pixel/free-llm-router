@@ -1186,12 +1186,15 @@ export function wrapContinuationStream(
                 }
                 const delta = isObject(c0.delta) ? c0.delta : undefined
                 if (delta !== undefined) {
-                  const rc = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
+                  const rc = typeof delta.reasoning_content === 'string' && delta.reasoning_content !== ''
+                    ? delta.reasoning_content
+                    : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
                   if (rc !== '') {
                     fullReasoning += rc
                     // 续写段在正文已开始后剥离思考分片，防止下游重开第二个 reasoning 块导致事件乱序
                     if (segmentIndex > 0 && fullText.length > 0) {
                       delete delta.reasoning_content
+                      delete delta.reasoning
                       rebuilt = true
                     } else {
                       deltaNonEmpty = true
@@ -1283,13 +1286,15 @@ export function wrapContinuationStream(
               if (done) break
               if (value === undefined) continue
               buffer += decoder.decode(value, { stream: true })
-              let nl = buffer.indexOf('\n')
+              // ⚠️ 用指针下标推进，整块 chunk 消费完只 slice 一次（避免 O(n²) 字符串复制）
+              let start = 0
+              let nl = buffer.indexOf('\n', start)
               while (nl >= 0) {
-                const line = buffer.slice(0, nl)
-                buffer = buffer.slice(nl + 1)
-                nl = buffer.indexOf('\n')
-                handleLine(line)
+                handleLine(buffer.slice(start, nl))
+                start = nl + 1
+                nl = buffer.indexOf('\n', start)
               }
+              if (start > 0) buffer = buffer.slice(start)
             }
             const rest = (buffer + decoder.decode()).trim()
             if (rest !== '') handleLine(rest)

@@ -965,7 +965,8 @@ export function padEmptyTextParts(messages: unknown[]): unknown[] {
 const REASONING_MIRROR_PREFIXES = ['kimi', 'glm', 'minimax', 'mimo', 'step', 'space-bunny'] as const
 
 export function mirrorReasoningContent(messages: unknown[], model: unknown): unknown[] {
-  const bare = bareModel(model)
+  // 剥离商汤小浣熊 sn- 前缀，使 raccoon/sn-kimi-* / sn-glm-* / sn-minimax-* 也能命中镜像
+  const bare = bareModel(model).replace(/^sn-/, '')
   if (bare === '' || !REASONING_MIRROR_PREFIXES.some((prefix) => bare.startsWith(prefix))) return messages
   let changed = false
   const out = messages.map((m) => {
@@ -1628,7 +1629,8 @@ const BILLING_PURE_LINE_RE =
 const BILLING_INLINE_PREFIX_RE =
   /x-anthropic-billing-(?:header|hdr)[ \t]*:[ \t]*(?:(?:cc_[a-z0-9_]+|cch)=[^\s;]*(?:[ \t]*;[ \t]*|[ \t]+|(?=\r?\n|$)))*/gi
 const BARE_BILLING_HDR_RE = /x-anthropic-billing-header/gi
-const CC_KV_RE = /\bcc_[a-z0-9_]+=[^\s;]*(?:[ \t]*;[ \t]*|[ \t]+)?/gi
+const CC_KV_RE = /\b(?:cc_[a-z0-9_]+=[^\s;]*|cch=[0-9a-f]*(?=[ \t]*;|\s|$))(?:[ \t]*;[ \t]*|[ \t]+)?/gi
+const CCH_PROBE_RE = /\bcch=[0-9a-f]*(?:[ \t]*;|\s|$)/i
 const GROK_XAI_RE = /You are(?:[^\n]{0,256}?)released by xAI/gi
 
 /**
@@ -1714,7 +1716,7 @@ const IDENTITY_REPLACEMENT = 'You are a helpful AI assistant.'
 function hasFingerprint(text: string, identity: boolean, officialCli = true): boolean {
   for (const f of FINGERPRINT_LITERALS) if (text.includes(f)) return true
   if (text.includes(FP_BARE)) return true
-  if (FINGERPRINT_CI.test(text)) return true
+  if (FINGERPRINT_CI.test(text) || CCH_PROBE_RE.test(text)) return true
   if (officialCli && (OFFICIAL_CLI_PROBE.test(text) || TRAECODE_PROBE.test(text))) return true
   return identity && IDENTITY_PROBE.test(text)
 }
@@ -1745,7 +1747,7 @@ export function scrubFingerprintText(
   // 先整行剥除纯计费元数据行（含多行 cc_*/cch= 续行），再对同行后跟长提示词的场景做精准前缀剥离
   out = out.replace(BILLING_PURE_LINE_RE, '')
   out = out.replace(BILLING_INLINE_PREFIX_RE, '')
-  if (out.includes('cc_')) {
+  if (/\bcc_[a-z0-9_]+=/i.test(out) || CCH_PROBE_RE.test(out)) {
     for (let prev = ''; prev !== out;) {
       prev = out
       out = out.replace(CC_KV_RE, '')

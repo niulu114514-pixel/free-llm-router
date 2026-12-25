@@ -1134,8 +1134,11 @@ function isPrivateIPv6(groups: readonly number[]): boolean {
     return isPrivateIPv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff])
   }
   if ((g0 & 0xffc0) === 0xfe80) return true // fe80::/10 link-local
+  if ((g0 & 0xffc0) === 0xfec0) return true // fec0::/10 deprecated site-local
   if ((g0 & 0xfe00) === 0xfc00) return true // fc00::/7 unique local
   if ((g0 & 0xff00) === 0xff00) return true // multicast
+  if (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) return true // 64:ff9b::/96 NAT64
+  if (g0 === 0x2002) return true // 2002::/16 6to4
   if (g0 === 0x2001 && g1 === 0x0db8) return true // documentation
   return false
 }
@@ -1192,6 +1195,9 @@ async function assertSafeFetchTarget(rawUrl: string): Promise<URL> {
         message: `DNS 解析失败：${hostname}`,
         detail: hostname,
       })
+    }
+    if (addresses.length === 0) {
+      throw blockedFetchError('目标域名未解析到有效公网地址，已拒绝抓取')
     }
     for (const address of addresses) {
       if (isPrivateOrReservedHost(address)) {

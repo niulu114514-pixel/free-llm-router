@@ -244,6 +244,14 @@ export interface AccountState {
   slowUntil?: number
   /** 最近一次签到成功的 UTC+8 日期（`YYYY-MM-DD`）。 */
   lastCheckinDay: string
+  /** 最近一次定时签到已探测且返回 `requiresManual`（需人工处理）的 UTC+8 日期（`YYYY-MM-DD`），防止同日重复探测刷屏。 */
+  lastManualCheckinDay?: string
+  /**
+   * 最近一次「国际版网页端活跃打卡」成功的 UTC+8 日期（`YYYY-MM-DD`）。
+   * ⚠️ 与 `lastCheckinDay`（每日签到）分开：两者是两个独立每日奖励，
+   * 共用同一字段会互相压制（签到成功导致活跃打卡被跳过，反之亦然）。
+   */
+  lastIntlChatDay?: string
   tokenUsage: TokenUsage
   modelCosts: Record<string, ModelCost>
 
@@ -521,6 +529,12 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
       : {}),
     ...(o.nonRenewable === true ? { nonRenewable: true } : {}),
     ...(o.refreshRevoked === true ? { refreshRevoked: true } : {}),
+    ...(typeof o.lastManualCheckinDay === 'string' && o.lastManualCheckinDay.trim() !== ''
+      ? { lastManualCheckinDay: o.lastManualCheckinDay.trim() }
+      : {}),
+    ...(typeof o.lastIntlChatDay === 'string' && o.lastIntlChatDay.trim() !== ''
+      ? { lastIntlChatDay: o.lastIntlChatDay.trim() }
+      : {}),
     ...(typeof o.lastAuthError === 'string' && o.lastAuthError.trim() !== ''
       ? { lastAuthError: o.lastAuthError.trim().slice(0, 500) }
       : {}),

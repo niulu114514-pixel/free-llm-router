@@ -23,8 +23,15 @@ export interface CheckinRow {
 
 export interface CheckinSummary {
   total: number
+  /** 当次新签到成功数（不含已签过与需手动处理）。 */
   ok: number
+  /** 今日已签过数。 */
+  alreadyDone: number
+  /** 需用户到官方客户端/网页手动处理数（requiresManual）。 */
+  manual: number
+  /** 不支持签到 / 已禁用等跳过数。 */
   skipped: number
+  /** 真实失败数。 */
   failed: number
   results: CheckinRow[]
 }
@@ -55,10 +62,16 @@ export interface DailyStarted {
   error?: string
 }
 
+export interface TaskStepSummary {
+  code: string
+  action: string
+  delayMs?: number
+}
+
 export interface RunState {
   uid: string
   plan?: string
-  queue: unknown[]
+  queue: TaskStepSummary[]
   done: { code: string; action: string; ok: boolean; detail: string }[]
   finished: boolean
   lastError: string
@@ -74,6 +87,36 @@ function useRefreshAfterTask() {
   }
 }
 
+/** 将一条签到返回归类为明确的前端展示态，确保 requiresManual 绝不被算作成功。 */
+export type CheckinRowStatus = 'ok' | 'already' | 'manual' | 'skipped' | 'failed'
+
+export function classifyCheckinRow(r: CheckinRow): CheckinRowStatus {
+  if (r.requiresManual === true) return 'manual'
+  if (r.ok) return r.alreadyDone ? 'already' : 'ok'
+  if (r.skipped) return 'skipped'
+  // 后端对已禁用账号返回 ok=false 且 detail='账号已禁用'（未带 skipped），归入跳过更符合直觉
+  if (r.detail === '账号已禁用') return 'skipped'
+  return 'failed'
+}
+
+/** 汇总一组签到结果（成功 / 已签过 / 需手动 / 跳过 / 失败）。 */
+export function summarizeCheckin(results: CheckinRow[]): CheckinSummary {
+  let ok = 0
+  let alreadyDone = 0
+  let manual = 0
+  let skipped = 0
+  let failed = 0
+  for (const row of results) {
+    const st = classifyCheckinRow(row)
+    if (st === 'ok') ok += 1
+    else if (st === 'already') alreadyDone += 1
+    else if (st === 'manual') manual += 1
+    else if (st === 'skipped') skipped += 1
+    else failed += 1
+  }
+  return { total: results.length, ok, alreadyDone, manual, skipped, failed, results }
+}
+
 /** 全部供应商一键签到 —— 两个分片都签（国际版账号在 global）。 */
 export function useCheckinAll() {
   const refresh = useRefreshAfterTask()
@@ -84,20 +127,57 @@ export function useCheckinAll() {
         const r = await api<{ results: Omit<CheckinRow, 'realm'>[] }>('/admin/checkin/all', { json: { realm }, timeoutMs: LONG })
         for (const row of r.results) results.push({ ...row, realm })
       }
-      return {
-        total: results.length,
-        ok: results.filter((r) => r.ok && !r.requiresManual).length,
-        skipped: results.filter((r) => r.requiresManual === true || (!r.ok && r.skipped)).length,
-        failed: results.filter((r) => !r.ok && !r.skipped).length,
-        results,
-      }
+      return summarizeCheckin(results)
     },
     onSuccess: (s) => {
       refresh()
-      if (s.total === 0) toast.info('没有可签到的账号')
-      else toast[s.failed ? 'warning' : 'success'](`签到完成：成功 ${s.ok} · 跳过 ${s.skipped} · 失败 ${s.failed}`)
+      if (s.total === 0) {
+        toast.info('没有可签到的账号')
+        return
+      }
+      const parts: string[] = []
+      if (s.ok > 0) parts.push(`新签 ${s.ok}`)
+      if (s.alreadyDone > 0) parts.push(`已签 ${s.alreadyDone}`)
+      if (s.manual > 0) parts.push(`需手动 ${s.manual}`)
+      if (s.skipped > 0) parts.push(`跳过 ${s.skipped}`)
+      if (s.failed > 0) parts.push(`失败 ${s.failed}`)
+      toast[s.failed > 0 || s.manual > 0 ? 'warning' : 'success'](`签到完成：${parts.join(' · ')}`)
     },
     onError: (e) => toast.error('签到失败', { description: e.message }),
+  })
+}
+
+/**
+ * 只重新检查单个供应商的签到状态（例如用户在官网手动完成滑块领取后点「刷新状态」）。
+ * 仍然两个分片都查，避免漏掉国际版分片。
+ */
+export function useCheckinProvider() {
+  const refresh = useRefreshAfterTask()
+  return useMutation<CheckinSummary, Error, string>({
+    mutationFn: async (provider) => {
+      const results: CheckinRow[] = []
+      for (const realm of REALMS) {
+        const r = await api<{ results: Omit<CheckinRow, 'realm'>[] }>('/admin/checkin/all', {
+          json: { realm, provider },
+          timeoutMs: LONG,
+        })
+        for (const row of r.results) results.push({ ...row, realm })
+      }
+      return summarizeCheckin(results)
+    },
+    onSuccess: (s, provider) => {
+      refresh()
+      if (s.total === 0) {
+        toast.info('没有可检查的账号')
+        return
+      }
+      if (s.ok > 0) toast.success(`已确认领取：新签 ${s.ok} 个账号`)
+      else if (s.alreadyDone > 0) toast.success('已确认今日领取完成')
+      else if (s.manual > 0) toast.warning(`${provider} 仍需到官网完成滑块领取`)
+      else if (s.failed > 0) toast.error('刷新状态失败', { description: s.results.find((r) => !r.ok && !r.skipped)?.detail })
+      else toast.info('状态已刷新')
+    },
+    onError: (e) => toast.error('刷新状态失败', { description: e.message }),
   })
 }
 
@@ -120,8 +200,8 @@ export function useDailyAll() {
       const ok = started.filter((s) => !s.error).length
       if (!started.length) toast.info('没有可执行的 Buddy 账号')
       else
-        toast.success(`已为 ${ok} 个账号入队`, {
-          description: '任务在后台逐步执行，可在下方「任务进度」查看。',
+        toast.success(`已为 ${ok} 个国内版 Buddy 账号入队`, {
+          description: '任务在后台异步执行，可在下方「Buddy 每日任务进度」实时查看。',
         })
     },
     onError: (e) => toast.error('入队失败', { description: e.message }),

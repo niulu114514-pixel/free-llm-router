@@ -189,6 +189,60 @@ export function isRaccoonRiskRestrictedError(status: number, text: string): bool
   return false
 }
 
+/** 识别商汤内容审核敏感词业务码（与状态码无关，属请求级拒绝，不换号不罚号）。 */
+export function isRaccoonContentBlockedError(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  for (const sig of [
+    'common_sensitive_words',
+    'sensitive_words_error',
+    'content has sensitive words',
+    'new_sensitive',
+    '100041',
+  ]) {
+    if (lower.includes(sig)) return true
+  }
+  if (lower.includes('1026')) {
+    for (const word of ['sensitive', 'audit', '审核', '敏感', '内容']) {
+      if (lower.includes(word)) return true
+    }
+  }
+  return false
+}
+
+/** 识别商汤余额/积分不足业务码（`14018` / `1000007`）。 */
+export function isRaccoonQuotaError(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  if (
+    lower.includes('14018')
+    || lower.includes('1000007')
+    || lower.includes('credits exhausted')
+    || lower.includes('point_exhausted')
+  ) {
+    return true
+  }
+  if (lower.includes('insufficient')) {
+    for (const word of ['point', 'credit', 'balance', 'quota', '余额', '积分', '额度']) {
+      if (lower.includes(word)) return true
+    }
+  }
+  return false
+}
+
+/** 识别商汤登录态失效业务码（`200009` / `authorization_verify_error` / `登录态已失效`）。 */
+export function isRaccoonSessionDeadError(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  for (const sig of [
+    '200009',
+    'authorization_verify_error',
+    '登录态已失效',
+    '凭证已失效',
+    '请重新登录',
+  ]) {
+    if (lower.includes(sig)) return true
+  }
+  return false
+}
+
 /** 一次性登录奖励的默认额度（服务端未在 popup 里给出时兜底）。 */
 export const RACCOON_LOGIN_REWARD_POINTS = 3000
 
@@ -244,6 +298,8 @@ export function raccoonChatHeaders(
   opts: { title?: string } = {},
 ): Record<string, string> {
   const base = raccoonHeaders(credential, { accept: 'application/json', title: opts.title })
+  // 对话 SDK 路径刻意剥离控制面的设备 ID，避免混带桌面管理端头族引发风控
+  delete base['X-Client-Device-ID']
   return {
     ...base,
     'User-Agent': RACCOON_CHAT_USER_AGENT,
@@ -378,8 +434,17 @@ export function shouldRefreshRaccoonCredential(
 
 // ── IAM 会话确认（解决 200901 iam_confirm_required） ────────────────
 
-/** 已确认过的 access_token 缓存（内存幂等，单测可用 reset 函数清空）。 */
+/** 已确认过的 access_token 缓存（内存幂等，上限 500 条 FIFO 淘汰，单测可用 reset 函数清空）。 */
+const MAX_IAM_CONFIRMED_TOKENS = 500
 const iamConfirmedTokens = new Set<string>()
+
+function rememberIamConfirmedToken(token: string): void {
+  if (iamConfirmedTokens.size >= MAX_IAM_CONFIRMED_TOKENS && !iamConfirmedTokens.has(token)) {
+    const oldest = iamConfirmedTokens.values().next().value
+    if (oldest !== undefined) iamConfirmedTokens.delete(oldest)
+  }
+  iamConfirmedTokens.add(token)
+}
 
 /** 单测辅助：清空 IAM 确认幂等缓存。 */
 export function resetRaccoonIamConfirmCacheForTest(): void {
@@ -445,7 +510,7 @@ export async function ensureRaccoonIamConfirm(
     const parsed: unknown = await response.json().catch(() => ({}))
     const envelope = parseEnvelope(parsed, response.status)
     if (response.ok && envelope.code === 0) {
-      iamConfirmedTokens.add(token)
+      rememberIamConfirmedToken(token)
       return { confirmed: true, requested: true }
     }
     return { confirmed: false, requested: true }
@@ -492,6 +557,7 @@ export function encryptRaccoonPhone(phone: string, iv?: Uint8Array): string {
 /** 业务响应信封。 */
 interface RaccoonEnvelope {
   code: number
+  httpStatus: number
   message: string
   details: string
   data: Record<string, unknown> | undefined
@@ -513,7 +579,7 @@ function parseEnvelope(payload: unknown, status: number): RaccoonEnvelope {
   const data = typeof record.data === 'object' && record.data !== null && !Array.isArray(record.data)
     ? record.data as Record<string, unknown>
     : undefined
-  return { code, message, details, data }
+  return { code, httpStatus: status, message, details, data }
 }
 
 /** 把信封里的错误拼成一条可读信息（服务端文案优先）。 */
@@ -585,8 +651,13 @@ async function raccoonRequestOk(
     }
   }
   if (envelope.code !== 0) {
+    const isAuthCode = envelope.code === 200003 || envelope.code === 200009
+    const inferredStatus = envelope.httpStatus !== 200
+      ? envelope.httpStatus
+      : (isAuthCode ? 401 : undefined)
     throw new ProviderError({
       provider: 'raccoon',
+      ...(inferredStatus !== undefined ? { httpStatus: inferredStatus } : {}),
       message: envelopeError(envelope, '业务请求失败', path),
       retryable: isRetryableCode(envelope.code),
     })
@@ -862,6 +933,16 @@ export function parseRaccoonCatalog(payload: unknown): RaccoonCatalogResult {
 
     const contextWindow = readPositiveInt(params.context_window ?? entry.context_window)
     const maxTokens = readPositiveInt(params.max_tokens)
+    const rawEfforts = Array.isArray(entry.reasoning_efforts)
+      ? entry.reasoning_efforts.filter((v): v is string => typeof v === 'string' && v.trim() !== '').map((v) => v.trim())
+      : []
+    const isThinking = isRaccoonThinkingModel(id) || tags.includes('thinking') || tags.includes('reasoning')
+    const reasoningEfforts = rawEfforts.length > 0
+      ? rawEfforts
+      : (isThinking ? ['low', 'medium', 'high'] : undefined)
+    const defaultEffortRaw = typeof entry.default_reasoning_effort === 'string' && entry.default_reasoning_effort.trim() !== ''
+      ? entry.default_reasoning_effort.trim()
+      : (isThinking ? 'high' : undefined)
 
     out.push({
       id,
@@ -875,6 +956,9 @@ export function parseRaccoonCatalog(payload: unknown): RaccoonCatalogResult {
       // 前者会随时间失效却仍被标成免费。
       isFree: effective === 0,
       ...(Number.isFinite(effective) && effective >= 0 ? { priceFactor: effective } : {}),
+      ...(reasoningEfforts === undefined ? {} : { reasoningEfforts }),
+      ...(defaultEffortRaw === undefined ? {} : { defaultEffort: defaultEffortRaw }),
+      ...(isThinking ? { canDisableThinking: true } : {}),
     })
   }
   return defaultModelRaw === undefined ? { models: out } : { models: out, defaultModel: defaultModelRaw }
@@ -1019,15 +1103,57 @@ export function prepareRaccoonBody(body: Record<string, unknown>, model: string)
     delete out.tool_choice
   }
 
-  const effort = typeof out.reasoning_effort === 'string' ? out.reasoning_effort : undefined
-  // 只认明确的「关闭」；未知值按开启处理 —— 宁可多思考，
-  // 不可静默关掉（用户看不到思考内容会以为模型坏了）。
-  if (effort !== undefined && out.extra_body === undefined) {
-    out.extra_body = { thinking: { type: effort === 'none' || effort === 'off' || effort === 'disabled' ? 'disabled' : 'enabled' } }
+  // 兼容 /v1/responses 输出的 max_completion_tokens → max_tokens
+  if (out.max_tokens === undefined && typeof out.max_completion_tokens === 'number' && Number.isFinite(out.max_completion_tokens)) {
+    out.max_tokens = out.max_completion_tokens
+    delete out.max_completion_tokens
   }
-  // ⚠️ 删掉 `reasoning_effort`：它被服务端接受但无效果，
-  // 留着只会让人误以为档位生效了（且多一个可能被未来 schema 收紧的字段）。
+  if (out.stream_options === undefined) {
+    out.stream_options = { include_usage: true }
+  }
+
+  // 统一解析 5 种思考入参：reasoning_effort / reasoningEffort / reasoning.effort / thinking.type / enable_thinking
+  const rawReasoningObj = typeof out.reasoning === 'object' && out.reasoning !== null && !Array.isArray(out.reasoning)
+    ? out.reasoning as Record<string, unknown>
+    : undefined
+  const rawTopThinking = typeof out.thinking === 'object' && out.thinking !== null && !Array.isArray(out.thinking)
+    ? out.thinking as Record<string, unknown>
+    : undefined
+  const effortRaw = typeof out.reasoning_effort === 'string'
+    ? out.reasoning_effort
+    : (typeof out.reasoningEffort === 'string'
+      ? out.reasoningEffort
+      : (typeof rawReasoningObj?.effort === 'string' ? rawReasoningObj.effort : undefined))
+  const effort = effortRaw?.trim().toLowerCase()
+  const topThinkingType = typeof rawTopThinking?.type === 'string' ? rawTopThinking.type.trim().toLowerCase() : undefined
+  const enableThinkingFlag = typeof out.enable_thinking === 'boolean' ? out.enable_thinking : undefined
+
+  let desiredThinkingType: 'enabled' | 'disabled' | 'adaptive' | undefined
+  if (effort !== undefined && effort !== '') {
+    desiredThinkingType = effort === 'none' || effort === 'off' || effort === 'disabled' ? 'disabled' : 'enabled'
+  } else if (topThinkingType === 'disabled' || topThinkingType === 'enabled' || topThinkingType === 'adaptive') {
+    desiredThinkingType = topThinkingType
+  } else if (enableThinkingFlag !== undefined) {
+    desiredThinkingType = enableThinkingFlag ? 'enabled' : 'disabled'
+  }
+
+  const existingExtraBody = typeof out.extra_body === 'object' && out.extra_body !== null && !Array.isArray(out.extra_body)
+    ? { ...(out.extra_body as Record<string, unknown>) }
+    : undefined
+  if (desiredThinkingType !== undefined) {
+    // 同步写顶层 thinking（现代 OpenAI/火山方舟兼容）与 extra_body.thinking（安全合并，不覆盖其他字段）
+    out.thinking = { type: desiredThinkingType }
+    if (existingExtraBody !== undefined) {
+      out.extra_body = { ...existingExtraBody, thinking: { type: desiredThinkingType } }
+    } else {
+      out.extra_body = { thinking: { type: desiredThinkingType } }
+    }
+  }
+  // 清理无效果或已被归一化的冗余思考字段
   delete out.reasoning_effort
+  delete out.reasoningEffort
+  delete out.reasoning
+  delete out.enable_thinking
 
   // 思考模型剥离 temperature：若未显式关闭思考，且处于思考开启态或命中思考模型名，删除 temperature
   const extraBody = typeof out.extra_body === 'object' && out.extra_body !== null && !Array.isArray(out.extra_body)
@@ -1035,12 +1161,30 @@ export function prepareRaccoonBody(body: Record<string, unknown>, model: string)
     : undefined
   const thinking = typeof extraBody?.thinking === 'object' && extraBody.thinking !== null && !Array.isArray(extraBody.thinking)
     ? extraBody.thinking as Record<string, unknown>
-    : undefined
+    : (typeof out.thinking === 'object' && out.thinking !== null && !Array.isArray(out.thinking)
+      ? out.thinking as Record<string, unknown>
+      : undefined)
   const thinkingType = typeof thinking?.type === 'string' ? thinking.type.toLowerCase() : undefined
   const thinkingDisabled = thinkingType === 'disabled'
   const thinkingExplicitlyEnabled = thinkingType === 'enabled' || thinkingType === 'adaptive'
   if (!thinkingDisabled && (thinkingExplicitlyEnabled || isRaccoonThinkingModel(model))) {
     delete out.temperature
+  }
+
+  // 对齐官方 Kimi-K3 采样参数约束：仅当调用方显式传入有限数字时预修正，未传绝不注入
+  if (/kimi[-_]k3/i.test(model)) {
+    const constraints: ReadonlyArray<readonly [string, number]> = [
+      ['top_p', 0.95],
+      ['presence_penalty', 0],
+      ['frequency_penalty', 0],
+    ]
+    for (const [key, want] of constraints) {
+      if (!(key in out)) continue
+      const val = out[key]
+      if (typeof val === 'number' && Number.isFinite(val) && val !== want) {
+        out[key] = want
+      }
+    }
   }
 
   return JSON.stringify(out)
@@ -1085,8 +1229,11 @@ function cleanupToolPairing(messages: unknown[]): unknown[] {
       })
       if (kept.length !== msg.tool_calls.length) {
         changed = true
-        if (kept.length === 0) delete msg.tool_calls
-        else msg.tool_calls = kept
+        const copy = { ...msg }
+        if (kept.length === 0) delete copy.tool_calls
+        else copy.tool_calls = kept
+        out.push(copy)
+        continue
       }
     }
     out.push(msg)
@@ -1179,12 +1326,105 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
       })
     }
 
+    // ④ 内容审核业务码（如 100041 / 1026 敏感词）：属请求级拒绝，不换号不罚号，标 bad_request 避免客户端对 502 自动重试
+    if (isRaccoonContentBlockedError(text)) {
+      throw new ProviderError({
+        provider: 'raccoon',
+        kind: 'bad_request',
+        httpStatus: 400,
+        retryable: false,
+        message: `Raccoon 内容安全拦截（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
+      })
+    }
+
+    // ⑤ 登录态失效业务码（200009）：归类 401 以便网关尝试续期/切号
+    if (isRaccoonSessionDeadError(text)) {
+      throw new ProviderError({
+        provider: 'raccoon',
+        httpStatus: 401,
+        retryable: true,
+        message: `Raccoon 登录态失效（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
+      })
+    }
+
+    // ⑥ 余额/积分不足业务码（1000007 / 14018）：归类 402 以便网关切号
+    if (isRaccoonQuotaError(text)) {
+      throw new ProviderError({
+        provider: 'raccoon',
+        httpStatus: 402,
+        retryable: true,
+        message: `Raccoon 余额不足（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
+      })
+    }
+
     throw new ProviderError({
       provider: 'raccoon',
       httpStatus: response.status,
       message: `Raccoon 对话失败（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
       retryable: response.status === 429 || response.status === 402,
     })
+  }
+
+  // 兼容 HTTP 200 + application/json 包裹的非 0 业务码（如 200901 / 200109 / 100041 / 200009 / 1000007）
+  const respContentType = (response.headers.get('content-type') ?? '').toLowerCase()
+  if (respContentType.includes('application/json')) {
+    const text = await response.clone().text().catch(() => '')
+    let bizCode: number | undefined
+    try {
+      const obj = JSON.parse(text) as Record<string, unknown>
+      if (typeof obj?.code === 'number') bizCode = obj.code
+    } catch {
+      // 非 JSON 或截断，交由网关处理
+    }
+    if (bizCode !== undefined && bizCode !== 0) {
+      if (isIamConfirmRequiredError(bizCode, text)) {
+        const confirmed = await ensureRaccoonIamConfirm(credential, request.signal, { force: true })
+        if (confirmed.confirmed) {
+          await response.body?.cancel().catch(() => {})
+          return await sendOnce(prepareRaccoonBody(currentBodyObj, request.model))
+        }
+      }
+      await response.body?.cancel().catch(() => {})
+      if (isRaccoonRiskRestrictedError(200, text)) {
+        throw new RaccoonProviderError({
+          code: 'raccoon_risk_restricted',
+          httpStatus: 429,
+          retryable: true,
+          message: `Raccoon 触发临时风控限制 [200109]（已自动隔离冷却并切换其他账号）：${text.slice(0, 240)}`,
+        })
+      }
+      if (isRaccoonContentBlockedError(text)) {
+        throw new ProviderError({
+          provider: 'raccoon',
+          kind: 'bad_request',
+          httpStatus: 400,
+          retryable: false,
+          message: `Raccoon 内容安全拦截（HTTP 200 code=${bizCode}）：${text.slice(0, 300)}`,
+        })
+      }
+      if (isRaccoonSessionDeadError(text)) {
+        throw new ProviderError({
+          provider: 'raccoon',
+          httpStatus: 401,
+          retryable: true,
+          message: `Raccoon 登录态失效（HTTP 200 code=${bizCode}）：${text.slice(0, 300)}`,
+        })
+      }
+      if (isRaccoonQuotaError(text)) {
+        throw new ProviderError({
+          provider: 'raccoon',
+          httpStatus: 402,
+          retryable: true,
+          message: `Raccoon 余额不足（HTTP 200 code=${bizCode}）：${text.slice(0, 300)}`,
+        })
+      }
+      throw new ProviderError({
+        provider: 'raccoon',
+        httpStatus: 200,
+        retryable: isRetryableCode(bizCode),
+        message: `Raccoon 对话失败（HTTP 200 code=${bizCode}）：${text.slice(0, 300)}`,
+      })
+    }
   }
 
   return response
@@ -1451,7 +1691,7 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
   let billCreatedBeforeCall = false
 
   try {
-    const billsEnvelope = await raccoonRequest(
+    const billsEnvelope = await raccoonRequestOk(
       credential,
       `${RACCOON_POINTS_V2_PREFIX}/bills?type=income&paging.limit=50&paging.offset=0`,
       { method: 'GET' },
@@ -1468,9 +1708,11 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
         const eventName = typeof item.event_name === 'string' ? item.event_name : ''
         if (bizType !== 'daily_grant' && !eventName.includes('每日')) continue
         const tsMs = parseBillTimestampMs(item)
-        if (tsMs !== undefined && shanghaiDateKey(tsMs) !== todayKey) continue
-        todayBillFound = true
+        // 无有效时间戳的历史账单不得误判为今日刚入账
+        if (tsMs === undefined || shanghaiDateKey(tsMs) !== todayKey) continue
         const pts = readNumber(item.points ?? item.amount ?? item.change_points)
+        if (pts !== undefined && pts <= 0) continue
+        todayBillFound = true
         if (pts !== undefined && pts > 0) dailyPoints = pts
         if (tsMs !== undefined && beforeMs - tsMs > 60_000) {
           billCreatedBeforeCall = true
@@ -1664,7 +1906,11 @@ export const raccoonProvider: Provider = {
    * （`src/raccoon.ts:45-52`），过期时换号立刻可用；
    * 而 401/403 也可能是 refresh_token 已失效（终态），换号同样正确。
    */
-  shouldRotate(status, _bodyText) {
+  shouldRotate(status, bodyText) {
+    if (bodyText !== undefined) {
+      if (isRaccoonContentBlockedError(bodyText)) return false
+      if (isRaccoonQuotaError(bodyText) || isRaccoonSessionDeadError(bodyText)) return true
+    }
     return status === 429 || status === 402 || status === 401 || status === 403
   },
 }
@@ -2039,21 +2285,65 @@ export async function enrichRaccoonCredential(
  * 3. **401 / 业务码 `200003` 表示 `refresh_token` 已失效**：这是**终态**，
  *    必须明确提示「请重新登录」且**不重试**（`src/raccoon-oauth.ts:289-302`）。
  */
-export async function refreshRaccoonCredential(
-  credential: ProviderCredential,
-  signal: AbortSignal,
-): Promise<ProviderCredential> {
-  if (credential.refreshToken === '') {
-    throw new ProviderError({ provider: 'raccoon', message: '凭据缺少 refresh_token，请重新登录' })
-  }
+/** Raccoon 一次性 refresh_token 并发 singleflight + 15s 刚轮换旧令牌短路复用。 */
+const RACCOON_RECENT_REFRESH_TTL_MS = 15_000
+const RACCOON_MAX_RECENT_REFRESH_CACHE = 128
 
+interface RaccoonRecentRefreshEntry {
+  prevAccessToken: string
+  prevRefreshToken: string
+  fresh: ProviderCredential
+  at: number
+}
+
+const raccoonRefreshInFlight = new Map<string, Promise<ProviderCredential>>()
+const raccoonRecentRefreshCache = new Map<string, RaccoonRecentRefreshEntry>()
+
+/** 单测辅助：清空 Raccoon 刷新并发去重表与短期缓存。 */
+export function resetRaccoonRefreshStateForTest(): void {
+  raccoonRefreshInFlight.clear()
+  raccoonRecentRefreshCache.clear()
+}
+
+function raceRaccoonRefreshWithSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error('刷新已取消'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason ?? new Error('刷新已取消'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
+async function performRaccoonRefreshOnce(
+  credential: ProviderCredential,
+): Promise<ProviderCredential> {
+  const refreshHeaders: Record<string, string> = {
+    ...raccoonHeaders(credential),
+    'Content-Type': 'application/json',
+  }
+  // 续期接口不应携带可能已过期的 Authorization 头，避免严格中间件拒绝刷新
+  delete refreshHeaders['Authorization']
+  delete refreshHeaders['authorization']
   let response: Response
   try {
     response = await fetch(`${RACCOON_API_BASE}${RACCOON_AUTH_PREFIX}/refresh`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: refreshHeaders,
       body: JSON.stringify({ refresh_token: credential.refreshToken }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS)]),
+      signal: AbortSignal.timeout(RACCOON_REQUEST_TIMEOUT_MS),
     })
   } catch (error) {
     throw new ProviderError({
@@ -2117,4 +2407,59 @@ export async function refreshRaccoonCredential(
     ...(expMs === undefined ? {} : { expiresAt: expMs }),
     extras: nextExtras,
   }
+}
+
+export async function refreshRaccoonCredential(
+  credential: ProviderCredential,
+  signal: AbortSignal,
+): Promise<ProviderCredential> {
+  if (credential.refreshToken === '') {
+    throw new ProviderError({ provider: 'raccoon', message: '凭据缺少 refresh_token，请重新登录' })
+  }
+  const cacheKey = `raccoon:${credential.uid}`
+  const flightKey = `raccoon:${credential.uid}:${credential.refreshToken}`
+  const now = Date.now()
+  for (const [k, entry] of raccoonRecentRefreshCache) {
+    if (now - entry.at > RACCOON_RECENT_REFRESH_TTL_MS) {
+      raccoonRecentRefreshCache.delete(k)
+    }
+  }
+  const recent = raccoonRecentRefreshCache.get(cacheKey)
+  if (
+    recent !== undefined &&
+    now - recent.at <= RACCOON_RECENT_REFRESH_TTL_MS &&
+    ((credential.accessToken !== '' && credential.accessToken === recent.prevAccessToken) ||
+      (credential.refreshToken !== '' && credential.refreshToken === recent.prevRefreshToken)) &&
+    recent.fresh.accessToken !== credential.accessToken
+  ) {
+    return recent.fresh
+  }
+  let shared = raccoonRefreshInFlight.get(flightKey)
+  if (shared === undefined) {
+    const prevAccessToken = credential.accessToken
+    const prevRefreshToken = credential.refreshToken
+    shared = performRaccoonRefreshOnce(credential).then(
+      (fresh) => {
+        raccoonRecentRefreshCache.delete(cacheKey)
+        if (raccoonRecentRefreshCache.size >= RACCOON_MAX_RECENT_REFRESH_CACHE) {
+          const oldestKey = raccoonRecentRefreshCache.keys().next().value
+          if (oldestKey !== undefined) raccoonRecentRefreshCache.delete(oldestKey)
+        }
+        raccoonRecentRefreshCache.set(cacheKey, {
+          prevAccessToken,
+          prevRefreshToken,
+          fresh,
+          at: Date.now(),
+        })
+        raccoonRefreshInFlight.delete(flightKey)
+        return fresh
+      },
+      (err) => {
+        raccoonRefreshInFlight.delete(flightKey)
+        throw err
+      },
+    )
+    raccoonRefreshInFlight.set(flightKey, shared)
+  }
+  return await raceRaccoonRefreshWithSignal(shared, signal)
 }

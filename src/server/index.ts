@@ -27,9 +27,7 @@ import {
   type Env,
 } from '../env.js'
 import { createNodeRuntime } from './env.js'
-import { installCnUpstreamProxy, redactProxyUrl } from './cn-proxy.js'
-import { nodeProxyFetch } from './proxy-fetch.js'
-import { configureCroliEgressPool, setProxyFetchHandler } from '../providers/egress.js'
+import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
 export interface ServerOptions {
@@ -237,6 +235,28 @@ export function resolveClientIp(
   return normalize(remoteAddress ?? '')
 }
 
+/**
+ * 对 SSE 响应立即刷出响应头并关闭 Nagle 算法。
+ *
+ * ## 为什么
+ * Node 的 `Readable.fromWeb(body).pipe(res)` 要等**第一块数据**到达才真正写出响应头。
+ * 而模型在「长思考」阶段可能十几秒都没有任何数据帧：客户端 / 反代 / 本地代理
+ * 在这段时间里看不到任何响应头与字节，容易触发各自的空闲/响应头超时。
+ *
+ * 先 `flushHeaders()` 把 `200 + text/event-stream` 立刻发出去，再配合
+ * `streamResponse` 的空闲 `: keepalive` 注释帧，保证等待期间连接上持续有字节。
+ */
+export function prepareSseResponse(res: http.ServerResponse, headers: Headers): void {
+  const contentType = headers.get('content-type') ?? ''
+  if (!contentType.toLowerCase().includes('text/event-stream')) return
+  try {
+    res.socket?.setNoDelay(true)
+  } catch {
+    // 某些测试桩/已关闭 socket 上忽略
+  }
+  res.flushHeaders()
+}
+
 /** 严格解析 `PORT`：只接受 1..65535 的纯十进制整数，非法即报错退出。 */
 function strictPort(raw: string | undefined): number {
   const t = (raw ?? '').trim()
@@ -303,14 +323,7 @@ export function startServer(options: ServerOptions = {}) {
   const runtime = createNodeRuntime(options.databasePath)
   const { env, db, taskRunnerNamespace } = runtime
 
-  // 0. 注入零依赖 Node HTTP CONNECT 代理钩子并加载 Croli 多 VPS 出口池
-  setProxyFetchHandler(nodeProxyFetch)
-  const egressNodes = configureCroliEgressPool(env.CROLI_EGRESS_PROXIES)
-  if (egressNodes.length > 0) {
-    console.log(
-      `🌐 [CroliEgress] 已加载 ${egressNodes.length} 个固定分流出口：${egressNodes.map((n) => n.label).join(' / ')}`,
-    )
-  }
+  // 0. 启动前准备（旧 Croli 多出口池已随 v2.3.0 移除，不再注入代理钩子）
 
   // 1. 恢复因重启中断的后台任务
   try {
@@ -331,9 +344,17 @@ export function startServer(options: ServerOptions = {}) {
     const fullUrl = `${proto}://${reqHost}${req.url || '/'}`
 
     const abortCtrl = new AbortController()
-    req.on('aborted', () => abortCtrl.abort())
+    req.on('aborted', () => {
+      if (!abortCtrl.signal.aborted) {
+        console.warn(`[http] 下游连接中断（req.aborted）：${req.method} ${(req.url || '/').split('?')[0]}`)
+      }
+      abortCtrl.abort()
+    })
     res.on('close', () => {
       if (!res.writableEnded) {
+        if (!abortCtrl.signal.aborted) {
+          console.warn(`[http] 下游连接中断（res.close，writableEnded=false）：${req.method} ${(req.url || '/').split('?')[0]}`)
+        }
         abortCtrl.abort()
       }
     })
@@ -392,6 +413,9 @@ export function startServer(options: ServerOptions = {}) {
           res.setHeader('set-cookie', cookies)
         }
       }
+
+      // SSE 立即刷出响应头（长思考期间可能长时间没有首块数据）
+      prepareSseResponse(res, response.headers)
 
       const pathname = (req.url || '/').split('?')[0] ?? '/'
       if (
@@ -516,7 +540,9 @@ export function startServer(options: ServerOptions = {}) {
     const CST_OFFSET_MS = 8 * 60 * 60 * 1000
     const HOUR_MS = 60 * 60 * 1000
     const hourKeyOf = (at: number): number => Math.floor((at + CST_OFFSET_MS) / HOUR_MS)
-    let lastHourKey = -1
+    // 启动时锚定到当前小时戳：避免每次发版/重启 30s 内无视分钟立即触发整点续期扫描，
+    // 与 T+20s 的启动余额预热（warm_sweep）并发撞车导致 OAuth2 refresh_token 重放吊销。
+    let lastHourKey = hourKeyOf(Date.now())
 
     const checkCron = async () => {
       const now = Date.now()
@@ -598,19 +624,34 @@ export function startServer(options: ServerOptions = {}) {
     }
   })
 
-  // 5. 启动监听（可选国内出口分流代理：仅对国内 WorkBuddy/CodeBuddy 域生效，国际版直连）
+  // 5. 启动监听（可选国内/国际分流出口代理：CN 走广州，Global 按 UID 固定分流多海外 VPS）
   const cnProxyRaw = process.env.CN_UPSTREAM_PROXY?.trim() ?? ''
-  let uninstallCnProxy: (() => void) | undefined
-  if (cnProxyRaw !== '') {
+  const globalPoolRaw = process.env.GLOBAL_EGRESS_PROXIES?.trim() ?? ''
+  const globalPinnedRaw = process.env.GLOBAL_EGRESS_PINNED?.trim() ?? ''
+  let installedProxies: InstalledUpstreamProxies | undefined
+  if (cnProxyRaw !== '' || globalPoolRaw !== '' || globalPinnedRaw !== '') {
     try {
-      uninstallCnProxy = installCnUpstreamProxy(cnProxyRaw)
+      installedProxies = installUpstreamProxies({
+        ...(cnProxyRaw !== '' ? { cnProxyUrl: cnProxyRaw } : {}),
+        ...(globalPoolRaw !== '' ? { globalPoolRaw } : {}),
+        ...(globalPinnedRaw !== '' ? { globalPinnedRaw } : {}),
+      })
     } catch (error) {
       console.error(
-        `⚠️ [CN Proxy] CN_UPSTREAM_PROXY 配置无效，已回退直连：`,
+        `⚠️ [Egress Proxy] 代理配置无效，已回退直连：`,
         error instanceof Error ? error.message : String(error),
       )
     }
   }
+  const globalSummary =
+    installedProxies && installedProxies.globalPool.length > 0
+      ? installedProxies.globalPool
+          .map((n) => `${n.label}(${n.url === 'direct' ? 'direct' : redactProxyUrl(n.url)})`)
+          .join(', ') +
+        (installedProxies.pinnedCount > 0 ? ` · 显式绑定 ${installedProxies.pinnedCount} 号` : '')
+      : installedProxies && installedProxies.pinnedCount > 0
+        ? `显式绑定 ${installedProxies.pinnedCount} 号`
+        : ''
 
   server.listen(port, host, () => {
     if (localMode) {
@@ -631,7 +672,7 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 运行平台: Node.js ${process.version} (${process.arch} - ${process.platform})
   ▸ 数据库  : ${process.env.DATABASE_PATH || './data/router.db'}
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
-  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${uninstallCnProxy ? `\n  ▸ 国内出口: ${redactProxyUrl(cnProxyRaw)} (仅分流国内 Buddy 域)` : ''}
+  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })
@@ -642,9 +683,9 @@ export function startServer(options: ServerOptions = {}) {
     shuttingDown = true
     console.log('\n🛑 正在停止 free-llm-router 服务...')
     stopWarmSweep()
-    if (uninstallCnProxy) {
-      uninstallCnProxy()
-      uninstallCnProxy = undefined
+    if (installedProxies) {
+      installedProxies.uninstall()
+      installedProxies = undefined
     }
     if (cronInterval) clearInterval(cronInterval)
     clearInterval(pruneInterval)

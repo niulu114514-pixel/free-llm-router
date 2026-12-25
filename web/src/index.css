@@ -112,13 +112,6 @@
   -webkit-backdrop-filter: blur(24px) saturate(180%);
 }
 
-/* 防止 Recharts 在视口从桌面缩窄至 390px 手机端时因上一帧内联像素宽撑破布局视口 */
-.recharts-responsive-container {
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .view-transition {
     animation: none !important;

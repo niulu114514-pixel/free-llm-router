@@ -87,6 +87,11 @@ export interface ProviderCapabilities {
    * 否则用户会以为是本服务的缺陷（实测：国际版**上游本就没有**签到接口）。
    */
   checkinBlockedReason?: string
+  /**
+   * 余额查询不可用时的**可读原因**（面板在「查不到余额」时展示）。
+   * 例如 OpenCode Zen 没有积分端点、Gemini API Key 模式无余额接口。
+   */
+  balanceBlockedReason?: string
 }
 
 /** 对话请求（与 OpenAI 兼容，但由各供应商自行转换）。 */
@@ -106,6 +111,8 @@ export interface ChatRequest {
    * 其余 provider 不读这个字段（国内服实测不需要）。
    */
   conversation?: ConversationContext
+  /** 账号级会话链（b3 三件套）开关覆盖（可选，不传回落全局）。 */
+  sessionTrace?: boolean
 }
 
 /** 模型目录条目（统一形状）。 */
@@ -289,18 +296,28 @@ export class ProviderError extends Error {
   readonly httpStatus: number
   /** 是否值得换号重试。 */
   readonly retryable: boolean
+  /**
+   * 可选的错误语义覆盖（如 `model_denied`）。
+   *
+   * 上游用 HTTP 402 表示「该模型需要订阅/购买积分」时，通用分类会当成
+   * `credit_exhausted` 把**整个账号**硬冷却到次日 04:00，导致同账号其它
+   * 可用模型也被锁死；provider 可在确定语义时显式指定 `kind`。
+   */
+  readonly kind?: string
 
   constructor(input: {
     provider: string
     message: string
     httpStatus?: number
     retryable?: boolean
+    kind?: string
   }) {
     super(input.message)
     this.name = 'ProviderError'
     this.provider = input.provider
     this.httpStatus = input.httpStatus ?? 0
     this.retryable = input.retryable ?? false
+    if (input.kind !== undefined) this.kind = input.kind
   }
 }
 
@@ -361,8 +378,8 @@ export function splitModelName(
  * 手工验证时也必须遵守这条 —— 拿到返回值就写回，而不是只看它成不成功。
  */
 /**
- * 对 `credential.extras` 做轻量快照，用于监测 provider 在运行时（如 Croli 设备自注册
- * 与 `csk_` 换取）就地补充了 `extras` 后，触发调用方将变更加密落盘到 AccountPoolDO，
+ * 对 `credential.extras` 做轻量快照，用于监测 provider 在运行时（如 Gemini 静态 Key 标记
+ * 或 OAuth 续期补全字段）就地补充了 `extras` 后，触发调用方将变更加密落盘到 AccountPoolDO，
  * 避免服务重启或 Worker 冷启动后丢弃已注册设备私钥、反复消耗上游设备名额。
  */
 export function snapshotCredentialExtras(credential: ProviderCredential): string {

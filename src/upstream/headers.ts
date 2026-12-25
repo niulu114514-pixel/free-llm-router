@@ -37,13 +37,13 @@
  */
 export type UpstreamRealm = 'cn' | 'global'
 
-export const CLIENT_VERSION = '5.11.3'
-export const CLI_VERSION = '2.176.0'
+export const CLIENT_VERSION = '5.13.1'
+export const CLI_VERSION = '2.185.0'
 /** 国内桌面端版本与内置 CLI（与 `CLIENT_VERSION` / `CLI_VERSION` 同源）。 */
-export const DESKTOP_VERSION = '5.11.3'
-export const DESKTOP_CLI_VERSION = '2.176.0'
-export const DESKTOP_COMMIT_CN = 'ecace0f7028166695994300182295329b8b95449'
-export const DESKTOP_RELEASE_DATE_CN = 1794502169764
+export const DESKTOP_VERSION = '5.13.1'
+export const DESKTOP_CLI_VERSION = '2.185.0'
+export const DESKTOP_COMMIT_CN = '61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b'
+export const DESKTOP_RELEASE_DATE_CN = 1796898248490
 
 /** 桌面端 `X-Client-*` 身份三头的固定字段（国内 `WorkBuddy` / 国际 `workbuddy-ai` 按 realm 区分）。 */
 export const CLIENT_IDENTITY_PLATFORM = 'windows'
@@ -120,31 +120,30 @@ export function cliUserAgentIntl(): string {
 }
 
 /**
- * **国内版**（CodeBuddy，`copilot.tencent.com`）的 IDE 形态 UA。
+ * **已废弃**：国内版旧 IDE 形态 UA（`CodeBuddyIDE/1.106.1`）。
  *
- * ⚠️ 与国际版 WorkBuddy 桌面形态是两套独立客户端身份：
- * - 国内 CodeBuddy IDE：`CodeBuddyIDE/1.106.1`，归属三头发 `CodeBuddy`；
- * - 国际 WorkBuddy 桌面：`WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0`。
+ * 保留导出仅供历史兼容；2026-12 起腾讯 CN 对旧 IDE / CLI 身份在聊天 1 轮后直接吊销会话
+ * （`12153 invalid_grant: refresh token revoked`），国内 chat 已切换为 WorkBuddy `5.13.1` 桌面指纹。
  */
 export const CODEBUDDY_USER_AGENT = 'CodeBuddyIDE/1.106.1'
 
-/** 国内版 CodeBuddy IDE 的客户端版本号（`X-IDE-Version`）。 */
+/** **已废弃**：国内版旧 CodeBuddy IDE 的客户端版本号（仅保留导出兼容）。 */
 export const CODEBUDDY_CLIENT_VERSION = '1.106.1'
 
 /**
- * 国际服**桌面端** `5.11.7` 分发包版本、内置 CLI 与三元组。
+ * 国际服**桌面端** `5.12.5` 分发包版本、内置 CLI 与三元组。
  *
- * ## ⚠️ 中段必须是小写 `workbuddy-ai`，内置 CLI 随国际包同步为 `2.176.0`
+ * ## ⚠️ 中段必须是小写 `workbuddy-ai`，内置 CLI 随国际包同步为 `2.181.0`
  *
  * 旧的大写 `WorkBuddy AI` 已失效（回 `11-128 request illegal`）；
- * 当前国际桌面端版本为 `5.11.7`（带 `CLI/2.176.0`），与 `X-IDE-Version: 5.11.7` / `X-Client-Version: 5.11.7` 完全同源。
+ * 当前国际桌面端版本为 `5.12.5`（带 `CLI/2.181.0`），与 `X-IDE-Version: 5.12.5` / `X-Client-Version: 5.12.5` 完全同源。
  */
-export const INTL_DESKTOP_VERSION = '5.11.7'
-export const INTL_CLI_VERSION = '2.176.0'
+export const INTL_DESKTOP_VERSION = '5.12.5'
+export const INTL_CLI_VERSION = '2.181.0'
 export const CLIENT_VERSION_INTL = INTL_DESKTOP_VERSION
 export const DESKTOP_VERSION_GL = INTL_DESKTOP_VERSION
-export const DESKTOP_COMMIT_GL = 'fa0a0901906addaa1a4259f6df347388a5563ded'
-export const DESKTOP_RELEASE_DATE_GL = 1793288804029
+export const DESKTOP_COMMIT_GL = 'fa32a818e8923b79bf4e17240ef9391f9ed128cb'
+export const DESKTOP_RELEASE_DATE_GL = 1797266420316
 export const INTL_DESKTOP_UA = `WorkBuddy/${INTL_DESKTOP_VERSION} workbuddy-ai/${INTL_DESKTOP_VERSION} CLI/${INTL_CLI_VERSION}`
 
 /**
@@ -468,15 +467,15 @@ export function cliCommonHeaders(input: {
   const intl = input.variant === 'workbuddy'
   // ⚠️ `X-Domain` 必须与**实际请求的端点**一致，否则身份与目的地址自相矛盾 ——
   // 参考实现对此有明确注释（`buddy-adapter.ts:1958-1966`）。
-  const domain = intl ? 'www.workbuddy.ai' : 'copilot.tencent.com'
-  const webOrigin = intl ? 'https://www.workbuddy.ai' : 'https://www.codebuddy.cn'
+  const domain = intl ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
+  const webOrigin = intl ? 'https://www.workbuddy.ai' : 'https://www.workbuddy.cn'
   return {
     'Content-Type': 'application/json',
     Accept: 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
     Origin: webOrigin,
     Referer: `${webOrigin}/`,
-    // ⚠️ UA 按变体切换（国际版用小写 `workbuddy-ai` + `5.11.7/2.176.0`，国内版用 `5.11.3/2.176.0`）
+    // ⚠️ UA 按变体切换（国际版用小写 `workbuddy-ai` + `5.12.5/2.181.0`，国内版用 `5.13.1/2.185.0`）
     'User-Agent': intl ? cliUserAgentIntl() : cliUserAgent(),
     'X-CodeBuddy-Request': '1',
     'Accept-Language': 'zh-CN',
@@ -484,7 +483,7 @@ export function cliCommonHeaders(input: {
     'X-Session-ID': input.sessionId,
     // ⚠️ 以下头共同构成「渠道归属」指纹，按 realm 同步注入对应的 X-Client-* 三头。
     'X-Domain': domain,
-    'X-Product-Code': intl ? 'workbuddy' : 'codebuddy',
+    'X-Product-Code': 'workbuddy',
     ...clientIdentityHeaders(intl ? 'global' : 'cn'),
   }
 }
@@ -545,37 +544,43 @@ export function referenceChatHeaders(input: {
 }): HeaderMap {
   if (input.variant === 'workbuddy') return intlReferenceChatHeaders(input)
 
+  // 国内版（buddy）升级为官方 WorkBuddy CN 5.13.1 桌面端对话头，
+  // 彻底替换已被腾讯风控在 1 轮后吊销会话的旧 CodeBuddyIDE/1.106.1 指纹。
+  // 注意：国内分支严禁调用 sessionTraceHeaders 或发送 X-B3-*（避免 CN 11-128 回归）。
+  const conv = intlConversationHeaders({
+    ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
+    ...(input.turnRequestId === undefined ? {} : { turnRequestId: input.turnRequestId }),
+  })
   const headers: HeaderMap = {
     Accept: 'text/event-stream',
     'Content-Type': 'application/json',
-    // ⚠️ 与端点一致（参考实现 `buddy-adapter.ts:1969`）
-    'X-Domain': 'copilot.tencent.com',
-    'X-Product-Code': 'codebuddy',
+    'X-Requested-With': 'XMLHttpRequest',
+    'User-Agent': cliUserAgent(),
+    'X-Domain': 'www.workbuddy.cn',
+    'X-Product': 'SaaS',
+    'X-IDE-Name': 'WorkBuddy',
+    'X-IDE-Type': 'WorkBuddy',
+    'X-IDE-Version': CLIENT_VERSION,
     'X-Agent-Purpose': 'conversation',
-    // ⚠️ **归属名按变体切换**：国内版是 `CodeBuddy`，国际版是 `WorkBuddy`
-    //（参考实现 `product.ts:311` 的 `attributionName`）。
-    // 发错会让后台「使用端」归因错误。
-    'X-IDE-Name': 'CodeBuddy',
-    'X-IDE-Type': 'CodeBuddy',
-    'X-IDE-Version': CODEBUDDY_CLIENT_VERSION,
-    'X-Product': 'CodeBuddy',
-    // ⚠️ UA 是**完全不同的格式**（不是同一个模板换段）：
-    // 国内版 `CodeBuddyIDE/1.106.1`，国际版 `WorkBuddy/… workbuddy-ai/…`。
-    'User-Agent': CODEBUDDY_USER_AGENT,
+    'X-Agent-Type': 'main',
+    'X-Agent-Intent': 'craft',
+    'X-Agent-Runtime': 'local-agent',
+    'X-Private-Data': 'false',
+    'X-CodeBuddy-Request': '1',
+    ...clientIdentityHeaders('cn'),
+    ...conv,
+    baggage: `buddyId=,buddyName=,codebuddy.session_id=${conv['X-Conversation-ID']},codebuddy.conversation_request_id=${conv['X-Conversation-Request-ID']}`,
   }
   /**
-   * 🔴 **设备标识必须发**（2026-10-22，A7）。
-   *
-   * `intlDeviceHeaders` 的注释里早有实测结论：缺 `X-Machine-ID` 时
-   * 上游会回 `14003 Model busy`（首条 200、后续 429）。但国内版这条路径
-   * **一个都不发** —— 同一个结论只用在一条分支上。
-   *
-   * 现在由调用方统一传 `machineId` / `sessionId`（与 `/v3/config` 同源），
-   * 传了才发：不传时不臆造（避免「静默为所有账号伪造同一台设备」）。
+   * 保留调用方传入的设备标识头（与 `/v3/config` 同源），不传时不臆造。
    */
   if (input.machineId !== undefined && input.machineId !== '') headers['X-Machine-ID'] = input.machineId
   if (input.sessionId !== undefined && input.sessionId !== '') headers['X-Session-ID'] = input.sessionId
-  if (input.accessToken !== '') headers.Authorization = `Bearer ${input.accessToken}`
+  if (input.accessToken !== '') {
+    headers.Authorization = `Bearer ${input.accessToken}`
+    const uid = input.uid.replace(/^workbuddy:/, '')
+    if (uid !== '') headers['X-User-Id'] = uid
+  }
   return headers
 }
 
@@ -696,7 +701,7 @@ export function cliChatHeaders(input: {
 
   if (input.accessToken !== '') {
     headers.Authorization = `Bearer ${input.accessToken}`
-    headers['X-User-Id'] = input.uid
+    headers['X-User-Id'] = input.variant === 'workbuddy' ? input.uid.replace(/^workbuddy:/, '') : input.uid
   } else {
     // 缺省字段用 X-No-* 约定（与官方 CLI 一致）
     headers['X-No-Authorization'] = '1'
@@ -714,16 +719,15 @@ export function cliChatHeaders(input: {
   if (input.variant === 'workbuddy') {
     Object.assign(
       headers,
-      // ⚠️ **这里刻意不传第三个参数**（会话链开关）：走 `cliChatHeaders` 的都是
-      // 「列模型目录 / 签到 / 余额探测」这类**非对话**请求，它们的调用方拿不到
-      // 具体账号的 `safetyOverride`（那些路径甚至可能没有账号上下文）。
-      // ⇒ 回落模块级全局值。这是**有意的边界**，不是漏传：
-      // 按账号的会话链开关只作用于**对话**请求（`referenceChatHeaders` 那条路）。
       sessionTraceHeaders({
         ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
         turnRequestId: input.conversationRequestId,
       }),
     )
+    // 国际服使用 b3 追踪体系，避免同时发出两套 trace（X-Trace-ID 与 X-B3-TraceId）冲突
+    if ('X-B3-TraceId' in headers) {
+      delete headers['X-Trace-ID']
+    }
   }
 
   return headers

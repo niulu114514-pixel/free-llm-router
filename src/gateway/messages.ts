@@ -58,6 +58,7 @@ export interface MessagesRequest {
   tools?: unknown
   tool_choice?: unknown
   thinking?: unknown
+  effort?: unknown
   output_config?: unknown
   metadata?: unknown
   user?: unknown
@@ -565,9 +566,9 @@ function convertAnthropicThinking(body: MessagesRequest): {
   thinking?: Record<string, unknown>
   reasoningEffort?: string
 } {
-  const outputEffort = isObject(body.output_config)
-    ? nonEmptyString(body.output_config.effort)
-    : undefined
+  const outputEffort =
+    (isObject(body.output_config) ? nonEmptyString(body.output_config.effort) : undefined)
+    ?? nonEmptyString(body.effort)
 
   if (!isObject(body.thinking)) {
     return outputEffort !== undefined ? { reasoningEffort: outputEffort } : {}
@@ -579,6 +580,11 @@ function convertAnthropicThinking(body: MessagesRequest): {
       thinking: { type: 'disabled' },
       reasoningEffort: 'none',
     }
+  }
+  if (kind === 'adaptive') {
+    return outputEffort !== undefined
+      ? { thinking: { type: 'enabled' }, reasoningEffort: outputEffort }
+      : { thinking: { type: 'enabled' } }
   }
   if (kind === 'enabled') {
     if (outputEffort !== undefined) {
@@ -1042,7 +1048,9 @@ export function toAnthropicSse(
   const applyCarrier = (carrier: Record<string, unknown>): string[] => {
     const out: string[] = []
 
-    const reasoning = typeof carrier.reasoning_content === 'string' ? carrier.reasoning_content : ''
+    const reasoning = typeof carrier.reasoning_content === 'string' && carrier.reasoning_content !== ''
+      ? carrier.reasoning_content
+      : (typeof carrier.reasoning === 'string' ? carrier.reasoning : '')
     if (reasoning !== '') {
       out.push(...openThinking())
       if (thinkingBlockIndex !== undefined) {

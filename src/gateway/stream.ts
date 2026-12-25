@@ -84,11 +84,17 @@ export function detectErrorFrame(chunk: Record<string, unknown>): string | undef
     return msg
   }
 
-  // 形态 2：业务码非 0
+  // 形态 2：业务码非 0（同时兼容数字码与字符串码如 Loomy 的 "100002"，及 msg/desc/message）
   const code = chunk.code
-  if (typeof code === 'number' && code !== 0) {
-    const msg = typeof chunk.msg === 'string' ? chunk.msg : ''
-    return `上游业务错误 code=${code}${msg === '' ? '' : ` msg=${msg}`}`
+  const isNumErr = typeof code === 'number' && code !== 0
+  const isStrErr = typeof code === 'string' && code.trim() !== '' && code.trim() !== '0' && !/^0+$/.test(code.trim())
+  if (isNumErr || isStrErr) {
+    const msg = typeof chunk.msg === 'string' && chunk.msg !== ''
+      ? chunk.msg
+      : (typeof chunk.desc === 'string' && chunk.desc !== ''
+        ? chunk.desc
+        : (typeof chunk.message === 'string' ? chunk.message : ''))
+    return `上游业务错误 code=${String(code)}${msg === '' ? '' : ` msg=${msg}`}`
   }
 
   // 形态 3：网关形态（statusCodeValue / stackTrace）—— 最容易被漏掉的一类
@@ -226,6 +232,11 @@ export function createFrameTranslator(): { translate: (rawData: string) => strin
         // ⚠️ **整个流只做这一次判断 + 一次学习**（见上方说明）。
         normalize = needsNormalize(rawData)
         if (normalize) learned = learnEmptyRun(rawData)
+      } else if (normalize === false && needsNormalize(rawData)) {
+        // 首帧干净不代表后续帧干净（例如首帧只有 role、后续帧带 reasoning_content:""）；
+        // 命中后切到净化策略并学习该帧的空值字面量。
+        normalize = true
+        learned = learnEmptyRun(rawData)
       }
       const out = normalize ? dropEmptyFields(rawData, learned) : rawData
       return `data: ${normalizeEmptyChoicesUsageFrame(out)}\n\n`
@@ -841,7 +852,11 @@ export function aggregateSse(
       if (delta !== null && typeof delta === 'object') {
         const d = delta as Record<string, unknown>
         if (typeof d['content'] === 'string') content += d['content']
-        if (typeof d['reasoning_content'] === 'string') reasoning += d['reasoning_content']
+        if (typeof d['reasoning_content'] === 'string' && d['reasoning_content'] !== '') {
+          reasoning += d['reasoning_content']
+        } else if (typeof d['reasoning'] === 'string' && d['reasoning'] !== '') {
+          reasoning += d['reasoning']
+        }
         // ⚠️ `refusal` 也是**分片**到达的（拒答同样是逐 token 生成），必须拼接 ——
         // 只取最后一片会把拒答截成半句，客户端看到的是一句没说完的话。
         if (typeof d['refusal'] === 'string') refusal += d['refusal']

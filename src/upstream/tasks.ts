@@ -159,14 +159,16 @@ async function fetchSingleTaskList(
   mp: boolean,
 ): Promise<Task[]> {
   const bases = resolveUpstream(env)
-  const upstreamRealm = isCnRealm(ctx.realm) ? 'cn' : 'global'
+  const isCn = isCnRealm(ctx.realm)
+  const upstreamRealm = isCn ? 'cn' : 'global'
+  const chatBase = isCn ? bases.chat : 'https://www.workbuddy.ai'
   const headers = mp
     ? { ...mpHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }), 'X-Client-Platform': MP_PLATFORM }
     : desktopHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: upstreamRealm })
 
   const res = await callUpstream({
     method: 'GET',
-    url: `${bases.chat}/v2/activity/growth/tasks`,
+    url: `${chatBase}/v2/activity/growth/tasks`,
     headers,
   })
 
@@ -259,14 +261,16 @@ export async function acceptTasks(
   if (taskCodes.length === 0) return
   if (options?.mp === true && !isCnRealm(ctx.realm)) return
   const bases = resolveUpstream(env)
-  const upstreamRealm = isCnRealm(ctx.realm) ? 'cn' : 'global'
+  const isCn = isCnRealm(ctx.realm)
+  const upstreamRealm = isCn ? 'cn' : 'global'
+  const chatBase = isCn ? bases.chat : 'https://www.workbuddy.ai'
   const headers = options?.mp === true
     ? { ...mpHeaders({ uid: ctx.uid, accessToken: ctx.accessToken }), 'X-Client-Platform': MP_PLATFORM }
     : desktopHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: upstreamRealm })
 
   const res = await callUpstream({
     method: 'POST',
-    url: `${bases.chat}/v2/activity/growth/tasks/accept`,
+    url: `${chatBase}/v2/activity/growth/tasks/accept`,
     headers,
     body: JSON.stringify({ task_codes: taskCodes }),
   })

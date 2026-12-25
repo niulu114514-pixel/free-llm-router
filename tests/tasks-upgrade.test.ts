@@ -102,7 +102,7 @@ test('🔴 国服 listTasks / findTaskByCode 自动合并默认口径与 mp 口�
   }
 })
 
-test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请求头，且仅发国际 5.11.7 X-Client-* 三头（不泄漏国内 5.11.3）', async () => {
+test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请求头，且仅发国际 5.12.5 X-Client-* 三头（不泄漏国内 5.13.1）', async () => {
   assert.equal(isCnRealm('cn'), true)
   assert.equal(isCnRealm('buddy'), true)
   assert.equal(isCnRealm('global'), false)
@@ -121,7 +121,7 @@ test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请�
     assert.equal(tasks.length, 1)
     assert.equal(m.calls.length, 1, '国际版只允许打 1 次默认任务列表，严禁再打 mp 支路')
     assert.equal(m.calls[0]?.headers['origin'], 'https://www.workbuddy.ai', '裸 uid 国际版必须带国际 Origin')
-    assert.equal(m.calls[0]?.headers['x-client-version'], '5.11.7', '国际版应发送 5.11.7（不得泄漏国内 5.11.3）')
+    assert.equal(m.calls[0]?.headers['x-client-version'], '5.12.5', '国际版应发送 5.12.5（不得泄漏国内 5.13.1）')
     assert.equal(m.calls[0]?.headers['x-client-platform'], 'windows', '国际版应发送 windows（绝不能出现 miniprogram）')
     assert.equal(m.calls[0]?.headers['x-client-product'], 'workbuddy-ai', '国际版应发送 workbuddy-ai（不得泄漏国内 WorkBuddy）')
     assert.equal(m.calls[0]?.headers['x-platform'], undefined)
@@ -130,7 +130,7 @@ test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请�
     await acceptTasks({ uid: 'u-gl', accessToken: 'tok', realm: 'global' }, {} as Env, ['chat_5'])
     assert.equal(m.calls.length, 2)
     assert.equal(m.calls[1]?.headers['origin'], 'https://www.workbuddy.ai')
-    assert.equal(m.calls[1]?.headers['x-client-version'], '5.11.7')
+    assert.equal(m.calls[1]?.headers['x-client-version'], '5.12.5')
     assert.equal(m.calls[1]?.headers['x-client-platform'], 'windows')
     assert.equal(m.calls[1]?.headers['x-client-product'], 'workbuddy-ai')
 

@@ -1,4 +1,5 @@
 import {
+  ArrowUpDown,
   Boxes,
   ChevronDown,
   ChevronRight,
@@ -17,6 +18,7 @@ import {
 } from 'lucide-react'
 import { Fragment, useMemo, useRef, useState } from 'react'
 import { toast } from 'sonner'
+import { AggregateOrderCard } from '@/components/AggregateOrderCard'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,7 +27,18 @@ import { Dialog } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Empty, Progress, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
 import { Table, TD, TH, THead, TR } from '@/components/ui/table'
-import { type GatewayModel, isAggregate, isFreeModel, priceOf, probeModel, useModelCatalog, useProbeCache } from '@/lib/models'
+import {
+  type GatewayModel,
+  buildProviderUnitRates,
+  estimatePer100M,
+  isAggregate,
+  isFreeModel,
+  priceOf,
+  probeModel,
+  useModelCatalog,
+  useModelCostEstimates,
+  useProbeCache,
+} from '@/lib/models'
 import { useProviders } from '@/lib/queries'
 import { navigateToPlayground } from '@/lib/router'
 import { cn, fmtInt } from '@/lib/utils'
@@ -62,6 +75,7 @@ function OwnerIcon({ id, name }: { id: string; name: string }) {
 
 export function ModelsPage() {
   const catalog = useModelCatalog()
+  const costEst = useModelCostEstimates()
   const providers = useProviders()
   const { cache, clear } = useProbeCache()
   const [q, setQ] = useState('')
@@ -72,6 +86,7 @@ export function ModelsPage() {
   const [probing, setProbing] = useState<Set<string>>(new Set())
   const [batch, setBatch] = useState<{ done: number; total: number } | null>(null)
   const [confirm, setConfirm] = useState(false)
+  const [orderOpen, setOrderOpen] = useState(false)
   const stop = useRef(false)
 
   const names = useMemo(() => {
@@ -96,6 +111,10 @@ export function ModelsPage() {
   }, [providers.data])
 
   const all = catalog.data?.models ?? []
+  const providerUnitRates = useMemo(
+    () => buildProviderUnitRates(all, costEst.data?.models),
+    [all, costEst.data],
+  )
 
   /** 按当前关键词与资费筛选统计每个供应商的模型数（供顶部供应商分类胶囊展示）。 */
   const ownerTabs = useMemo(() => {
@@ -174,7 +193,7 @@ export function ModelsPage() {
   }, [viewMode, owner, rows, providerRank, names, cache])
 
   const showOwnerCol = !grouped
-  const totalCols = showOwnerCol ? 4 : 3
+  const totalCols = showOwnerCol ? 5 : 4
 
   const toggleGroup = (id: string) => {
     setCollapsed((prev) => {
@@ -221,6 +240,20 @@ export function ModelsPage() {
 
   const renderModelRow = (m: GatewayModel) => {
     const p = priceOf(m, cache[m.id])
+    const agg = isAggregate(m.id)
+    const est = agg
+      ? undefined
+      : estimatePer100M(
+          {
+            provider: m.owned_by,
+            modelId: m.id.includes('/') ? m.id.slice(m.id.indexOf('/') + 1) : m.id,
+            isFree: m.isFree,
+            priceFactor: m.priceFactor,
+          },
+          cache[m.id],
+          costEst.data?.models,
+          providerUnitRates,
+        )
     const busy = probing.has(m.id)
     return (
       <TR key={m.id}>
@@ -239,12 +272,63 @@ export function ModelsPage() {
           <TD className="text-muted-foreground hidden whitespace-nowrap md:table-cell">{nameOf(m.owned_by)}</TD>
         )}
         <TD className="whitespace-nowrap">
-          {p ? (
-            <Badge tone={p.tone} title={p.title}>
-              {p.label}
-            </Badge>
+          <div className="flex flex-col items-start gap-0.5">
+            {p ? (
+              <Badge tone={p.tone} title={p.title}>
+                {p.label}
+              </Badge>
+            ) : (
+              <span className="text-muted-foreground">—</span>
+            )}
+            {/* 移动端紧凑展示 1亿 Token 预估积分，确保 390px 零横向溢出 */}
+            {agg ? (
+              <span className="text-muted-foreground text-[10.5px] sm:hidden">随渠道</span>
+            ) : est ? (
+              <span
+                className={cn(
+                  'font-sans text-[10.5px] tabular-nums sm:hidden',
+                  est.source === 'free' ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground',
+                )}
+                title={est.title}
+              >
+                {est.label}/亿{est.sublabel ? `·${est.sublabel}` : ''}
+              </span>
+            ) : null}
+          </div>
+        </TD>
+        <TD className="hidden whitespace-nowrap sm:table-cell">
+          {agg ? (
+            <span className="text-muted-foreground text-xs">随渠道</span>
+          ) : est ? (
+            <div className="flex items-center gap-1.5" title={est.title}>
+              <span
+                className={cn(
+                  'font-sans text-xs font-medium tabular-nums',
+                  est.tone === 'success'
+                    ? 'text-emerald-600 dark:text-emerald-400'
+                    : est.tone === 'warning'
+                      ? 'text-amber-600 dark:text-amber-400'
+                      : 'text-foreground/85',
+                )}
+              >
+                {est.label}
+              </span>
+              {est.sublabel && (
+                <span className="inline-flex items-center gap-1 rounded bg-black/[0.04] px-1.5 py-0.5 text-[10px] text-muted-foreground dark:bg-white/[0.06]">
+                  {est.source === 'measured' && (
+                    <span className="size-1.5 rounded-full bg-[#30D158]" aria-hidden />
+                  )}
+                  {est.sublabel}
+                </span>
+              )}
+            </div>
           ) : (
-            <span className="text-muted-foreground">—</span>
+            <span
+              className="text-muted-foreground cursor-help"
+              title="上游未下发倍率且暂无单模型扣分记录，产生真实扣分后会自动校准"
+            >
+              —
+            </span>
           )}
         </TD>
         <TD className="whitespace-nowrap">
@@ -491,6 +575,7 @@ export function ModelsPage() {
                 <TH className="w-full">模型</TH>
                 {showOwnerCol && <TH className="hidden md:table-cell">供应商</TH>}
                 <TH>资费</TH>
+                <TH className="hidden sm:table-cell whitespace-nowrap">1亿 Token 预估</TH>
                 <TH className="w-px text-right">操作</TH>
               </tr>
             </THead>
@@ -525,14 +610,26 @@ export function ModelsPage() {
                                   </Badge>
                                 )}
                               </button>
-                              <button
-                                type="button"
-                                onClick={() => setOwner(g.id)}
-                                className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
-                              >
-                                <span>仅看此家</span>
-                                <ChevronRight className="size-3.5" strokeWidth={1.75} />
-                              </button>
+                              <div className="flex items-center gap-1">
+                                {g.id === 'aggregate' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setOrderOpen(true)}
+                                    className="text-foreground/85 hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md border border-black/[0.08] bg-white px-2 py-1 text-xs font-medium shadow-xs transition-all duration-150 hover:bg-black/[0.02] active:scale-[0.98] dark:border-white/[0.1] dark:bg-zinc-900 dark:hover:bg-white/[0.06]"
+                                  >
+                                    <ArrowUpDown className="size-3" strokeWidth={1.75} />
+                                    <span>自定义排序</span>
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setOwner(g.id)}
+                                  className="text-muted-foreground hover:text-foreground inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-xs font-medium transition-colors hover:bg-black/[0.05] dark:hover:bg-white/[0.06]"
+                                >
+                                  <span>仅看此家</span>
+                                  <ChevronRight className="size-3.5" strokeWidth={1.75} />
+                                </button>
+                              </div>
                             </div>
                           </td>
                         </tr>
@@ -571,6 +668,15 @@ export function ModelsPage() {
           <li>只检测当前筛选出的模型（聚合条目跳过），逐个进行，可随时停止。</li>
           <li>计费模型会消耗极少量积分；结果保存在本浏览器，可随时清除。</li>
         </ul>
+      </Dialog>
+
+      <Dialog
+        open={orderOpen}
+        onOpenChange={setOrderOpen}
+        title="自定义聚合路由排序"
+        description="调整 aggregate 模型在各渠道间的调用优先级，支持免费优先、拖拽与置顶，保存后双分片即时生效。"
+      >
+        <AggregateOrderCard embedded onSaved={() => setOrderOpen(false)} />
       </Dialog>
     </>
   )

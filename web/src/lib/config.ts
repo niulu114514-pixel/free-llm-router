@@ -8,6 +8,12 @@ const REALMS: Realm[] = ['cn', 'global']
 
 export type Strategy = 'expiry' | 'roundrobin' | 'random'
 
+export interface CustomAggregateGroup {
+  key: string
+  name: string
+  models: string[]
+}
+
 export interface RoutingConfig {
   strategy: Strategy
   maxRetries: number
@@ -18,6 +24,50 @@ export interface RoutingConfig {
   cnTaskJitter?: boolean
   modelFallbackEnabled?: boolean
   modelFallbackMap?: Record<string, string[]>
+  aggregatePreferFree?: boolean
+  aggregatePriority?: Record<string, string[]>
+  aggregateCustomGroups?: CustomAggregateGroup[]
+  aggregateHiddenGroups?: string[]
+}
+
+export interface AggregateCandidateInfo {
+  provider: string
+  realId: string
+  realName: string
+  isFree: boolean
+  /** -1 表示上游未标注倍率 */
+  price: number
+  supportsImage: boolean
+  disabled: boolean
+  online?: boolean
+}
+
+export interface AggregateAvailableModel {
+  provider: string
+  realId: string
+  realName: string
+  isFree: boolean
+  price: number
+  disabled: boolean
+}
+
+export interface AggregateOverviewModel {
+  key: string
+  name: string
+  isBuiltin?: boolean
+  isCustomized?: boolean
+  candidates: AggregateCandidateInfo[]
+}
+
+export interface AggregateOverview {
+  ok: boolean
+  preferFree: boolean
+  priority: Record<string, string[]>
+  customGroups?: CustomAggregateGroup[]
+  hiddenGroups?: string[]
+  builtinKeys?: string[]
+  models: AggregateOverviewModel[]
+  availableModels?: AggregateAvailableModel[]
 }
 
 export interface UnifiedModelRule {
@@ -88,11 +138,22 @@ export function useSaveRouting() {
     mutationFn: (v) => api<{ config: RoutingConfig }>('/admin/config/routing', { json: v }).then((r) => r.config),
     onSuccess: (cfg) => {
       qc.setQueryData(['routing'], cfg)
+      qc.invalidateQueries({ queryKey: ['aggregate-overview'] })
+      qc.invalidateQueries({ queryKey: ['models'] })
       toast.success('路由与调度配置已保存', {
         description: '国内版和国际版分片都已生效。',
       })
     },
     onError: (e) => toast.error('保存失败', { description: e.message }),
+  })
+}
+
+export function useAggregateOverview(enabled = true) {
+  return useQuery({
+    queryKey: ['aggregate-overview'],
+    enabled,
+    queryFn: () => api<AggregateOverview>('/admin/models/aggregate'),
+    staleTime: 60_000,
   })
 }
 

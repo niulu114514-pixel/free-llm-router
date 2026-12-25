@@ -151,10 +151,10 @@ test('🔴 出站组装处必须真的带上 b3，且不得污染国内服头族
   assert.match(intl['X-B3-SpanId'] ?? '', HEX16)
   assert.equal(intl['X-B3-Sampled'], '1')
 
-  // ⚠️ 国内服（CodeBuddyIDE/1.106.1 那套）实测**仍然 200**，一个字符都不能被污染
+  // 国内服（WorkBuddy 5.13.1 桌面口径）带会话头族与 baggage，但绝不得带 b3 头（防止 CN 11-128 回归）
   const cn = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'buddy' })
   for (const name of Object.keys(cn)) {
-    assert.ok(!name.startsWith('X-Conversation-'), `国内服不得出现会话头：${name}`)
     assert.ok(!name.startsWith('X-B3-'), `国内服不得出现 b3 头：${name}`)
   }
+  assert.ok('X-Conversation-ID' in cn && 'X-Request-ID' in cn)
 })

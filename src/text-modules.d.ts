@@ -12,6 +12,10 @@ declare module '*.css.txt' {
   const content: string
   export default content
 }
+declare module '*.svg.txt' {
+  const content: string
+  export default content
+}
 
 // ⚠️ wrangler 内置的 CompiledWasm 默认规则
 // （`wrangler-dist/cli.js:150957`：`{ type: "CompiledWasm", globs: ["**/*.wasm"] }`）

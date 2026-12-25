@@ -16,7 +16,6 @@ const KIND_LABEL: Record<string, string> = {
   minimax: '用户码登录',
   loomy: '短信 / 微信登录',
   doubaowork: '豆包扫码登录',
-  croli: 'OAuth 授权登录',
 }
 export const loginKindLabel = (id: string) => KIND_LABEL[id] ?? '设备码登录'
 
@@ -29,7 +28,6 @@ const CALLBACK_HINT: Record<string, string> = {
 interface StartBody {
   state: string
   authUrl?: string
-  callbackMode?: 'paste'
   userCode?: string
   verificationUri?: string
   verificationUriComplete?: string
@@ -89,8 +87,8 @@ export function LoginFlow({ provider }: { provider: Provider }) {
     toast.success(`${provider.name} 账号已添加`, { description: who })
   }
 
-  // 轮询：每 3 秒一次，直到成功 / 失败 / 过期 / 组件卸载（粘贴回调模式不走自动轮询）
-  const pollToken = phase.kind === 'waiting' && phase.start.callbackMode !== 'paste' ? phase.start.state : ''
+  // 轮询：每 3 秒一次，直到成功 / 失败 / 过期 / 组件卸载
+  const pollToken = phase.kind === 'waiting' ? phase.start.state : ''
   useEffect(() => {
     if (!pollToken) return
     const buddyPath = provider.id === 'buddy' ? '/admin/login/poll' : '/admin/providers/login/poll'
@@ -187,7 +185,6 @@ export function LoginFlow({ provider }: { provider: Provider }) {
         providerId={provider.id}
         start={phase.start}
         message={phase.message}
-        onDone={finish}
         onCancel={reset}
       />
     )
@@ -235,18 +232,13 @@ function WaitingPrompt({
   providerId,
   start,
   message,
-  onDone,
   onCancel,
 }: {
   providerId: string
   start: StartBody
   message: string
-  onDone: (who: string) => void
   onCancel: () => void
 }) {
-  const [callbackInput, setCallbackInput] = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const [submitErr, setSubmitErr] = useState('')
   const verify = safeHref(start.verificationUriComplete || start.verificationUri)
   const auth = safeHref(start.authUrl)
   const qrLink = safeHref(start.qrUrl)
@@ -256,64 +248,6 @@ function WaitingPrompt({
     : safeHref(start.qrImageUrl)
   // SVG 二维码走 data: 图片渲染（CSP 已放行 img-src data:），不把服务端字符串注入 DOM
   const qrSvg = start.qrSvg ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(start.qrSvg) : ''
-
-  const submitCallback = async () => {
-    if (!callbackInput.trim()) return
-    setSubmitting(true)
-    setSubmitErr('')
-    try {
-      const r = await api<{ uid?: string; nickname?: string }>('/admin/providers/login/croli/complete', {
-        json: { state: start.state, callbackInput: callbackInput.trim(), realm: 'cn' },
-      })
-      onDone(r.nickname || r.uid || '登录成功')
-    } catch (e) {
-      setSubmitErr((e as Error).message)
-    } finally {
-      setSubmitting(false)
-    }
-  }
-
-  if (start.callbackMode === 'paste') {
-    return (
-      <div className="space-y-3 rounded-lg border p-4">
-        <p className="text-[13px]">
-          第 1 步：点击下方按钮打开授权页面（<strong>未注册也可在页面直接注册并登录</strong>）：
-        </p>
-        {auth && (
-          <div className="flex flex-wrap items-center gap-2">
-            <a href={auth} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm')}>
-              <ExternalLink /> 打开授权 / 注册页面
-            </a>
-            <Button variant="outline" size="sm" onClick={() => copy(auth, '授权链接')}>
-              <Copy /> 复制链接
-            </Button>
-          </div>
-        )}
-        <p className="text-muted-foreground text-xs leading-relaxed">
-          第 2 步：完成登录授权后，浏览器会跳转到 <code className="bg-muted rounded px-1 py-0.5">http://127.0.0.1:18616/callback?code=...</code>
-          （提示无法访问属于正常现象），直接复制浏览器地址栏的完整链接粘贴到下方并提交；首次注册的新账号会自动开户并领取初始积分。
-        </p>
-        <div className="flex gap-2">
-          <Input
-            placeholder="粘贴回调链接（http://127.0.0.1:18616/callback?code=...）或授权码"
-            value={callbackInput}
-            disabled={submitting}
-            onChange={(e) => setCallbackInput(e.target.value)}
-          />
-          <Button disabled={submitting || !callbackInput.trim()} onClick={() => void submitCallback()}>
-            {submitting && <Loader2 className="animate-spin" />}
-            完成登录
-          </Button>
-        </div>
-        {submitErr && <p className="text-danger text-xs break-words">{submitErr}</p>}
-        <div className="flex justify-end border-t pt-2">
-          <Button variant="ghost" size="sm" onClick={onCancel}>
-            取消
-          </Button>
-        </div>
-      </div>
-    )
-  }
 
   return (
     <div className="rounded-lg border p-4">
@@ -363,16 +297,14 @@ function WaitingPrompt({
           {CALLBACK_HINT[providerId] && <p className="text-muted-foreground mt-2 text-xs">{CALLBACK_HINT[providerId]}</p>}
         </>
       )}
-      {start.callbackMode !== 'paste' && (
-        <div className="mt-4 flex items-center justify-between gap-3 border-t pt-3">
-          <span className="text-muted-foreground flex items-center gap-2 text-[13px]">
-            <Loader2 className="size-3.5 animate-spin" /> {message}
-          </span>
-          <Button variant="ghost" size="sm" onClick={onCancel}>
-            取消
-          </Button>
-        </div>
-      )}
+      <div className="mt-4 flex items-center justify-between gap-3 border-t pt-3">
+        <span className="text-muted-foreground flex items-center gap-2 text-[13px]">
+          <Loader2 className="size-3.5 animate-spin" /> {message}
+        </span>
+        <Button variant="ghost" size="sm" onClick={onCancel}>
+          取消
+        </Button>
+      </div>
     </div>
   )
 }

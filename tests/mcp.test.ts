@@ -188,7 +188,7 @@ test('MCP：generate_video -> get_video_task 与 generate_3d -> get_3d_task 多�
 
     let lastVideoBody: Record<string, unknown> | undefined
     if (url.endsWith('/v2/videos/generations')) {
-      assert.equal(h.get('x-client-version'), '5.11.7', '国际媒体请求应发送国际 5.11.7 版本而非国内 5.11.3')
+      assert.equal(h.get('x-client-version'), '5.12.5', '国际媒体请求应发送国际 5.12.5 版本而非国内 5.13.1')
       assert.equal(h.get('x-client-product'), 'workbuddy-ai', '国际媒体请求绝不能泄漏国内 WorkBuddy 产品标识')
       assert.equal(h.get('origin'), 'https://www.workbuddy.ai', '国际媒体请求 Origin 必须为 www.workbuddy.ai')
       lastVideoBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>

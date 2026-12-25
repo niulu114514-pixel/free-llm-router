@@ -1253,11 +1253,11 @@ test('🔴 不是客户端的错就不要回 400（否则客户端以为是自�
   assert.equal(clientStatusFor(400, 'image_invalid'), 400, '图片无效是客户端该改的')
 })
 
-test('⚠️ 客户端版本号必须与仓库内 5.11.3 分发包依据一致，且同仓库同源无自相矛盾', () => {
-  // 国内桌面分发包升级至 5.11.3 / CLI 2.176.0（`2fa6876`），`realtime.ts` 引用同源 `DESKTOP_VERSION`。
+test('⚠️ 客户端版本号必须与仓库内 5.13.1 分发包依据一致，且同仓库同源无自相矛盾', () => {
+  // 国内桌面分发包升级至 5.13.1 / CLI 2.185.0，`realtime.ts` 引用同源 `DESKTOP_VERSION`。
   const src = readFileSync('src/upstream/headers.ts', 'utf8')
-  assert.ok(/export const CLIENT_VERSION = '5\.11\.3'/.test(src), 'CLIENT_VERSION 应为 5.11.3')
-  assert.ok(/export const CLI_VERSION = '2\.176\.0'/.test(src), 'CLI_VERSION 应为 2.176.0')
+  assert.ok(/export const CLIENT_VERSION = '5\.13\.1'/.test(src), 'CLIENT_VERSION 应为 5.13.1')
+  assert.ok(/export const CLI_VERSION = '2\.185\.0'/.test(src), 'CLI_VERSION 应为 2.185.0')
   assert.ok(!/CLIENT_VERSION = '5\.5\.[46]'/.test(src), '不得残留旧的 5.5.4/5.5.6')
   // 同仓库内保持同源引用，不硬编码旧版本
   const rt = readFileSync('src/upstream/realtime.ts', 'utf8')
@@ -1431,58 +1431,43 @@ test("⚠️ 国际版的「首条必须是 system」判据必须把 developer �
   assert.ok(/firstRole === 'developer'/.test(block), '⚠️ developer 也必须视同 system')
 })
 
-test('🔴 国内版与国际版的 chat 头必须是**两套不同取值**（不能套用）', () => {
-  // ## 实测缺陷：我一度把国际版的值套到国内版上
-  //
-  // 参考实现（`deepseek-harness-codearts/src/product.ts`）里两个产品是
-  // **完全不同的客户端形态**，不是同一个模板换段：
-  //
-  // | 项 | 国内版 CodeBuddy（`id:'buddy'`） | 国际版 WorkBuddy |
-  // |---|---|---|
-  // | `userAgent` | **`CodeBuddyIDE/1.106.1`** | `WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0` |
-  // | `attributionName`（三个归属头共用） | **`CodeBuddy`** | `WorkBuddy` |
-  // | `clientVersion` | **`1.106.1`** | `5.11.7` |
-  // | `apiDomain` | `copilot.tencent.com` | `www.workbuddy.ai` |
-  // | `productCode` | `codebuddy` | `SaaS`（改发 `X-Product`） |
+test('🔴 国内版与国际版的 chat 头必须是各自对应的桌面端 5.13.1 / 5.12.5 指纹（不得混拼）', () => {
   const dom = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'buddy' })
   const intl = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'workbuddy' })
 
-  // ⚠️ UA 是完全不同的格式（国内版不含 `WorkBuddy`）
-  assert.equal(dom['User-Agent'], 'CodeBuddyIDE/1.106.1', '国内版 UA 必须是 IDE 形态')
-  // 国际服对齐 5.11.7 国际分发包（CLI/2.176.0）+ 会话头族身份。
-  // UA 中段是**小写** `workbuddy-ai`，不是旧的 `WorkBuddy AI` —— 旧值一律回 11-128。
+  assert.equal(dom['User-Agent'], 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0', '国内版 UA 必须对齐 WorkBuddy CN 5.13.1')
   assert.equal(
-    intl['User-Agent'], 'WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0',
-    '国际版 UA 必须逐字对齐 5.11.7 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.176.0）',
+    intl['User-Agent'], 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0',
+    '国际版 UA 必须逐字对齐 5.12.5 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.181.0）',
   )
-  // ⚠️ UA 里的版本号必须与 X-IDE-Version 一致 —— 同一请求里两个版本号
-  // 正是「渠道指纹」最容易露馅的地方。
-  assert.equal(intl['X-IDE-Version'], '5.11.7')
-  assert.ok(intl['User-Agent']?.includes('5.11.7'), 'UA 与 X-IDE-Version 必须同版本')
+  assert.equal(dom['X-IDE-Version'], '5.13.1', '国内版版本是 5.13.1')
+  assert.equal(intl['X-IDE-Version'], '5.12.5', '国际版版本是 5.12.5')
+  assert.ok(dom['User-Agent']?.includes('5.13.1'), '国内 UA 与 X-IDE-Version 必须同版本')
+  assert.ok(intl['User-Agent']?.includes('5.12.5'), '国际 UA 与 X-IDE-Version 必须同版本')
 
-  // ⚠️ 归属三头在国内版是 `CodeBuddy`
-  assert.equal(dom['X-IDE-Name'], 'CodeBuddy', '国内版归属名是 CodeBuddy')
-  assert.equal(dom['X-IDE-Type'], 'CodeBuddy')
-  assert.equal(dom['X-Product'], 'CodeBuddy')
+  assert.equal(dom['X-IDE-Name'], 'WorkBuddy')
+  assert.equal(dom['X-IDE-Type'], 'WorkBuddy')
+  assert.equal(dom['X-Product'], 'SaaS')
   assert.equal(intl['X-IDE-Name'], 'WorkBuddy')
+  assert.equal(intl['X-Product'], 'SaaS')
 
-  // ⚠️ 版本号不同
-  assert.equal(dom['X-IDE-Version'], '1.106.1', '国内版版本是 1.106.1')
-  assert.equal(intl['X-IDE-Version'], '5.11.7', '国际版版本是 5.11.7')
-
-  // X-Domain 必须与端点一致
-  assert.equal(dom['X-Domain'], 'copilot.tencent.com')
+  assert.equal(dom['X-Domain'], 'www.workbuddy.cn')
   assert.equal(intl['X-Domain'], 'www.workbuddy.ai')
-  assert.equal(dom['X-Product-Code'], 'codebuddy')
-  assert.ok(!('X-Product-Code' in intl), '国际服不再发 X-Product-Code（实测不需要）')
-  assert.equal(intl['X-Product'], 'SaaS', 'X-Product 是部署类型，不是产品名')
+  assert.equal(dom['X-Private-Data'], 'false')
+  assert.equal(intl['X-Private-Data'], 'true')
+  assert.equal(dom['X-Client-Version'], '5.13.1')
+  assert.equal(dom['X-Client-Product'], 'WorkBuddy')
+  assert.equal(intl['X-Client-Version'], '5.12.5')
+  assert.equal(intl['X-Client-Product'], 'workbuddy-ai')
+  assert.ok(!('X-Product-Code' in dom), '国内桌面端 chat 不再发 X-Product-Code')
+  assert.ok(!('X-Product-Code' in intl), '国际服不再发 X-Product-Code')
 
-  // ⚠️ 参考实现只发这 11 个（多发的头是 Go 侧口径，国际版端点不认）
   assert.equal(dom['Accept'], 'text/event-stream', 'Accept 必须精确（不能带 json 偏好）')
-  assert.ok(!('Origin' in dom), '⚠️ 不得发 Origin（Go 侧口径，参考实现不发）')
-  assert.ok(!('X-Machine-ID' in dom), '⚠️ 不得发 X-Machine-ID')
-  assert.ok(!('X-Conversation-Request-ID' in dom), '⚠️ 不得发 X-Conversation-Request-ID')
-  assert.equal(dom['Authorization'], 'Bearer tok', '只保留 Authorization')
+  assert.ok(!('Origin' in dom), '不得发 Origin')
+  assert.ok(!('X-Machine-ID' in dom), '未传 machineId 时不得臆造 X-Machine-ID')
+  assert.ok(!('X-B3-TraceId' in dom), '国内版绝不得发 b3 头')
+  assert.equal(dom['Authorization'], 'Bearer tok')
+  assert.equal(dom['X-User-Id'], 'u')
 })
 
 test('🔴 鉴权失败判据必须认 `invalid access token`（正则跨度写窄会导致续期静默失效）', () => {

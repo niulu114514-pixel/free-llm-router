@@ -4,12 +4,12 @@
 
 **[English](./README.md) | 简体中文**
 
-**把 18 家大模型供应商的账号池，汇成统一的 OpenAI + Anthropic 兼容 API 网关。**
+**把 17 家大模型供应商的账号池，汇成统一的 OpenAI + Anthropic 兼容 API 网关。**
 
 智能选号 · 冷却与容灾 · 11-128 抢救与 6004 降级链 · SQLite 索引日志与真实扣分账本 · 签到与自动任务 · 生图 / 视频 / 混元 3D / 语音 / 联网检索 · 现代化管理面板
 
 ![OpenAI & Anthropic 兼容](https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-412991)
-![18 家供应商](https://img.shields.io/badge/%E4%BE%9B%E5%BA%94%E5%95%86-18%20%E5%AE%B6-orange)
+![17 家供应商](https://img.shields.io/badge/%E4%BE%9B%E5%BA%94%E5%95%86-17%20%E5%AE%B6-orange)
 ![本地版支持](https://img.shields.io/badge/%E6%9C%AC%E5%9C%B0%E7%89%88-Windows%20%7C%20macOS%20%7C%20Linux-0078D4)
 ![Node](https://img.shields.io/badge/Node-%E2%89%A5%2022.13-339933)
 ![双运行时](https://img.shields.io/badge/%E8%BF%90%E8%A1%8C%E6%97%B6-Node.js%20%7C%20Cloudflare%20Workers-F38020)
@@ -25,7 +25,7 @@
 ## 目录
 
 - [核心特性](#核心特性)
-- [支持的 18 家供应商](#支持的-18-家供应商)
+- [支持的 17 家供应商](#支持的-17-家供应商)
 - [快速开始](#快速开始)
   - [方式 A：本地版（无需服务器）](#方式-a本地版无需服务器)
   - [方式 B：VPS / NAS / Docker](#方式-bvps--nas--docker)
@@ -63,30 +63,31 @@
 
 ---
 
-## 支持的 18 家供应商
+## 支持的 17 家供应商
 
-全部 18 家供应商均采用 **100% 纯 Web Standard API** 实现（`src/providers/` 零 `node:*` 依赖），一套源码同时运行于 Node.js 与 Cloudflare Workers。
+全部 17 家供应商均采用 **100% 纯 Web Standard API** 实现（`src/providers/` 零 `node:*` 依赖），一套源码同时运行于 Node.js 与 Cloudflare Workers。
 
 | # | 供应商 ID | 平台名称 | 登录 / 导入方式 | 余额 | 签到 / 任务 | 协议与模型亮点 |
 |---:|---|---|---|---|---|---|
 | 1 | `buddy` | CodeBuddy / WorkBuddy（国内版） | 设备码 / 粘贴凭据 | 支持 | 支持（动态剪枝） | 默认渠道，完整成长任务/旅行/盲盒，支持 3D/语音/检索 |
 | 2 | `workbuddy` | WorkBuddy（国际版） | 设备码 / 粘贴凭据 | 支持 | 支持（网页活跃） | `5.11.7` 桌面身份、`-sg` 实时自适应、生图/视频/3D |
 | 3 | `doubaowork` | **字节豆包工作（DoubaoWork）** | 扫码登录 / Cookie 导入 | 支持 | 只读查询（防作废） | `0.01x` DeepSeek V4.1 Flash / 豆包 2.1 Lite、HTTP 200 额度墙拦截 |
-| 4 | `croli` | **鳄鱼头 Croli AI** | Clerk OAuth PKCE / `auth.json` / `csk_` | 支持 | 支持（+300/天） | 零桌面端、纯 Web Crypto P-256 DER 设备自注册与签名、签到+首聊 |
-| 5 | `raccoon` | 商汤小浣熊（Raccoon） | 微信扫码 / 凭据导入 | 支持 | 支持（+300/天） | `v1.1.0` 桌面头、自动 `iam/confirm`、20% 寿命续期、`max_tokens` 夹紧 |
-| 6 | `zcode` | 智谱 ZCode（`z.ai`） | 凭据导入 / OAuth | 支持 | — | `4.1.2` + 4.0 同代身份块防 3012、CDN `GLM-5.4`（512K/128K） |
-| 7 | `qoder` | 阿里 Qoder（国际版） | PKCE 设备码 | 支持 | 可选 | COSY `1.1.79`、合并 `app` 场景解锁 `QoDuck`/`HungerG`、身份句清洗 |
-| 8 | `qodercn` | 阿里 Qoder（中国版） | PKCE 设备码 | 支持 | 支持 | 真实国内目录键（`qfmodel`/`qmodel_38max`/`dfmodel`/`gmodel`） |
-| 9 | `codearts` | 华为云 CodeArts | 凭据导入 / STS+DPoP | 支持 | 支持（含活动 34） | 官方 UA 防 WAF、DPoP `iat-60s`、9.5 MiB 图片/上下文护栏、5xx 重试 |
-| 10 | `trae` | 字节 TRAE SOLO（国内版） | 凭据导入 | 支持 | 支持 | 补 `session_id` 修 `2001`、工具 Schema 根级 `object` 修 `4027` |
-| 11 | `minimax` | MiniMax Code（国内版） | 用户码 / 导入 | 支持 | 支持 | `page_size=100` 修复余额分页截断少算 |
-| 12 | `lobsterai` | 有道龙虾（LobsterAI） | 凭据导入 | 支持 | 支持 | 动态版本、Agentic 能力头、三步签到 |
-| 13 | `loomy` | 讯飞办公助手（Loomy） | 短信 / 微信扫码 | 支持 | 支持 | `deepseek-v4.1-flash-1017` wire ID 对齐与下线模型清理 |
-| 14 | `cline` | Cline（WorkOS） | 用户码 / `workos:` | 支持 | — | 免费模型含 `cline-free/minimax-m3.1-flash`（128K 输出） |
-| 15 | `opencode` | OpenCode Zen | 匿名 / API Key | — | — | 迁移 `/inference` + `opencode/latest/2.1.1/cli` UA、清理废弃模型 |
-| 16 | `gemini` | Google Gemini / Code Assist | API Key（`AIza...`）/ OAuth | — | — | 官方 OpenAI 兼容 + Cloud Code Assist 双线 |
-| 17 | `modelscope` | 魔搭社区（国内 / 国际） | Token（`ms-...`） | 支持 | — | 过滤 8 条僵尸模型、补 `include_usage`、支持 `.cn` 与 `.ai` 站 |
-| 18 | `meoo` | 阿里秒悟（Meoo） | AK（`meoo_...`）/ Cookie | 支持 | Cookie / 只读 | 清理不兼容模型，仅保留兼容网关真实支持模型 |
+| 4 | `raccoon` | 商汤小浣熊（Raccoon） | 微信扫码 / 凭据导入 | 支持 | 支持（+3000 登录奖励 / 人工签到日去重） | `v1.3.0` + `box-agent` 对话头（剥离设备 ID）、Kimi-K3 采样约束、`200009`/`1000007`/`100041` |
+| 5 | `zcode` | 智谱 ZCode（`z.ai`） | 凭据导入 / OAuth | 支持 | — | `4.2.0` + 4.0 同代身份块防 3012、CDN `GLM-5.4`（512K/128K） |
+| 6 | `qoder` | 阿里 Qoder（国际版） | PKCE 设备码 | 支持 | 可选 | COSY `1.1.79`、合并 `app` 场景解锁 `QoDuck`/`HungerG`、身份句清洗 |
+| 7 | `qodercn` | 阿里 Qoder（中国版） | PKCE 设备码 | 支持 | 支持 | 真实国内目录键（`qfmodel`/`qmodel_38max`/`dfmodel`/`gmodel`） |
+| 8 | `codearts` | 华为云 CodeArts | 凭据导入 / STS+DPoP | 支持 | 支持（含活动 34） | 官方 UA 防 WAF、DPoP `iat-60s`、CloudWAF/参数/`top_p` 护栏、9.5 MiB 图片护栏 |
+| 9 | `trae` | 字节 TRAE SOLO（国内版） | 凭据导入 | 支持 | 支持 | 补 `session_id` 修 `2001`、工具 Schema 根级 `object` 修 `4027`、`4011` 限流退避 |
+| 10 | `minimax` | MiniMax Code（国内版） | 用户码 / 导入 | 支持 | 支持 | `page_size=100` 修复余额分页截断少算 |
+| 11 | `lobsterai` | 有道龙虾（LobsterAI） | 凭据导入 | 支持 | 支持 | 动态版本、`40302` 受限隔离、按账号 singleflight 续期防互相作废 |
+| 12 | `loomy` | 讯飞办公助手（Loomy） | 短信 / 微信扫码 | 支持 | 支持 | `deepseek-v4.1-flash-1214` wire ID 对齐（`1017` 已下线过滤） |
+| 13 | `cline` | Cline（WorkOS） | 用户码 / `workos:` | 支持 | — | 免费模型含 `cline-free/minimax-m3.1-flash`（128K 输出） |
+| 14 | `opencode` | OpenCode Zen | 匿名 / API Key | — | — | 迁移 `/inference` + `opencode/latest/2.1.1/cli` UA、清理废弃模型 |
+| 15 | `gemini` | Google Gemini / Code Assist | API Key（`AIza...`）/ OAuth | — | — | 官方 OpenAI 兼容 + Cloud Code Assist 双线 |
+| 16 | `modelscope` | 魔搭社区（国内 / 国际） | Token（`ms-...`） | 支持 | — | 过滤 8 条僵尸模型、补 `include_usage`、支持 `.cn` 与 `.ai` 站 |
+| 17 | `meoo` | 阿里秒悟（Meoo） | AK（`meoo_...`）/ Cookie | 支持 | Cookie / 只读 | 清理不兼容模型，仅保留兼容网关真实支持模型 |
+
+> 注：Croli 支持已于 v2.3.0 移除（含供应商、登录流程、出口池与界面）。
 
 ---
 
@@ -139,7 +140,7 @@ npm run deploy
 - **鉴权头**：`Authorization: Bearer <主密钥或子密钥>` 或 `x-api-key: <密钥>`
 - **模型命名规范**：
   - 裸模型名 → 默认走国内 `buddy`（如 `deepseek-v4.1-flash`）
-  - 指定渠道 → `<供应商>/<模型名>`（如 `workbuddy/kimi-k3`、`doubaowork/seed-lite-7b`、`croli/gpt-6.1-sol`、`zcode/GLM-5.4`）
+  - 指定渠道 → `<供应商>/<模型名>`（如 `workbuddy/kimi-k3`、`doubaowork/seed-lite-7b`、`zcode/GLM-5.4`）
   - 跨渠道聚合 → `aggregate/deepseek-v4-1-flash`、`aggregate/auto`
   - 统一模型别名 → 在面板「配置 → 统一模型映射」中自定义
 
@@ -200,16 +201,15 @@ CN_UPSTREAM_PROXY=http://127.0.0.1:18118
 
 | 对应渠道 / 模块 | GitHub 上游参考仓库 | 同步基线与参考要点 |
 |---|---|---|
-| **WorkBuddy / Buddy / 网关 / 小浣熊** | [`niyouqianma/workbuddy2api-hub`](https://github.com/niyouqianma/workbuddy2api-hub) | 已同步至 `v2.5.2`（2026-12-10）：`5.11.7` 国际版头、`11-128` 三阶抢救、`6004` 降级链、`invalid_grant` 诊断、去 `choices:[]`、HTTP 500 延迟刷新、去 `hy3`、`-sg` 自适应、小浣熊 `v1.1.0` |
-| **多供应商核心母本** | [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) | 已同步至 2026-12-09：Raccoon `iam/confirm` 与 `setting_info` 签到、ZCode `4.1.2` + CDN `GLM-5.4`、Qoder `1.1.79` + `app` 场景、CodeArts UA/DPoP/TM 错误码、TRAE `session_id`/tools 归一、MiniMax `page_size=100`、ModelScope `.ai` 与僵尸模型过滤、OpenCode `/inference`、Cline 与 Loomy 更新 |
+| **WorkBuddy / Buddy / 网关 / 小浣熊** | [`niyouqianma/workbuddy2api-hub`](https://github.com/niyouqianma/workbuddy2api-hub) | 已同步至 `v2.8.1`（2026-12-20）：`5.11.7` 国际版头、`11-128` 三阶抢救、`6004` 降级链、小浣熊 `v1.3.0` + `box-agent`（对话头剥离设备 ID、Kimi-K3 采样约束、`200009`/`1000007`/`100041`、0 分账单跳过）、CodeArts CloudWAF/参数/`top_p` 护栏、`/v1/messages` 顶层 `effort` + `adaptive` 思考、裸 `cch=` 清洗 |
+| **多供应商核心母本** | [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) | 已同步至 2026-12-20：LobsterAI `40302` 受限隔离与续期 singleflight、Raccoon `iam/confirm`、ZCode `4.2.0` + CDN `GLM-5.4`、Qoder `1.1.79`、CodeArts UA/DPoP/TM 错误码、TRAE `session_id`/tools/`4011`、MiniMax `page_size=100`、ModelScope `.ai` 与僵尸模型过滤、OpenCode `/inference`、Cline 与 Loomy 更新 |
 | **字节豆包工作（DoubaoWork）** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | 已同步至 2026-12-17：Cookie 导入默认 web 档（`aid=497858`）、扫码 `2156` 频控可重试、`launch` 补齐 `web_id`/`ttwid`、`brief_list` + `/chat/` SSR `modeSelectData` 目录、工具调用桥接、SSE `10040/10000` 分离、HTTP 200 额度墙拦截、三接口额度聚合、只读签到（`requiresManual`） |
-| **鳄鱼头 Croli AI** | [`DaBinBinah/croli-bridge`](https://github.com/DaBinBinah/croli-bridge)<br>[`quinn929/magpie-croli-free`](https://github.com/quinn929/magpie-croli-free)<br>[`MYCF711/magpie-croli`](https://github.com/MYCF711/magpie-croli)<br>[`qaz139688/magpie-croli`](https://github.com/qaz139688/magpie-croli) | 已同步至 `croli-bridge v0.1.7` / `magpie-croli-free v0.6.3`（2026-12-10）：Clerk OAuth PKCE、零客户端纯 Web Crypto P-256 DER 设备自注册与请求签名、`Croli/0.0.22` UA、每日签到+首聊（+300/天） |
 | **阿里 Qoder / QoderCN** | [`shuishuipingan/qoder2api-hub`](https://github.com/shuishuipingan/qoder2api-hub)<br>[`EchoPing07/Qoder-2API-Go`](https://github.com/EchoPing07/Qoder-2API-Go)<br>[`Zhengyuuuui/qoder2api`](https://github.com/Zhengyuuuui/qoder2api) | 已同步至 2026-12-17：`112`/`pricingUrl` 归额度族（不再误触发续期）、排队预算 300s 且不封顶单次等待、`Cosy-Version: 0.4.8`、国际版最小机器头重试 + 国内版 `/daily-check-in` 兜底 |
-| **智谱 ZCode** | [`dengyie/zcode2api`](https://github.com/dengyie/zcode2api)<br>[`D3-vin/Zcode2Api`](https://github.com/D3-vin/Zcode2Api) | `v2.7.96` / `v1.1.3`（2026-12-06）：`4.1.2` 三段版本、CDN `GLM-5.4`、`3012` 分类 |
-| **华为云 CodeArts** | [`HITZY2002/codearts2api`](https://github.com/HITZY2002/codearts2api)<br>[`hulibuld/dsh-get-it-for-free`](https://github.com/hulibuld/dsh-get-it-for-free) | `2026-12-09`：活动 ID `34`、`deepseek-v4.1-flash-1017`、`maas_type: benefit` 回退 |
-| **字节 TRAE** | [`NextAgentX/qoder-trae-workbuddy-switch`](https://github.com/NextAgentX/qoder-trae-workbuddy-switch)<br>[`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub) | `2026-12-10` / `v1.9.0`：SOLO 通道扩展与下线模型过滤 |
+| **智谱 ZCode** | [`dengyie/zcode2api`](https://github.com/dengyie/zcode2api)<br>[`D3-vin/Zcode2Api`](https://github.com/D3-vin/Zcode2Api) | `v2.7.96` / `v1.1.5`（2026-12-16）：`4.2.0` 三段版本、CDN `GLM-5.4`、`3012` 分类 |
+| **华为云 CodeArts** | [`HITZY2002/codearts2api`](https://github.com/HITZY2002/codearts2api)<br>[`hulibuld/dsh-get-it-for-free`](https://github.com/hulibuld/dsh-get-it-for-free) | `2026-12-20`：活动 ID `34`、`deepseek-v4.1-flash-1017`、`maas_type: benefit` 回退、CloudWAF/参数/`top_p` 护栏 |
+| **字节 TRAE** | [`NextAgentX/qoder-trae-workbuddy-switch`](https://github.com/NextAgentX/qoder-trae-workbuddy-switch)<br>[`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub) | `2026-12-18` / `v1.11.0`：SOLO 通道扩展、下线模型过滤、`4011` 限流提示与轮换 |
 | **阿里秒悟 Meoo** | [`rsfree/meoo2api`](https://github.com/rsfree/meoo2api)<br>[`LazyBonesLZY/meoo2api`](https://github.com/LazyBonesLZY/meoo2api) | `v0.0.27`（2026-11-23）：兼容网关模型白名单与 Cookie/AK 签到边界 |
-| **Loomy / OpenCode / Gemini** | [`xingluoyuankong/loomy2api`](https://github.com/xingluoyuankong/loomy2api)<br>[`Nystic-Shadow/Opencode2api`](https://github.com/Nystic-Shadow/Opencode2api)<br>[`router-for-me/CLIProxyAPI`](https://github.com/router-for-me/CLIProxyAPI) | `2026-12-10`：Loomy `1017` wire ID、OpenCode `/inference`、Gemini 流式 usage 兼容 |
+| **Loomy / OpenCode / Gemini** | [`xingluoyuankong/loomy2api`](https://github.com/xingluoyuankong/loomy2api)<br>[`Nystic-Shadow/Opencode2api`](https://github.com/Nystic-Shadow/Opencode2api)<br>[`router-for-me/CLIProxyAPI`](https://github.com/router-for-me/CLIProxyAPI) | `2026-12-20`：Loomy `1214` wire ID（`1017` 下线）、OpenCode `/inference`、Gemini 流式 usage 兼容 |
 
 第三方协议声明详见 [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md)。
 

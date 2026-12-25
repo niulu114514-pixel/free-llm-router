@@ -221,8 +221,23 @@ export class TaskRunnerDO extends DurableObject<Env> {
       // 且只在必要时发生）。放在 try 内是为了让取凭据失败也如实落到该步的
       // error 里，不静默。
       let accessToken = effectiveAccessToken(context.accessToken, '')
+      const pool = this.env.ACCOUNT_POOL.get(this.env.ACCOUNT_POOL.idFromName(context.realm))
+      const accounts = await pool.listAccounts(context.realm, now).catch((err) => {
+        console.warn('[taskrunner] listAccounts failed, skipping pre-flight state check:', err instanceof Error ? err.message : String(err))
+        return []
+      })
+      const accountState = accounts.find((a) => a.uid === context.uid)
+      if (accountState?.disabled === true || accountState?.needsRelogin === true) {
+        const stopReason = accountState.disabled ? '账号已禁用，中止剩余步骤' : '账号需重新登录，中止剩余步骤'
+        state.queue = []
+        state.done.push({ code: step.code, action: step.action, ok: false, detail: stopReason })
+        state.lastError = stopReason
+        state.finished = true
+        state.updatedAt = Date.now()
+        await this.save(state)
+        return
+      }
       if (needsCredentialFetch(context.accessToken)) {
-        const pool = this.env.ACCOUNT_POOL.get(this.env.ACCOUNT_POOL.idFromName(context.realm))
         const credential = (await pool.getCredential(context.uid)) as { accessToken?: unknown } | undefined
         accessToken = effectiveAccessToken(
           context.accessToken,
@@ -309,7 +324,9 @@ export class TaskRunnerDO extends DurableObject<Env> {
     // 排下一步：用本步声明的 delayMs 表达反风控间隔。
     // ⚠️ 等待期间 DO 应进入 idle；不要在这里 await 一个 sleep（会白烧 CPU 预算）。
     if (!state.finished && state.queue.length > 0) {
-      await this.ctx.storage.setAlarm(now + Math.max(0, step.delayMs))
+      // ⚠️ 用**本步结束时刻**而非进入本步的 `now`：verifyAndClaim（~12s）等长步骤
+      // 结束后 `now + delayMs` 早已是过去时刻，setAlarm 会立即触发，反风控间隔归零。
+      await this.ctx.storage.setAlarm(Date.now() + Math.max(0, step.delayMs))
     }
   }
 

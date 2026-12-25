@@ -263,7 +263,7 @@ const ACTIONS: Record<string, ActionHandler> = {
     )
     if (r.ok) {
       await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(ctx.realm))
-        .noteCheckinDone(ctx.uid, ctx.now)
+        .noteIntlChatDone(ctx.uid, ctx.now)
         .catch(() => {})
     }
     return { ok: r.ok, detail: r.conversationId === '' ? r.detail : `${r.detail}（会话 ${r.conversationId}）` }
@@ -552,9 +552,11 @@ const ACTIONS: Record<string, ActionHandler> = {
         ['5', '代码评审'],
       ]
       let sent = 0
+      const currentOffset = Math.max(0, task?.current ?? 0)
       for (let i = 0; i < need; i += 1) {
         const ids = newIds()
-        const [tplId, tplName] = TEMPLATES[i % TEMPLATES.length] as [string, string]
+        // 按已有进度偏移选取不同模板 ID（同一个 id 重复上报只算 1 次）
+        const [tplId, tplName] = TEMPLATES[(currentOffset + i) % TEMPLATES.length] as [string, string]
         const events = desktopTemplateUseEvents({
           conversationId: ids.conversationId,
           requestId: ids.requestId,
@@ -1090,15 +1092,12 @@ const ACTIONS: Record<string, ActionHandler> = {
       if (status.lotteryChances <= 0) {
         return { ok: true, detail: '没有可抽奖次数' }
       }
-      // ⚠️ 上限 20 次：上游单次最多接受这么多，且避免「次数被误报成极大值」时
-      // 在一步里打上百次上游（会触发风控，也超 10ms CPU 预算）。
-      const result = await drawAllLottery({ uid: ctx.uid, accessToken: ctx.accessToken }, env, 20, 20)
+      const targetDraws = Math.min(status.lotteryChances, 20)
+      const result = await drawAllLottery({ uid: ctx.uid, accessToken: ctx.accessToken }, env, targetDraws, targetDraws)
       if (result.drawn > 0) {
         return { ok: true, detail: `抽了 ${result.drawn} 次：${result.details.slice(0, 3).join('；')}` }
       }
-      // 单次兜底：批量接口在某些账号形态下不可用，单抽一次再试。
-      const one = await lotteryDraw({ uid: ctx.uid, accessToken: ctx.accessToken }, env)
-      return { ok: true, detail: one.drawn ? `已抽奖（${one.detail}）` : `无可抽次数（${one.detail}）` }
+      return { ok: true, detail: `无可抽次数（已尝试 ${targetDraws} 次）` }
     } catch (error) {
       return { ok: false, detail: describeError(error, '抽奖') }
     }
@@ -1127,8 +1126,8 @@ const ACTIONS: Record<string, ActionHandler> = {
         streakStatus({ uid: ctx.uid, accessToken: ctx.accessToken }, env),
         fetchHeatmap({ uid: ctx.uid, accessToken: ctx.accessToken }, env),
       ])
-      // `launchDate` 不在 streakStatus 的返回里，直接读原始字段。
-      const launchDate = await readStreakLaunchDate({ uid: ctx.uid, accessToken: ctx.accessToken }, env)
+      // 优先复用 streakStatus 已带回的 launch_date，避免冗余多打一次 /activity/growth/streak
+      const launchDate = streak.launchDate ?? ''
 
       const candidates = makeupCandidates({
         today: heatmap.today,
@@ -1165,14 +1164,11 @@ const ACTIONS: Record<string, ActionHandler> = {
       // ⚠️ 对齐 `L0NE-6/WorkBuddy-Daily` `db08e48` 状态机保护：
       // 开盲盒会覆盖当前伙伴的旅行记录！若上一趟旅行已归来（`arrived`），必须先带 `record_id` 领奖；
       // 仅当状态确认处于 `idle`（或状态接口未返回明确非 idle 态）时才允许开盒。
-      let ts = await travelStatus({ uid: ctx.uid, accessToken: ctx.accessToken }, env).catch(
-        () => ({ state: 'idle', dailyLimitReached: false, destination: '' }) as Awaited<ReturnType<typeof travelStatus>>,
-      )
+      // 查旅行状态失败时严禁假装 idle（否则 buddyOpen 会直接覆盖未领奖励的旅行记录）
+      let ts = await travelStatus({ uid: ctx.uid, accessToken: ctx.accessToken }, env)
       if (ts.state === 'arrived') {
         await travelClaim({ uid: ctx.uid, accessToken: ctx.accessToken }, env, ts.recordId).catch(() => {})
-        ts = await travelStatus({ uid: ctx.uid, accessToken: ctx.accessToken }, env).catch(
-          () => ({ state: 'idle', dailyLimitReached: false, destination: '' }) as Awaited<ReturnType<typeof travelStatus>>,
-        )
+        ts = await travelStatus({ uid: ctx.uid, accessToken: ctx.accessToken }, env)
       }
       if (ts.state !== '' && ts.state !== 'idle') {
         return {

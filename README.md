@@ -4,12 +4,12 @@
 
 **English | [简体中文](./README.zh-CN.md)**
 
-**Aggregate 18 multi-provider LLM account pools into a single OpenAI + Anthropic compatible API gateway.**
+**Aggregate 17 multi-provider LLM account pools into a single OpenAI + Anthropic compatible API gateway.**
 
 Smart Routing · Cooldown & Failover · 11-128 Rescue & 6004 Fallback · SQLite Indexed Logs & Credit Ledger · Auto Check-in & Tasks · Image / Video / 3D / TTS·ASR / Web Search · Modern Web Console
 
 ![OpenAI & Anthropic Compatible](https://img.shields.io/badge/API-OpenAI%20%2B%20Anthropic-412991)
-![18 Providers](https://img.shields.io/badge/Providers-18-orange)
+![17 Providers](https://img.shields.io/badge/Providers-17-orange)
 ![Local Release](https://img.shields.io/badge/Local-Windows%20%7C%20macOS%20%7C%20Linux-0078D4)
 ![Node](https://img.shields.io/badge/Node-%E2%89%A5%2022.13-339933)
 ![Runtime](https://img.shields.io/badge/Runtime-Node.js%20%7C%20Cloudflare%20Workers-F38020)
@@ -25,7 +25,7 @@ Smart Routing · Cooldown & Failover · 11-128 Rescue & 6004 Fallback · SQLite 
 ## Table of Contents
 
 - [Highlights](#highlights)
-- [Supported Providers (18)](#supported-providers-18)
+- [Supported Providers (17)](#supported-providers-17)
 - [Quick Start](#quick-start)
   - [Option A: Local Desktop Edition (No Server Needed)](#option-a-local-desktop-edition-no-server-needed)
   - [Option B: VPS / NAS / Docker](#option-b-vps--nas--docker)
@@ -63,30 +63,31 @@ Smart Routing · Cooldown & Failover · 11-128 Rescue & 6004 Fallback · SQLite 
 
 ---
 
-## Supported Providers (18)
+## Supported Providers (17)
 
-All 18 providers are implemented with **100% Web Standard APIs** (zero `node:*` dependencies in `src/providers/`), sharing the exact same codebase across Node.js and Cloudflare Workers.
+All 17 providers are implemented with **100% Web Standard APIs** (zero `node:*` dependencies in `src/providers/`), sharing the exact same codebase across Node.js and Cloudflare Workers.
 
 | # | Provider ID | Platform | Auth / Import | Balance | Check-in / Tasks | Highlights |
 |---:|---|---|---|---|---|---|
 | 1 | `buddy` | CodeBuddy / WorkBuddy (CN) | Device Code / Paste JSON | Yes | Yes (Dynamic Pruning) | Default provider, full growth/checkin/travel tasks, 3D/TTS/ASR/Search |
 | 2 | `workbuddy` | WorkBuddy (Global) | Device Code / Paste JSON | Yes | Yes (`intlDaily`) | `5.11.7` desktop identity, `-sg` live adaptation, Image/Video/3D |
 | 3 | `doubaowork` | DoubaoWork (ByteDance) | QR Login / Cookie Import | Yes | Read-only Status | `0.01x` DeepSeek V4.1 Flash & Doubao 2.1 Lite, HTTP 200 quota-wall guard |
-| 4 | `croli` | Croli AI | Clerk OAuth PKCE / `auth.json` / `csk_` | Yes | Yes (+300/day) | Zero-client Web Crypto P-256 DER device auto-registration & signing |
-| 5 | `raccoon` | SenseTime Raccoon | WeChat QR / Import | Yes | Yes (+300/day) | `v1.1.0` headers, auto `iam/confirm`, 20% lifespan refresh, `max_tokens` clamp |
-| 6 | `zcode` | Zhipu ZCode (`z.ai`) | Import / OAuth | Yes | — | `4.1.2` + 4.0 Desktop Context block, CDN `GLM-5.4` (512K/128K), `3012` guard |
-| 7 | `qoder` | Alibaba Qoder (Global) | PKCE Device Code | Yes | Optional | COSY `1.1.79`, `chat`+`app` catalog (`QoDuck`/`HungerG`), prompt sanitization |
-| 8 | `qodercn` | Alibaba Qoder (CN) | PKCE Device Code | Yes | Yes | Real CN catalog keys (`qfmodel`/`qmodel_38max`/`dfmodel`/`gmodel`) |
-| 9 | `codearts` | Huawei Cloud CodeArts | Import / STS+DPoP | Yes | Yes (Act 34) | Official UA, DPoP `iat-60s`, 9.5 MiB image & context guards, 5xx retry |
-| 10 | `trae` | ByteDance TRAE SOLO (CN) | Import | Yes | Yes | `session_id` promo fix (`2001`), tool schema root `object` fix (`4027`) |
-| 11 | `minimax` | MiniMax Code (CN) | User Code / Import | Yes | Yes | `page_size=100` full credit package aggregation |
-| 12 | `lobsterai` | Youdao LobsterAI | Import | Yes | Yes | Dynamic client version, agentic capability headers |
-| 13 | `loomy` | iFlytek Loomy | SMS / WeChat QR | Yes | Yes | `deepseek-v4.1-flash-1017` wire ID normalization |
-| 14 | `cline` | Cline (WorkOS) | User Code / `workos:` | Yes | — | Free models incl. `cline-free/minimax-m3.1-flash` (128K max tokens) |
-| 15 | `opencode` | OpenCode Zen | Anonymous / API Key | — | — | Upgraded to `/inference` + `opencode/latest/2.1.1/cli` UA |
-| 16 | `gemini` | Google Gemini / Code Assist | API Key (`AIza...`) / OAuth | — | — | Dual-track official OpenAI-compat + Cloud Code Assist |
-| 17 | `modelscope` | ModelScope (CN / Intl) | Token (`ms-...`) | Yes | — | Filters 8 retired zombie models, `include_usage`, `.cn` & `.ai` regions |
-| 18 | `meoo` | Alibaba Meoo | AK (`meoo_...`) / Cookie | Yes | Cookie / Read-only | Compatible gateway whitelist (`qwen3.6-plus`, `deepseek-v3.2`) |
+| 4 | `raccoon` | SenseTime Raccoon | WeChat QR / Import | Yes | Yes (+3000 login reward / daily manual guard) | `v1.3.0` + `box-agent` chat headers (device ID stripped), Kimi-K3 sampling clamp, `200009`/`1000007`/`100041` |
+| 5 | `zcode` | Zhipu ZCode (`z.ai`) | Import / OAuth | Yes | — | `4.2.0` + 4.0 Desktop Context block, CDN `GLM-5.4` (512K/128K), `3012` guard |
+| 6 | `qoder` | Alibaba Qoder (Global) | PKCE Device Code | Yes | Optional | COSY `1.1.79`, `chat`+`app` catalog (`QoDuck`/`HungerG`), prompt sanitization |
+| 7 | `qodercn` | Alibaba Qoder (CN) | PKCE Device Code | Yes | Yes | Real CN catalog keys (`qfmodel`/`qmodel_38max`/`dfmodel`/`gmodel`) |
+| 8 | `codearts` | Huawei Cloud CodeArts | Import / STS+DPoP | Yes | Yes (Act 34) | Official UA, DPoP `iat-60s`, CloudWAF/param guards, `top_p` check, 9.5 MiB image & context guards |
+| 9 | `trae` | ByteDance TRAE SOLO (CN) | Import | Yes | Yes | `session_id` promo fix (`2001`), tool schema root `object` fix (`4027`), `4011` rate-limit retry |
+| 10 | `minimax` | MiniMax Code (CN) | User Code / Import | Yes | Yes | `page_size=100` full credit package aggregation |
+| 11 | `lobsterai` | Youdao LobsterAI | Import | Yes | Yes | Dynamic client version, `40302` restriction isolation, singleflight token refresh |
+| 12 | `loomy` | iFlytek Loomy | SMS / WeChat QR | Yes | Yes | `deepseek-v4.1-flash-1214` wire ID normalization (`1017` retired) |
+| 13 | `cline` | Cline (WorkOS) | User Code / `workos:` | Yes | — | Free models incl. `cline-free/minimax-m3.1-flash` (128K max tokens) |
+| 14 | `opencode` | OpenCode Zen | Anonymous / API Key | — | — | Upgraded to `/inference` + `opencode/latest/2.1.1/cli` UA |
+| 15 | `gemini` | Google Gemini / Code Assist | API Key (`AIza...`) / OAuth | — | — | Dual-track official OpenAI-compat + Cloud Code Assist |
+| 16 | `modelscope` | ModelScope (CN / Intl) | Token (`ms-...`) | Yes | — | Filters 8 retired zombie models, `include_usage`, `.cn` & `.ai` regions |
+| 17 | `meoo` | Alibaba Meoo | AK (`meoo_...`) / Cookie | Yes | Cookie / Read-only | Compatible gateway whitelist (`qwen3.6-plus`, `deepseek-v3.2`) |
+
+> Note: Croli support was removed in v2.3.0 (provider, login flow, egress pool and UI).
 
 ---
 
@@ -139,7 +140,7 @@ Point any OpenAI- or Anthropic-compatible client (Claude Code, OpenCode, Codex C
 - **Auth Header**: `Authorization: Bearer <API_KEY or sub-key>` or `x-api-key: <key>`
 - **Model Naming**:
   - Bare model name → defaults to `buddy` (e.g. `deepseek-v4.1-flash`)
-  - Explicit provider → `<provider>/<model>` (e.g. `workbuddy/kimi-k3`, `doubaowork/seed-lite-7b`, `croli/gpt-6.1-sol`, `zcode/GLM-5.4`)
+  - Explicit provider → `<provider>/<model>` (e.g. `workbuddy/kimi-k3`, `doubaowork/seed-lite-7b`, `zcode/GLM-5.4`)
   - Cross-provider aggregate → `aggregate/deepseek-v4-1-flash`, `aggregate/auto`
   - Unified aliases → custom aliases defined in **Config → Unified Model Mapping**
 
@@ -200,16 +201,15 @@ This project tracks protocol specifications and community best practices from th
 
 | Provider / Module | Upstream Reference Repository | Sync Baseline / Focus |
 |---|---|---|
-| **WorkBuddy / Buddy / Gateway / Raccoon** | [`niyouqianma/workbuddy2api-hub`](https://github.com/niyouqianma/workbuddy2api-hub) | Synced to `v2.5.2` (2026-12-10): `5.11.7` intl headers, `11-128` 3-stage rescue, `6004` fallback chain, `invalid_grant` diagnosis, `choices:[]` fix, HTTP 500 delayed refresh, `hy3` removal, `-sg` adaptation, Raccoon `v1.1.0` |
-| **Multi-Provider Core Hub** | [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) | Synced 2026-12-09: Raccoon `iam/confirm` & `setting_info` check-in, ZCode `4.1.2` + CDN `GLM-5.4`, Qoder `1.1.79` + `app` scene, CodeArts UA/DPoP/TM codes, TRAE `session_id`/tools fix, MiniMax `page_size=100`, ModelScope `.ai` & retired list, OpenCode `/inference`, Cline & Loomy updates |
+| **WorkBuddy / Buddy / Gateway / Raccoon** | [`niyouqianma/workbuddy2api-hub`](https://github.com/niyouqianma/workbuddy2api-hub) | Synced to `v2.8.1` (2026-12-20): `5.11.7` intl headers, `11-128` 3-stage rescue, `6004` fallback chain, Raccoon `v1.3.0` + `box-agent` (strip device ID on chat, Kimi-K3 sampling clamp, `200009`/`1000007`/`100041`, `points<=0` bill skip), CodeArts CloudWAF/param/`top_p` guards, `/v1/messages` top-level `effort` + `adaptive` thinking, bare `cch=` strip |
+| **Multi-Provider Core Hub** | [`iJetLi/dsh-providers-hub`](https://github.com/iJetLi/dsh-providers-hub) | Synced 2026-12-20: LobsterAI `40302` restriction isolation + singleflight refresh, Raccoon `iam/confirm`, ZCode `4.2.0` + CDN `GLM-5.4`, Qoder `1.1.79`, CodeArts UA/DPoP/TM codes, TRAE `session_id`/tools/`4011` fix, MiniMax `page_size=100`, ModelScope `.ai` & retired list, OpenCode `/inference`, Cline & Loomy updates |
 | **DoubaoWork (豆包工作)** | [`niyouqianma/doubaowork2api`](https://github.com/niyouqianma/doubaowork2api)<br>[`miaocell/magpie-doubao-work-auth`](https://github.com/miaocell/magpie-doubao-work-auth)<br>[`yyydsz/doubao2api`](https://github.com/yyydsz/doubao2api) | Synced 2026-12-17: web default (`aid=497858`), QR `2156` rate-limit retry, `launch` context enrichment (`web_id`/`ttwid`), `brief_list` + `/chat/` SSR `modeSelectData` catalog, tool-call bridge, SSE `10040/10000` parsing, HTTP 200 quota-wall guard, 3-endpoint balance, read-only check-in (`requiresManual`) |
-| **Croli AI (鳄鱼头)** | [`DaBinBinah/croli-bridge`](https://github.com/DaBinBinah/croli-bridge)<br>[`quinn929/magpie-croli-free`](https://github.com/quinn929/magpie-croli-free)<br>[`MYCF711/magpie-croli`](https://github.com/MYCF711/magpie-croli)<br>[`qaz139688/magpie-croli`](https://github.com/qaz139688/magpie-croli) | Synced to `croli-bridge v0.1.7` / `magpie-croli-free v0.6.3` (2026-12-10): Clerk OAuth PKCE, zero-client P-256 DER device registration & signing, `Croli/0.0.22` UA, `ops/checkin` + `daily-first-chat` (+300/day) |
 | **Qoder / QoderCN** | [`shuishuipingan/qoder2api-hub`](https://github.com/shuishuipingan/qoder2api-hub)<br>[`EchoPing07/Qoder-2API-Go`](https://github.com/EchoPing07/Qoder-2API-Go)<br>[`Zhengyuuuui/qoder2api`](https://github.com/Zhengyuuuui/qoder2api) | Synced 2026-12-17: `112`/`pricingUrl` billing classification (no spurious refresh), queue budget 300s without per-wait cap, `Cosy-Version: 0.4.8`, intl minimal machine headers + CN `/daily-check-in` fallback |
-| **ZCode** | [`dengyie/zcode2api`](https://github.com/dengyie/zcode2api)<br>[`D3-vin/Zcode2Api`](https://github.com/D3-vin/Zcode2Api) | `v2.7.96` / `v1.1.3` (2026-12-06): `4.1.2` semver, `GLM-5.4` CDN config, `3012` classification |
-| **CodeArts** | [`HITZY2002/codearts2api`](https://github.com/HITZY2002/codearts2api)<br>[`hulibuld/dsh-get-it-for-free`](https://github.com/hulibuld/dsh-get-it-for-free) | `2026-12-09`: Activity ID `34`, `deepseek-v4.1-flash-1017`, `maas_type: benefit` fallback |
-| **TRAE** | [`NextAgentX/qoder-trae-workbuddy-switch`](https://github.com/NextAgentX/qoder-trae-workbuddy-switch)<br>[`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub) | `2026-12-10` / `v1.9.0`: SOLO channels, offline model filtering |
+| **ZCode** | [`dengyie/zcode2api`](https://github.com/dengyie/zcode2api)<br>[`D3-vin/Zcode2Api`](https://github.com/D3-vin/Zcode2Api) | `v2.7.96` / `v1.1.5` (2026-12-16): `4.2.0` semver, `GLM-5.4` CDN config, `3012` classification |
+| **CodeArts** | [`HITZY2002/codearts2api`](https://github.com/HITZY2002/codearts2api)<br>[`hulibuld/dsh-get-it-for-free`](https://github.com/hulibuld/dsh-get-it-for-free) | `2026-12-20`: Activity ID `34`, `deepseek-v4.1-flash-1017`, `maas_type: benefit` fallback, CloudWAF/param/`top_p` guards |
+| **TRAE** | [`NextAgentX/qoder-trae-workbuddy-switch`](https://github.com/NextAgentX/qoder-trae-workbuddy-switch)<br>[`shuishuipingan/trae2api-hub`](https://github.com/shuishuipingan/trae2api-hub) | `2026-12-18` / `v1.11.0`: SOLO channels, offline model filtering, `4011` rate-limit hint & rotation |
 | **Meoo** | [`rsfree/meoo2api`](https://github.com/rsfree/meoo2api)<br>[`LazyBonesLZY/meoo2api`](https://github.com/LazyBonesLZY/meoo2api) | `v0.0.27` (2026-11-23): Compatible gateway model whitelist & Cookie vs. AK check-in boundary |
-| **Loomy / OpenCode / Gemini** | [`xingluoyuankong/loomy2api`](https://github.com/xingluoyuankong/loomy2api)<br>[`Nystic-Shadow/Opencode2api`](https://github.com/Nystic-Shadow/Opencode2api)<br>[`router-for-me/CLIProxyAPI`](https://github.com/router-for-me/CLIProxyAPI) | `2026-12-10`: Loomy `1017` wire ID, OpenCode `/inference`, Gemini SSE usage compatibility |
+| **Loomy / OpenCode / Gemini** | [`xingluoyuankong/loomy2api`](https://github.com/xingluoyuankong/loomy2api)<br>[`Nystic-Shadow/Opencode2api`](https://github.com/Nystic-Shadow/Opencode2api)<br>[`router-for-me/CLIProxyAPI`](https://github.com/router-for-me/CLIProxyAPI) | `2026-12-20`: Loomy `1214` wire ID (`1017` retired), OpenCode `/inference`, Gemini SSE usage compatibility |
 
 See [THIRD_PARTY_NOTICES.md](./THIRD_PARTY_NOTICES.md) for license attributions.
 

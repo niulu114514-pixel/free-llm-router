@@ -35,6 +35,12 @@ import {
   type UnifiedModelsConfig,
 } from '../gateway/unified-models.js'
 import { sanitizeModelFallbackMap } from '../gateway/model-fallback.js'
+import {
+  sanitizeAggregateCustomGroups,
+  sanitizeAggregateHiddenGroups,
+  sanitizeAggregatePriority,
+  type CustomAggregateGroup,
+} from '../gateway/aggregate.js'
 import { appendBalanceSample, detectBurnRate } from './burn-rate.js'
 import {
   type AccountState,
@@ -88,11 +94,13 @@ import {
   recordCreditSnapshot,
   summarizeCreditDeltas,
   queryModelCreditRates,
+  queryModelCostRates,
   type RequestLogFilter,
   type RequestLogJson,
   type RequestLogQueryResult,
   type CreditDeltaSummary,
   type ModelCreditRate,
+  type ModelCostRateStat,
 } from '../store/db.js'
 import { decryptCredential, encryptCredential, requireCredentialKey } from '../store/crypto.js'
 import { cstDay } from '../upstream/travel.js'
@@ -543,6 +551,23 @@ export interface RoutingConfig {
   modelFallbackEnabled?: boolean
   /** 模型降级映射表：`{ "glm-5.4": ["deepseek-v4.1-flash", "glm-5.3-flash"] }`。 */
   modelFallbackMap?: Record<string, string[]>
+  /** 聚合路由是否严格优先调用免费模型（默认 `true`）。 */
+  aggregatePreferFree?: boolean
+  /** 聚合路由自定义候选优先级：`{ "deepseek-v4-1-flash": ["workbuddy/deepseek-v4.1-flash", "loomy/deepseek-v4.1-flash-1214"] }`。 */
+  aggregatePriority?: Record<string, string[]>
+  /** 用户新建或覆写成员的自定义聚合分组。 */
+  aggregateCustomGroups?: CustomAggregateGroup[]
+  /** 用户隐藏（删除）的内置聚合分组键。 */
+  aggregateHiddenGroups?: string[]
+  /**
+   * 国际版 workbuddy 全池失败时是否容灾到国内版 buddy。**默认 `false`（关闭）**。
+   *
+   * 2026-12-24 事故：国际服限流时自动把 12 个 global 账号的流量瞬时灌到
+   * 4 个 CN 账号（2 分钟 244 次请求 / 1.07 亿 input tokens），随后 4 个 CN
+   * 会话的 refresh token 被上游集中吊销。明确关闭这条单向容灾，避免跨渠道
+   * 把风控压力放大到国服；反向（buddy→workbuddy）仍保留。
+   */
+  intlToCnFailover?: boolean
 }
 
 /** 持久化在 DO 存储中的数据面 CORS 白名单配置（多 isolate 共享、重启不丢）。 */
@@ -921,18 +946,11 @@ export class AccountPoolDO extends DurableObject<Env> {
       }
 
       // ── 永久积分锁过滤（确认零倍率免费模型不扣积分，自动豁免保留线） ──
-      // Croli 每日免费试用额度于次日 08:00 自动补满（creditsEarliestExpiry），
-      // 若已过补满时刻但后台余额快照尚未刷新，允许放行一次由网关实时核验并刷新快照，实现隔天自动恢复。
-      const croliTrialResetDue =
-        (state.provider ?? 'buddy') === 'croli' &&
-        state.creditsEarliestExpiry > 0 &&
-        now >= state.creditsEarliestExpiry
       if (
         !effectiveIsFreeModel &&
         permLocks[state.provider ?? 'buddy'] === true &&
         state.credits > 0 &&
-        state.creditsExpiring === 0 &&
-        !croliTrialResetDue
+        state.creditsExpiring === 0
       ) {
         permLockSkipped += 1
         if (isPin) {
@@ -1285,6 +1303,12 @@ export class AccountPoolDO extends DurableObject<Env> {
       cnTaskJitter: raw?.cnTaskJitter === true,
       modelFallbackEnabled: raw?.modelFallbackEnabled === true,
       modelFallbackMap: sanitizeModelFallbackMap(raw?.modelFallbackMap),
+      aggregatePreferFree: raw?.aggregatePreferFree !== false,
+      aggregatePriority: sanitizeAggregatePriority(raw?.aggregatePriority),
+      aggregateCustomGroups: sanitizeAggregateCustomGroups(raw?.aggregateCustomGroups),
+      aggregateHiddenGroups: sanitizeAggregateHiddenGroups(raw?.aggregateHiddenGroups),
+      // 默认关闭：国际服问题不再自动压到国服（见 RoutingConfig 声明）
+      intlToCnFailover: raw?.intlToCnFailover === true,
       ...(typeof raw?.autoContinuation === 'boolean' ? { autoContinuation: raw.autoContinuation } : {}),
     }
     this.cachedRoutingConfig = config
@@ -1311,6 +1335,23 @@ export class AccountPoolDO extends DurableObject<Env> {
       cnTaskJitter: typeof input.cnTaskJitter === 'boolean' ? input.cnTaskJitter : (cur.cnTaskJitter === true),
       modelFallbackEnabled: typeof input.modelFallbackEnabled === 'boolean' ? input.modelFallbackEnabled : (cur.modelFallbackEnabled === true),
       modelFallbackMap: input.modelFallbackMap !== undefined ? sanitizeModelFallbackMap(input.modelFallbackMap) : (cur.modelFallbackMap ?? {}),
+      aggregatePreferFree:
+        typeof input.aggregatePreferFree === 'boolean'
+          ? input.aggregatePreferFree
+          : cur.aggregatePreferFree !== false,
+      aggregatePriority:
+        input.aggregatePriority !== undefined
+          ? sanitizeAggregatePriority(input.aggregatePriority)
+          : (cur.aggregatePriority ?? {}),
+      aggregateCustomGroups:
+        input.aggregateCustomGroups !== undefined
+          ? sanitizeAggregateCustomGroups(input.aggregateCustomGroups)
+          : (cur.aggregateCustomGroups ?? []),
+      aggregateHiddenGroups:
+        input.aggregateHiddenGroups !== undefined
+          ? sanitizeAggregateHiddenGroups(input.aggregateHiddenGroups)
+          : (cur.aggregateHiddenGroups ?? []),
+      intlToCnFailover: typeof input.intlToCnFailover === 'boolean' ? input.intlToCnFailover : (cur.intlToCnFailover === true),
       ...(typeof nextAutoCont === 'boolean' ? { autoContinuation: nextAutoCont } : {}),
     }
     await this.ctx.storage.put('systemRoutingConfig', next)
@@ -1948,11 +1989,17 @@ export class AccountPoolDO extends DurableObject<Env> {
     model?: string,
     /** 本次请求实际扣减的积分（若有，将实时从 creditsExpiring / credits 中扣减）。 */
     costCredits?: number,
+    /**
+     * 是否累加 `successCount`。流式路径会在 `onFirstChunk` 与 `onFinish` 各调一次
+     * `noteSuccess`：首帧那次只负责清惩罚态/反证模型冷却，传 `false`；
+     * 收尾那次才计数 —— 否则一次成功请求会把 `successCount` 加 2 次。
+     */
+    countSuccess = true,
   ): Promise<void> {
     const state = this.readState(uid)
     if (state === undefined) return
 
-    state.successCount += 1
+    if (countSuccess) state.successCount += 1
     state.lastSuccess = now
     state.fails = 0
     state.retryCount = 0
@@ -1981,9 +2028,9 @@ export class AccountPoolDO extends DurableObject<Env> {
       if (mc !== undefined && (mc.cause === 'absent' || mc.cause === 'denied')) {
         delete state.modelCooldowns[model]
       }
-      if (mc === undefined || mc.cause === 'absent' || mc.cause === 'denied') {
-        delete state.modelConfirm[model]
-      }
+      // 真实成功即重置坐实计数（含 busy 档）：之后若该模型转为 absent，
+      // 阶梯应重新从首档开始，而不是继承历史 hits 一次跳到 6h/24h。
+      delete state.modelConfirm[model]
     }
 
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
@@ -2050,10 +2097,13 @@ export class AccountPoolDO extends DurableObject<Env> {
 
     // ⚠️ 只改额度、采样与可选付费标识。**绝不动** until / breakerUntil / degradeUntil /
     // modelCooldowns / disabled / fails —— 那是惩罚态，与余额无关。
-    const credits = Math.max(0, Math.trunc(balance.credits))
+    // ⚠️ NaN / Infinity 防护：Math.trunc(NaN) 仍是 NaN，写库后 JSON 变 null，
+    // 还会污染余额采样、误触发烧分率熔断。非有限值一律按 0 落盘。
+    const safe = (v: number): number => (Number.isFinite(v) ? Math.max(0, Math.trunc(v)) : 0)
+    const credits = safe(balance.credits)
     state.credits = credits
-    state.creditsExpiring = Math.max(0, Math.trunc(balance.expiring))
-    state.creditsEarliestExpiry = Math.max(0, Math.trunc(balance.earliestExpiry))
+    state.creditsExpiring = safe(balance.expiring)
+    state.creditsEarliestExpiry = safe(balance.earliestExpiry)
     if (typeof balance.isPaid === 'boolean') {
       state.isPaid = balance.isPaid
     }
@@ -2183,9 +2233,13 @@ export class AccountPoolDO extends DurableObject<Env> {
      * ⚠️ 与 `setAccountDisabled` 无关：`disabled` 不在本方法里动（见上面的 `reason` 守卫）。
      */
     state.restrictedUntil = 0
-    // 重新导入凭据或解冻时一并清除待重登标记（保留手动 disabled 不变）
+    // 重新导入凭据或解冻时一并清除待重登/不可续期/吊销标记（保留手动 disabled 不变）
     delete state.needsRelogin
     delete state.reloginReason
+    delete state.nonRenewable
+    delete state.refreshRevoked
+    delete state.lastAuthError
+    delete state.lastAuthErrorAt
     state.authFailStreak = 0
     // ⚠️ **必须一起清空采样历史**：revive 的语义是「人工判定这个号是好的，解冻」。
     // 若不清，上一轮触发熔断前的高消耗采样仍在观察窗口内（默认 1 小时），
@@ -2286,6 +2340,28 @@ export class AccountPoolDO extends DurableObject<Env> {
     const state = this.readState(uid)
     if (state === undefined) return
     state.lastCheckinDay = cstDay(now)
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+  }
+
+  /**
+   * 记录「今日定时签到已探测且需人工处理」，避免同一自然日内每个整点窗口重复打上游与刷屏日志。
+   * 严禁写入 `lastCheckinDay` 或调用 `noteSuccess`，保持面板与日志如实显示「未代签」。
+   */
+  async noteManualCheckinNotified(uid: string, now: number): Promise<void> {
+    const state = this.readState(uid)
+    if (state === undefined) return
+    state.lastManualCheckinDay = cstDay(now)
+    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+  }
+
+  /**
+   * 记录「今日国际版网页端活跃打卡成功」的 UTC+8 日期。
+   * 与 `noteCheckinDone`（每日签到）分开存，避免两个独立奖励互相压制。
+   */
+  async noteIntlChatDone(uid: string, now: number): Promise<void> {
+    const state = this.readState(uid)
+    if (state === undefined) return
+    state.lastIntlChatDay = cstDay(now)
     writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
   }
 
@@ -2450,10 +2526,12 @@ export class AccountPoolDO extends DurableObject<Env> {
    * 若凭据自身携带明确的付费状态（`isPaid` / `extras.isPaid` 等），同步记录到已有账号状态。
    */
   async putCredential(uid: string, credential: unknown, now: number): Promise<void> {
-    this.credentialCache.set(uid, credential)
     const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
     const ciphertext = await encryptCredential(key, credential)
     writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
+    // ⚠️ 必须先加密并成功落盘，再写内存缓存 —— 若先写缓存，缺密钥/写库失败会留下
+    // 一条「幽灵凭据」：getCredential 命中缓存返回未落盘的新值，重启后又变回旧值。
+    this.credentialCache.set(uid, credential)
 
     const inferredPaid = extractPaidStatusFromSummary(credential)
     const state = this.readState(uid)
@@ -2488,6 +2566,39 @@ export class AccountPoolDO extends DurableObject<Env> {
         writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
       }
     }
+  }
+
+  /**
+   * 仅合并写入凭据的 `extras` 字段（从库内最新凭据读取 `accessToken`/`refreshToken`/`expiresAt`），
+   * 避免慢请求结束回写 extras 时把并发刷新刚落盘的新令牌覆写回旧令牌。
+   */
+  async patchCredentialExtras(
+    uid: string,
+    extrasPatch: Record<string, string>,
+    now: number,
+  ): Promise<boolean> {
+    const entries = Object.entries(extrasPatch)
+    if (entries.length === 0) return false
+    const current = (await this.getCredential(uid)) as Record<string, unknown> | undefined
+    if (current === undefined || typeof current !== 'object') return false
+    const curExtras =
+      typeof current['extras'] === 'object' && current['extras'] !== null && !Array.isArray(current['extras'])
+        ? { ...(current['extras'] as Record<string, string>) }
+        : {}
+    let changed = false
+    for (const [k, v] of entries) {
+      if (curExtras[k] !== v) {
+        curExtras[k] = v
+        changed = true
+      }
+    }
+    if (!changed) return false
+    const merged = { ...current, extras: curExtras }
+    const key = requireCredentialKey(this.env.CREDENTIAL_KEY)
+    const ciphertext = await encryptCredential(key, merged)
+    writeCredential(this.ctx.storage.sql, uid, ciphertext, now)
+    this.credentialCache.set(uid, merged)
+    return true
   }
 
   /**
@@ -2882,6 +2993,11 @@ export class AccountPoolDO extends DurableObject<Env> {
   /** 查询区间内各模型每 100M Token 实测烧分换算（SQLite `request_logs` 聚合）。 */
   async getModelCreditRates(sinceMs: number, untilMs: number): Promise<ModelCreditRate[]> {
     return queryModelCreditRates(this.ctx.storage.sql, this.realm, sinceMs, untilMs)
+  }
+
+  /** 基于相邻 `credit_snapshots` 单模型扣分窗口反算各模型每 1 亿 Token 真实扣分。 */
+  async getModelCostRates(realm: string, now?: number, days?: number): Promise<ModelCostRateStat[]> {
+    return queryModelCostRates(this.ctx.storage.sql, realm, now ?? Date.now(), days ?? 30)
   }
 
     /**

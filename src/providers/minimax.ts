@@ -51,6 +51,7 @@
  */
 
 import { anthropicSseToOpenAiSse } from './anthropic.js'
+import { md5Hex } from './md5.js'
 import {
   ProviderError,
   type ChatRequest,
@@ -100,13 +101,13 @@ const INFER_PATH = '/mavis/api/v1/llm/v1/messages'
 /** 远端模型目录（**必须带 `?region=&buildEnv=`**）。 */
 const MODELS_PATH = '/mavis/api/v1/models'
 /**
- * 签到领取（**必须带 `?timezone_id=`**，body 为空对象）。
+ * 签到状态（**必须带 `?timezone_id=`**）。
  *
- * ⚠️ 同族的**状态**端点（`/minimax-cloud/api/v1/signin/status?timezone_id=…`）
- * 这里**刻意不定义** —— 本适配器没有消费它的方法，写一个没人读的路径常量
- * 就是死配置（参考项目记录过「没人读的配置会让人误以为存在某条调用链」）。
- * 需要「签到面板」时按 `src/minimax-credits.ts:342-356` 的实测形状补上即可。
+ * ⚠️ 自 2026-12-17 起上游会对非官方客户端返回**合成成功响应**（`claim_result=1`
+ * 但积分不入账、状态不变），故领取后必须回读状态复核今日是否为 `status=3`。
  */
+const SIGNIN_STATUS_PATH = '/minimax-cloud/api/v1/signin/status'
+/** 签到领取（**必须带 `?timezone_id=`**，body 为空对象）。 */
 const SIGNIN_CLAIM_PATH = '/minimax-cloud/api/v1/signin/claim'
 /** 积分明细。 */
 const CREDIT_DETAILS_PATH = '/minimax-cloud/api/v1/credit/details'
@@ -318,13 +319,55 @@ function stableKeyOf(secret: string): string {
 // ─────────────────────────── 请求头 ───────────────────────────
 
 /**
- * 业务端点请求头（目录 / 签到 / 积分）。
+ * 业务端点请求头（目录 / 推理）。
  *
- * ⚠️ MiniMax 的业务端点**只需 Bearer**（实测签到 / 积分 / 目录均如此），
- * 不需要 machine 头或签名（`src/minimax.ts:134-145`）。
+ * ⚠️ 目录与推理仍只需 Bearer；**签到 / 积分（`minimax-cloud` 路径）自 2026-12-17 起
+ * 必须带官方客户端 UA 与请求签名**，否则上游返回合成成功响应（积分不入账），
+ * 见 {@link signedBusinessHeaders}。
  */
 function businessHeaders(accessToken: string): Record<string, string> {
   return { Authorization: `Bearer ${accessToken}`, Accept: 'application/json' }
+}
+
+/**
+ * 官方 MiniMax Code 桌面端 UA。
+ *
+ * ⚠️ 2026-12-17 起上游按 User-Agent 区分真客户端与脚本：非浏览器 UA 调
+ * `signin/claim` 仍回 HTTP 200 + `claim_result=1`，但那是**合成响应**（积分不入账、
+ * `signin/status` 仍为可领、`credit/details` 为空）。必须带官方桌面端浏览器 UA。
+ * 官方客户端升级版本后这里可能需要同步更新。
+ */
+export const MINIMAX_DESKTOP_USER_AGENT =
+  'MiniMaxAgent Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+  + '(KHTML, like Gecko) MiniMax/3.1.27 Chrome/148.0.7778.280 Safari/537.36'
+
+/** 客户端请求签名盐（网页 bundle / 官方客户端明文常量）。 */
+export const MINIMAX_SIGN_SALT = 'I*7Cf%WZ#S&%1RlZJ&C2'
+
+/**
+ * 为 `minimax-cloud` 业务请求生成官方客户端头（含签名）。
+ *
+ * `x-timestamp` 为 Unix 秒；`x-signature = md5(<ts> + 盐 + <请求体原文>)`
+ * （GET 的请求体为空串，POST 为 `{}` 字面量）。
+ */
+export function signedBusinessHeaders(
+  accessToken: string,
+  method: string,
+  body: string,
+  nowMs: number = Date.now(),
+): Record<string, string> {
+  const ts = Math.floor(nowMs / 1000)
+  const signature = md5Hex(new TextEncoder().encode(`${ts}${MINIMAX_SIGN_SALT}${body}`))
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${accessToken}`,
+    Accept: 'application/json',
+    'User-Agent': MINIMAX_DESKTOP_USER_AGENT,
+    'x-mavis-desktop-channel': 'desktop',
+    'x-timestamp': String(ts),
+    'x-signature': signature,
+  }
+  if (method !== 'GET') headers['Content-Type'] = 'application/json'
+  return headers
 }
 
 /**
@@ -1338,11 +1381,23 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
 
   if (!res.ok) {
     const text = await res.text().catch(() => '')
+    /**
+     * ⚠️ MiniMax 的 402 `insufficient_balance_error` 有两种语义：
+     * - 账号真的余额为 0（`credit_exhausted`，账号级硬冷却合理）；
+     * - **该模型需要订阅/购买积分**（实测 `membership.model_display` 里
+     *   `minimax/MiniMax-M4` 与 `minimax/DeepSeek-Flash` 的 `access_state=upgrade`，
+     *   但同账号的 `MiniMax-M3` / `MiniMax-M3.1-Flash` 仍是 `available` 且
+     *   `op_credit_summary.total_remaining_amount = 400`）。
+     * 若按通用 402 归成 `credit_exhausted`，会把整个账号硬冷却到次日 04:00，
+     * 连带把可用模型也锁死。故这里显式归为 `model_denied`（仅模型级冷却）。
+     */
+    const insufficient = res.status === 402 && /insufficient_balance|insufficient balance/i.test(text)
     throw new ProviderError({
       provider: ID,
       httpStatus: res.status,
       message: `MiniMax 对话失败（http=${res.status}）：${anthropicErrorText(text)}`,
       retryable: res.status === 429 || res.status === 402,
+      ...(insufficient ? { kind: 'model_denied' } : {}),
     })
   }
 
@@ -1548,6 +1603,29 @@ function withTimezone(path: string, timezoneId: string): string {
   return url.toString()
 }
 
+/**
+ * 网络层瞬时失败（`fetch failed` / `Connect Timeout Error`）的重试次数与间隔。
+ *
+ * 线上实测（tyvps 容器 → `agent.minimax.cn`）：首次连接可能耗时 5s 以上甚至
+ * 触发 undici 默认 10s connect timeout，之后连接很快（0.2–0.3s）。一次瞬时抖动
+ * 就让当天签到直接失败，故对**纯网络异常**（非 HTTP/业务错误）重试一次。
+ */
+const NETWORK_RETRY_ATTEMPTS = 2
+const NETWORK_RETRY_DELAY_MS = 350
+
+/** 把 undici 的 `fetch failed` 附带的真实原因（connect timeout / ECONNRESET 等）带出来。 */
+function describeFetchError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const cause = (error as { cause?: unknown }).cause
+  if (cause instanceof Error && cause.message !== '' && cause.message !== error.message) {
+    const code = (cause as { code?: unknown }).code
+    return `${error.message}（${cause.message}${typeof code === 'string' && code !== '' ? ` / ${code}` : ''}）`
+  }
+  const code = (cause as { code?: unknown } | undefined)?.code
+  if (typeof code === 'string' && code !== '') return `${error.message}（${code}）`
+  return error.message
+}
+
 /** 一次业务请求的结果（业务失败也作为数据返回，由调用方决定语义）。 */
 interface EnvelopeResult {
   ok: boolean
@@ -1584,16 +1662,34 @@ async function requestEnvelope(
   init: { method: string; body?: string },
   signal: AbortSignal,
 ): Promise<EnvelopeResult> {
-  let res: Response
-  try {
-    res = await fetch(url, {
-      method: init.method,
-      headers: businessHeaders(accessToken),
-      ...(init.body === undefined ? {} : { body: init.body }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
-    })
-  } catch (error) {
-    return { ok: false, code: -1, message: error instanceof Error ? error.message : String(error) }
+  let res: Response | undefined
+  let lastError: unknown
+  for (let attempt = 0; attempt < NETWORK_RETRY_ATTEMPTS; attempt += 1) {
+    if (signal.aborted) break
+    try {
+      res = await fetch(url, {
+        method: init.method,
+        // ⚠️ 必须用带签名的官方客户端头：缺 UA/签名时上游对 claim 返回合成成功响应
+        headers: signedBusinessHeaders(
+          accessToken,
+          init.method,
+          init.method === 'POST' ? (init.body ?? '{}') : '',
+        ),
+        ...(init.body === undefined ? {} : { body: init.body }),
+        // 每次尝试都用新的超时 signal（复用同一个会在首次超时后永久 aborted）
+        signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
+      })
+      break
+    } catch (error) {
+      lastError = error
+      if (signal.aborted) break
+      if (attempt + 1 < NETWORK_RETRY_ATTEMPTS) {
+        await new Promise<void>((resolve) => setTimeout(resolve, NETWORK_RETRY_DELAY_MS * (attempt + 1)))
+      }
+    }
+  }
+  if (res === undefined) {
+    return { ok: false, code: -1, message: describeFetchError(lastError) }
   }
 
   const text = await res.text().catch(() => '')
@@ -1779,7 +1875,7 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
       provider: ID,
       httpStatus: result.code,
       message: `MiniMax 余额查询失败：${result.message}`,
-      retryable: result.code === 429 || result.code === 402,
+      retryable: result.code === 429 || result.code === 402 || result.code === -1,
     })
   }
   const data = unwrapEnvelope(result.payload)
@@ -1820,14 +1916,26 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
 
 // ─────────────────────────── 签到 ───────────────────────────
 
+/** 从签到状态响应里取「今日」条目。 */
+function todaySigninEntry(payload: Record<string, unknown>): Record<string, unknown> | undefined {
+  const data = unwrapEnvelope(payload)
+  const days = Array.isArray(data.days) ? data.days : []
+  for (const raw of days) {
+    const entry = asRecord(raw)
+    if (entry !== undefined && entry['is_today'] === true) return entry
+  }
+  return undefined
+}
+
 /**
  * 每日签到（领取当日积分）。
  *
  * ```
+ * GET  /minimax-cloud/api/v1/signin/status?timezone_id=<IANA>
  * POST /minimax-cloud/api/v1/signin/claim?timezone_id=<IANA>   body: {}
  * ```
  *
- * ## ⚠️ 三个必须记住的点
+ * ## ⚠️ 四个必须记住的点
  *
  * 1. **`timezone_id` 是 query 参数且必填**：实测放请求头**无效**、都不带报
  *    `invalid timezone_id`、非法时区名也报错（`src/minimax-credits.ts:13-22`）。
@@ -1838,18 +1946,31 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
  * 3. **`points` 是总数，`bonus_points` 含在其中，不得相加**：实测第 1 天
  *    `points: 800` / `bonus_points: 400`，客户端按钮就显示「签到得 800」，
  *    右上角「额外 400」只是角标。相加会**虚高一倍**。
+ * 4. 🔴 **必须用官方客户端 UA + 签名，并在 claim 后复核 `status=3`**：
+ *    2026-12-17 起上游对非官方客户端返回合成成功响应（`claim_result=1`、
+ *    `claim_id` 近似时间戳、`expire_at_ms` 为 now+30 天），但积分不入账、
+ *    `signin/status` 仍为 `2`、`credit/details` 为空、推理 402 余额不足。
+ *    故 claim 后必须回读状态；今日不是 `status=3` 就如实抛错，不报假成功。
  *
- * ⚠️ 这里的 `alreadyDone` 只来自 `claim_result=2`。**不用**「先查 status 看
- * `is_today && status===3`」判定，也不把「没有可领项」当成已领 ——
- * 后者会把「服务端没下发数据」误报成「今天已领」（Qoder 踩过同款）。
- * 查询状态端点的存在见 `src/minimax-credits.ts:342-356`（状态面板用），
- * 但领没领**只能**以领取响应为准。
+ * ⚠️ `alreadyDone` 只来自 `claim_result=2` 或复核到今日 `status=3`；
+ * 不把「没有可领项」当成已领 —— 那会把「服务端没下发数据」误报成「今天已领」。
  */
 async function checkin(credential: ProviderCredential, signal: AbortSignal): Promise<CheckinResult> {
   const token = accessTokenOf(credential)
   const timezoneId = timezoneOf(credential)
+  const statusUrl = withTimezone(SIGNIN_STATUS_PATH, timezoneId)
+
+  // 先查今日状态：已领（status=3）直接幂等返回，避免重复调 claim。
+  const before = await requestEnvelope(statusUrl, token, { method: 'GET' }, signal)
+  if (before.ok && before.payload !== undefined) {
+    const todayBefore = todaySigninEntry(before.payload)
+    if (todayBefore !== undefined && readNumber(todayBefore, ['status']) === 3) {
+      return { alreadyDone: true, gained: 0, detail: '今日已签到（服务端状态为已领取）' }
+    }
+  }
+
   const url = withTimezone(SIGNIN_CLAIM_PATH, timezoneId)
-  // ⚠️ body 必须是 `{}`（实测客户端就是这么发的）。
+  // ⚠️ body 必须是 `{}`（实测客户端就是这么发的，签名也按这个字面量计算）。
   const result = await requestEnvelope(url, token, { method: 'POST', body: '{}' }, signal)
 
   if (!result.ok || result.payload === undefined) {
@@ -1857,7 +1978,7 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
       provider: ID,
       httpStatus: result.code,
       message: `MiniMax 签到失败（timezone_id=${timezoneId}）：${result.message}`,
-      retryable: result.code === 429 || result.code === 402,
+      retryable: result.code === 429 || result.code === 402 || result.code === -1,
     })
   }
 
@@ -1873,6 +1994,26 @@ async function checkin(credential: ProviderCredential, signal: AbortSignal): Pro
       message: `MiniMax 签到响应缺少有效的 claim_result（实际值：${String(data.claim_result)}）`,
     })
   }
+
+  // 复核：claim 返回成功不代表积分真的入账（见上方第 4 点）。
+  const after = await requestEnvelope(statusUrl, token, { method: 'GET' }, signal)
+  if (!after.ok || after.payload === undefined) {
+    throw new ProviderError({
+      provider: ID,
+      httpStatus: after.code,
+      message: `MiniMax 签到响应成功但状态复核失败：${after.message}`,
+      retryable: true,
+    })
+  }
+  const todayAfter = todaySigninEntry(after.payload)
+  const statusAfter = todayAfter === undefined ? undefined : readNumber(todayAfter, ['status'])
+  if (statusAfter !== 3) {
+    throw new ProviderError({
+      provider: ID,
+      message: 'MiniMax 签到返回 claim_result=1，但今日状态未变为已领取（积分未入账，可能被上游识别为非官方客户端）',
+    })
+  }
+
   // ⚠️ `points` 就是总数（已含 bonus_points），**不相加**。
   const gained = looseNumber(data.points) ?? looseNumber(data.bonus_points) ?? 0
   return {

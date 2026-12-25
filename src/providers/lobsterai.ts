@@ -46,6 +46,48 @@ import {
 
 // ── 端点与常量（逐个对应源实现，勿凭空改） ──
 
+/** LobsterAI 专用 ProviderError，向网关传递结构化限制码（如 `lobsterai_account_restricted`）。 */
+export class LobsteraiProviderError extends ProviderError {
+  readonly code: string
+
+  constructor(input: {
+    message: string
+    httpStatus?: number
+    retryable?: boolean
+    code: string
+  }) {
+    super({
+      provider: 'lobsterai',
+      message: input.message,
+      httpStatus: input.httpStatus,
+      retryable: input.retryable,
+    })
+    this.name = 'LobsteraiProviderError'
+    this.code = input.code
+  }
+}
+
+/** 识别 LobsterAI 目录/对话接口返回的 40302 账号受限信号（不回显原始响应体）。 */
+export function isLobsteraiAccountRestricted(status: number, bodyText: string): boolean {
+  if (status !== 403) return false
+  try {
+    const parsed = JSON.parse(bodyText) as Record<string, unknown>
+    const code = parsed?.code !== undefined && parsed.code !== null ? String(parsed.code).trim() : ''
+    if (code === '40302') return true
+    const data = parsed?.data
+    if (typeof data === 'object' && data !== null && !Array.isArray(data)) {
+      const access = (data as Record<string, unknown>).accountAccess
+      if (typeof access === 'object' && access !== null && code === '40302') return true
+    }
+  } catch {
+    // 非 JSON 忽略
+  }
+  return false
+}
+
+/** 按账号 uid 合并并发续期请求，避免一次性 refreshToken 被并发 401 互相作废。 */
+const refreshInflight = new Map<string, Promise<ProviderCredential>>()
+
 /** 上游 API 基址（`lobsterai-product.ts:63`，与 `sigin.py:10` 一致）。 */
 export const LOBSTERAI_API_BASE = 'https://lobsterai-server.youdao.com'
 
@@ -496,6 +538,17 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
       // ⚠️ 401/403 是**真故障**（凭据失效），必须让用户看到 —— 静默回落兜底表
       // 会让用户以为目录正常、却在发消息时才发现 token 失效。
       if (res.status === 401 || res.status === 403) {
+        if (res.status === 403) {
+          const errText = await res.text().catch(() => '')
+          if (isLobsteraiAccountRestricted(403, errText)) {
+            throw new LobsteraiProviderError({
+              code: 'lobsterai_account_restricted',
+              httpStatus: 403,
+              retryable: false,
+              message: 'LobsterAI 账号受限 [40302]，已暂停访问与续期，请在官方客户端核实状态',
+            })
+          }
+        }
         throw new ProviderError({
           provider: 'lobsterai',
           httpStatus: res.status,
@@ -616,13 +669,34 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
   delete body.prompt_cache_key
 
   try {
-    return await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_CHAT_PATH}`, {
+    const res = await fetch(`${LOBSTERAI_API_BASE}${LOBSTERAI_CHAT_PATH}`, {
       method: 'POST',
       headers: lobsteraiChatHeaders(credential, clientVersion),
       body: JSON.stringify(body),
       signal: request.signal,
     })
+    if (res.status === 403) {
+      const errText = await res.text().catch(() => '')
+      if (isLobsteraiAccountRestricted(403, errText)) {
+        throw new LobsteraiProviderError({
+          code: 'lobsterai_account_restricted',
+          httpStatus: 403,
+          retryable: false,
+          message: 'LobsterAI 账号受限 [40302]，已暂停访问与续期，请在官方客户端核实状态',
+        })
+      }
+      const safeHeaders = new Headers(res.headers)
+      safeHeaders.delete('content-encoding')
+      safeHeaders.delete('content-length')
+      return new Response(errText, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: safeHeaders,
+      })
+    }
+    return res
   } catch (error) {
+    if (error instanceof ProviderError) throw error
     throw new ProviderError({
       provider: 'lobsterai',
       message: `LobsterAI 请求失败（网络层）：${error instanceof Error ? error.message : String(error)}`,
@@ -720,6 +794,19 @@ async function requestJson(
  * 发当前时刻会让「同一份凭据每次续期体都不同」，而上游可能按它判重。
  */
 async function refresh(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderCredential> {
+  const inflightKey = credential.uid.trim() || credential.refreshToken.trim()
+  if (inflightKey !== '') {
+    const existing = refreshInflight.get(inflightKey)
+    if (existing !== undefined) return existing
+  }
+  const task = refreshOnce(credential, signal).finally(() => {
+    if (inflightKey !== '') refreshInflight.delete(inflightKey)
+  })
+  if (inflightKey !== '') refreshInflight.set(inflightKey, task)
+  return task
+}
+
+async function refreshOnce(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderCredential> {
   const refreshToken = credential.refreshToken.trim()
   if (refreshToken === '') {
     // ⚠️ 文案必须含连续的「重新登录」四个字：调用方按该子串判定**终态**。
@@ -1111,7 +1198,8 @@ export const lobsteraiProvider: Provider = {
    * 账号可能仍有效（源实现同样在 401/403 时先尝试续期，见
    * `lobsterai-adapter.ts:1035-1043`）。
    */
-  shouldRotate(status: number): boolean {
+  shouldRotate(status: number, bodyText?: string): boolean {
+    if (bodyText !== undefined && isLobsteraiAccountRestricted(status, bodyText)) return false
     return status === 429 || status === 402 || status === 401 || status === 403
   },
 }

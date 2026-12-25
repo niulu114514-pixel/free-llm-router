@@ -1,4 +1,4 @@
-import { AlertTriangle, Boxes, Check, Coins, KeyRound, Loader2, Lock, Pin, PinOff, Search, Shuffle, Users, X } from 'lucide-react'
+import { AlertTriangle, Boxes, Check, Coins, KeyRound, Loader2, Pin, PinOff, RefreshCw, Search, Shuffle, Users, X } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { PIN_META } from '@/components/PinBadge'
 import { Badge } from '@/components/ui/badge'
@@ -6,14 +6,14 @@ import { Button } from '@/components/ui/button'
 import { Sheet } from '@/components/ui/dialog'
 import { Input, Switch } from '@/components/ui/input'
 import { Empty, ProviderAvatar, Segmented, Skeleton } from '@/components/ui/misc'
-import { usePermanentLocks, useSetPermanentLock, useSetProviderDisabled } from '@/lib/config'
-import { useProviderModels, useProviders, usePins, useSetPin, useToggleProviderModels } from '@/lib/queries'
+import { useSetProviderDisabled } from '@/lib/config'
+import { useBatchRefreshBalance, useProviderModels, useProviders, usePins, useSetPin, useToggleProviderModels } from '@/lib/queries'
 import { accountStatus, STATUS_META } from '@/lib/status'
 import type { Account, PinMode, Provider } from '@/lib/types'
 import { cn, fmtInt } from '@/lib/utils'
 import { ImportForm } from './AddAccountDialog'
 import { LoginFlow, loginKindLabel } from './LoginFlow'
-import { AccountsTable } from './ProvidersPage'
+import { AccountsTable, providerBalanceHint } from './ProvidersPage'
 
 const CAPS: {
   key: 'login' | 'balance' | 'checkin' | 'listModels'
@@ -51,9 +51,13 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
   const [tab, setTab] = useState<SheetTab>(initialTab)
   const providers = useProviders()
   const setDisabled = useSetProviderDisabled()
+  const batchBalance = useBatchRefreshBalance()
   const disabled = providers.data?.disabled?.includes(provider.id) ?? false
   const ok = accounts.filter((a) => accountStatus(a) === 'ok').length
   const credits = accounts.reduce((s, a) => s + a.credits, 0)
+  const activeAccounts = accounts.filter((a) => !a.disabled)
+  const canBalance = provider.capabilities.balance
+  const balanceHint = providerBalanceHint(provider)
   const reasons = CAPS.filter((c) => c.reason && provider.capabilities[c.reason]).map((c) => ({
     label: c.label,
     text: provider.capabilities[c.reason!]!,
@@ -111,16 +115,25 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
           )}
         </div>
         <div className="mt-4 grid grid-cols-3 divide-x rounded-lg border">
-          {[
-            ['账号', fmtInt(accounts.length)],
-            ['可用', fmtInt(ok)],
-            ['积分合计', fmtInt(credits)],
-          ].map(([k, v]) => (
-            <div key={k} className="px-4 py-2.5">
-              <div className="text-muted-foreground text-xs">{k}</div>
-              <div className="tabular mt-0.5 text-lg font-semibold">{v}</div>
+          <div className="min-w-0 px-4 py-2.5">
+            <div className="text-muted-foreground text-xs">账号</div>
+            <div className="mt-0.5 font-sans text-lg font-semibold tabular-nums">{fmtInt(accounts.length)}</div>
+          </div>
+          <div className="min-w-0 px-4 py-2.5">
+            <div className="text-muted-foreground text-xs">可用</div>
+            <div className="mt-0.5 font-sans text-lg font-semibold tabular-nums">{fmtInt(ok)}</div>
+          </div>
+          <div className="min-w-0 px-4 py-2.5" title={balanceHint}>
+            <div className="text-muted-foreground text-xs">积分合计</div>
+            <div className={cn('mt-0.5 font-sans text-lg font-semibold tabular-nums', (!canBalance || credits <= 0) && 'text-muted-foreground')}>
+              {canBalance ? fmtInt(credits) : '—'}
             </div>
-          ))}
+            {!canBalance ? (
+              <div className="text-muted-foreground truncate text-[10.5px]">不支持查余额</div>
+            ) : accounts.length > 0 && credits <= 0 ? (
+              <div className="text-muted-foreground truncate text-[10.5px]">无额度或未刷新</div>
+            ) : null}
+          </div>
         </div>
         <Segmented<SheetTab>
           value={tab}
@@ -143,7 +156,6 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
         {tab === 'accounts' && (
           <>
             <PinSection provider={provider} accounts={accounts} />
-            {provider.id === 'croli' && <CroliFreeTrialLockSection provider={provider} />}
             {reasons.length > 0 && (
               <div className="space-y-2 px-6 pt-5">
                 {reasons.map((r) => (
@@ -154,8 +166,23 @@ function SheetBody({ provider, accounts, initialTab }: { provider: Provider; acc
                 ))}
               </div>
             )}
-            <div className="flex items-center gap-2 px-6 pt-5 pb-3 text-[13px] font-medium">
-              <Coins className="text-muted-foreground size-4" /> 账号列表
+            <div className="flex items-center justify-between gap-2 px-6 pt-5 pb-3">
+              <div className="flex items-center gap-2 text-[13px] font-medium">
+                <Coins className="text-muted-foreground size-4" strokeWidth={1.75} /> 账号列表
+              </div>
+              {canBalance && activeAccounts.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5 text-xs"
+                  disabled={batchBalance.isPending}
+                  onClick={() => batchBalance.mutate(activeAccounts)}
+                  title="从上游同步该供应商下启用账号的最新余额"
+                >
+                  <RefreshCw className={cn('size-3.5', batchBalance.isPending && 'animate-spin')} strokeWidth={1.75} />
+                  {batchBalance.isPending ? '刷新中…' : '刷新余额'}
+                </Button>
+              )}
             </div>
             {accounts.length ? (
               <AccountsTable rows={accounts} compact />
@@ -382,49 +409,6 @@ function PinSection({ provider, accounts }: { provider: Provider; accounts: Acco
             </span>
           </div>
         )}
-      </div>
-    </div>
-  )
-}
-
-/**
- * Croli 专属直达开关：与「配置 → 安全与跨域 → 永久积分锁 → Croli」共享同一后端开关（permLocks['croli']），
- * 避免维护两套互斥配置。开启后仅消耗每个账号每日 1,000 免费试用额度，耗尽即自动切换下一个账号并保护永久积分。
- */
-function CroliFreeTrialLockSection({ provider }: { provider: Provider }) {
-  const locks = usePermanentLocks()
-  const setLock = useSetPermanentLock()
-  const on = Boolean(locks.data?.['croli'])
-
-  return (
-    <div className="px-6 pt-4">
-      <div className="flex items-start justify-between gap-3 rounded-xl border border-black/[0.06] bg-white px-4 py-3 shadow-xs dark:border-white/[0.07] dark:bg-[#121215]">
-        <div className="min-w-0 flex-1 space-y-1">
-          <div className="flex items-center gap-2">
-            <Lock className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
-            <span className="text-[13px] font-medium">仅用今日免费额度（保护永久积分）</span>
-            {on && <Badge tone="success" dot>已开启</Badge>}
-          </div>
-          <p className="text-muted-foreground text-xs leading-relaxed">
-            {on
-              ? '已联动「永久积分锁」：单号每日 1,000 免费额度耗尽后自动切换下一个可用账号，绝不静默扣除永久积分；次日 08:00 补满后自动恢复。'
-              : '默认关闭：单号每日 1,000 免费额度用完后将继续扣除永久积分。多号池建议开启，优先轮流消耗每天免费额度。'}
-          </p>
-        </div>
-        <div className="pt-0.5">
-          <Switch
-            label="Croli 仅用今日免费额度"
-            checked={on}
-            disabled={!locks.data || setLock.isPending}
-            onCheckedChange={(locked) =>
-              setLock.mutate({
-                provider: 'croli',
-                name: provider.name,
-                locked,
-              })
-            }
-          />
-        </div>
       </div>
     </div>
   )

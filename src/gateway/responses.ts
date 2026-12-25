@@ -1495,7 +1495,9 @@ export function toResponsesSse(
 
   const applyDelta = (delta: Record<string, unknown>): string[] => {
     const out: string[] = []
-    const reasoning = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
+    const reasoning = typeof delta.reasoning_content === 'string' && delta.reasoning_content !== ''
+      ? delta.reasoning_content
+      : (typeof delta.reasoning === 'string' ? delta.reasoning : '')
     if (reasoning !== '') {
       out.push(...openReasoning())
       const it = reasonItem

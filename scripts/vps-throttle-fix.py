@@ -9,11 +9,15 @@ import sys, os
 ROOT = sys.argv[1] if len(sys.argv) > 1 else '/workspace/free-llm-router'
 fails = []
 
-def apply(path, old, new, expect=1, label=''):
+def apply(path, old, new, expect=1, label='', optional=False):
     p = os.path.join(ROOT, path)
     s = open(p, encoding='utf-8').read()
     n = s.count(old)
     if n != expect:
+        # 上游某版本内置了这项能力后，旧锚点会自然消失：标记 optional 的项按 SKIP 处理
+        if optional and n == 0:
+            print(f'SKIP {label:24s} {path}（上游已内置）')
+            return
         fails.append(f'[{label}] {path}: 期望 {expect} 次，实际 {n}')
         return
     open(p, 'w', encoding='utf-8').write(s.replace(old, new))
@@ -39,7 +43,7 @@ apply('src/providers/loomy.ts',
      */
     if (/rate_limit_error|模型服务当前繁忙|too many requests/i.test(bodyText)) return true
     return bodyText.includes(LOOMY_AUTH_ERROR_CODE)
-  },""", label='loomy busy 换号')
+  },""", label='loomy busy 换号', optional=True)
 
 # ── 2. 软冷却：busy 固定 5 秒，不升级 ──
 apply('src/pool/AccountPoolDO.ts',

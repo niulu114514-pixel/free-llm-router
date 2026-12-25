@@ -91,8 +91,11 @@ import {
 
 import {
   MINIMAX_CREDIT_DETAILS_PAGE_SIZE,
+  MINIMAX_DESKTOP_USER_AGENT,
+  MINIMAX_SIGN_SALT,
   minimaxProvider,
 } from '../src/providers/minimax.ts'
+import { md5Hex } from '../src/providers/md5.ts'
 
 import {
   MODELSCOPE_BASE_URL,
@@ -550,10 +553,10 @@ test('raccoon：请求体归一化、X-RACCOON-Title 编码、max_tokens 夹紧�
 
 // ─────────────────── 2. ZCode 升级验证 ───────────────────
 
-test('zcode：默认版本 4.1.2 严格三段 semver、4.0 身份块含 Interactive views、GLM-5.4 映射与 SSRF 防护', async () => {
-  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.1.2')
-  assert.equal(normalizeZcodeSemver('4.1.2.9876'), '4.1.2', '四段 PE 版本必须截断为三段 semver')
-  assert.equal(resolveZcodeAppVersion('3.14.3'), '4.1.2', '旧版凭据必须升至 max(凭据版本, 4.1.2)')
+test('zcode：默认版本 4.2.0 严格三段 semver、4.0 身份块含 Interactive views、GLM-5.4 映射与 SSRF 防护', async () => {
+  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.2.0')
+  assert.equal(normalizeZcodeSemver('4.2.0.9876'), '4.2.0', '四段 PE 版本必须截断为三段 semver')
+  assert.equal(resolveZcodeAppVersion('3.14.3'), '4.2.0', '旧版凭据必须升至 max(凭据版本, 4.2.0)')
   assert.equal(resolveZcodeAppVersion('4.3.0.12'), '4.3.0')
 
   // Desktop Context 含 Interactive views
@@ -576,7 +579,7 @@ test('zcode：默认版本 4.1.2 严格三段 semver、4.0 身份块含 Interact
   const cred = zcodeProvider.parseCredential({ zcode_jwt: jwt, app_version: '3.17.1.99', device_mid: 'mid-1' })
   assert.equal(cred.extras['appVersion'], '3.17.1')
   const hdrs = buildZcodeHeaders(cred)
-  assert.equal(hdrs['X-ZCode-App-Version'], '4.1.2')
+  assert.equal(hdrs['X-ZCode-App-Version'], '4.2.0')
 
   const infer = buildZcodeInferPayload(cred, 'GLM-5.3', {
     messages: [{ role: 'user', content: 'hi' }],
@@ -621,7 +624,7 @@ test('zcode：默认版本 4.1.2 严格三段 semver、4.0 身份块含 Interact
     })
   }) as unknown as typeof fetch, async () => {
     const models = await zcodeProvider.listModels(cred, new AbortController().signal)
-    assert.ok(fetchedUrls[0]?.includes('app_version=4.1.2'))
+    assert.ok(fetchedUrls[0]?.includes('app_version=4.2.0'))
     assert.ok(fetchedUrls.includes('https://cdn.z.ai/v4/builtin.json'))
     assert.equal(models[0]?.id, 'GLM-5.4')
     assert.equal(models[0]?.contextWindow, 512_000)
@@ -988,6 +991,145 @@ test('minimax：balance 请求携带 ?page_size=100 防止分页截断', async (
   })
 })
 
+test('minimax：网络层 fetch failed 自动重试一次，并在错误里带出真实 cause', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  let calls = 0
+  await withMockFetch((async () => {
+    calls += 1
+    if (calls === 1) {
+      const cause = Object.assign(new Error('Connect Timeout Error'), { code: 'UND_ERR_CONNECT_TIMEOUT' })
+      throw new TypeError('fetch failed', { cause })
+    }
+    return jsonResponse({
+      base_resp: { status_code: 0, status_msg: 'ok' },
+      total_count: 1,
+      details: [{ remaining_amount: '300' }],
+    })
+  }) as unknown as typeof fetch, async () => {
+    const bal = await minimaxProvider.balance!(cred, AbortSignal.timeout(10_000))
+    assert.equal(calls, 2, '首次网络失败后应重试一次')
+    assert.equal(bal.total, 300)
+  })
+
+  let failCalls = 0
+  await withMockFetch((async () => {
+    failCalls += 1
+    const cause = Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+    throw new TypeError('fetch failed', { cause })
+  }) as unknown as typeof fetch, async () => {
+    await assert.rejects(
+      minimaxProvider.checkin!(cred, AbortSignal.timeout(10_000)),
+      (err: unknown) => {
+        assert.ok(err instanceof Error)
+        assert.match(err.message, /fetch failed（socket hang up \/ ECONNRESET）/)
+        return true
+      },
+    )
+    assert.equal(failCalls, 4, '状态查询与领取请求各自重试 2 次')
+  })
+})
+
+test('minimax：签到带官方桌面端 UA/签名，并在 claim 后复核 status=3 才算成功', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  let statusCalls = 0
+  const seen: Array<{ method: string; url: string; headers: Record<string, string> }> = []
+  await withMockFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    seen.push({ method, url, headers })
+    if (url.includes('/signin/status')) {
+      statusCalls += 1
+      return jsonResponse({
+        data: {
+          scene: 1,
+          days: [{ day_no: 1, points: 400, status: statusCalls === 1 ? 2 : 3, is_today: true }],
+        },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    if (url.includes('/signin/claim')) {
+      return jsonResponse({
+        data: { claim_result: 1, day_no: 1, points: 400 },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    return jsonResponse({ base_resp: { status_code: 0, status_msg: 'ok' } })
+  }) as unknown as typeof fetch, async () => {
+    const r = await minimaxProvider.checkin!(cred, AbortSignal.timeout(10_000))
+    assert.equal(r.alreadyDone, false)
+    assert.equal(r.gained, 400)
+  })
+  assert.equal(statusCalls, 2, '领取前后各查一次状态复核')
+  for (const req of seen) {
+    assert.equal(req.headers['User-Agent'], MINIMAX_DESKTOP_USER_AGENT)
+    assert.equal(req.headers['x-mavis-desktop-channel'], 'desktop')
+    assert.ok(/^\d+$/.test(req.headers['x-timestamp'] ?? ''), 'x-timestamp 必须是 Unix 秒')
+    const body = req.method === 'POST' ? '{}' : ''
+    assert.equal(
+      req.headers['x-signature'],
+      md5Hex(new TextEncoder().encode(`${req.headers['x-timestamp']}${MINIMAX_SIGN_SALT}${body}`)),
+      'x-signature = md5(ts + salt + body)',
+    )
+  }
+  const claimReq = seen.find((r) => r.url.includes('/signin/claim'))
+  assert.ok(claimReq !== undefined && claimReq.method === 'POST')
+  assert.equal(claimReq.headers['Content-Type'], 'application/json')
+})
+
+test('minimax：402 insufficient_balance_error 归为模型级 model_denied（不锁整个账号）', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  await withMockFetch((async (input: RequestInfo | URL) => {
+    const url = String(input)
+    if (url.includes('/mavis/api/v1/models')) return jsonResponse({ error: 'down' }, 500)
+    if (url.includes('/mavis/api/v1/llm/v1/messages')) {
+      return jsonResponse(
+        { type: 'error', error: { type: 'insufficient_balance_error', message: 'insufficient balance (1008)' } },
+        402,
+      )
+    }
+    return jsonResponse({})
+  }) as unknown as typeof fetch, async () => {
+    await assert.rejects(
+      minimaxProvider.chat!(cred, {
+        model: 'MiniMax-M4',
+        body: { model: 'MiniMax-M4', messages: [{ role: 'user', content: '1' }], max_tokens: 8, stream: false },
+        signal: new AbortController().signal,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof ProviderError)
+        assert.equal(err.kind, 'model_denied')
+        return true
+      },
+    )
+  })
+})
+
+test('minimax：claim 返回成功但状态仍为可领（合成响应）→ 如实抛错，不谎报入账', async () => {
+  const cred = minimaxProvider.parseCredential({ access_token: 'mm-tok', uid: 'mm-u1' })
+  await withMockFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    if (url.includes('/signin/status')) {
+      return jsonResponse({
+        data: { scene: 1, days: [{ day_no: 1, points: 400, status: 2, is_today: true }] },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    if (url.includes('/signin/claim') && (init?.method ?? 'GET') === 'POST') {
+      return jsonResponse({
+        data: { claim_result: 1, day_no: 1, points: 400 },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      })
+    }
+    return jsonResponse({ base_resp: { status_code: 0, status_msg: 'ok' } })
+  }) as unknown as typeof fetch, async () => {
+    await assert.rejects(
+      minimaxProvider.checkin!(cred, AbortSignal.timeout(10_000)),
+      /今日状态未变为已领取/,
+    )
+  })
+})
+
 test('modelscope：过滤全部 8 条僵尸模型、流式自动补 include_usage、region=intl 切国际端点', async () => {
   const retired = [
     'deepseek-ai/DeepSeek-V4-Flash-0731',
@@ -1095,16 +1237,18 @@ test('opencode：端点更新为 /inference、UA 升级为 opencode/latest/2.1.1
   assert.ok(!ids.includes('nemotron-3-ultra-free'))
 })
 
-test('loomy：对齐 deepseek-v4.1-flash-1017 wire id 并过滤已下线模型', () => {
-  assert.equal(resolveLoomyWireModel('DeepSeek-V4.1-Flash'), 'deepseek-v4.1-flash-1017')
-  assert.equal(resolveLoomyWireModel('deepseek-v4.1-flash'), 'deepseek-v4.1-flash-1017')
+test('loomy：对齐 deepseek-v4.1-flash-1214 wire id 并过滤已下线模型（含 1017）', () => {
+  assert.equal(resolveLoomyWireModel('DeepSeek-V4.1-Flash'), 'deepseek-v4.1-flash-1214')
+  assert.equal(resolveLoomyWireModel('deepseek-v4.1-flash'), 'deepseek-v4.1-flash-1214')
   const body = JSON.parse(prepareLoomyBody({ messages: [{ role: 'user', content: 'hi' }] }, 'DeepSeek-V4.1-Flash')) as { model: string }
-  assert.equal(body.model, 'deepseek-v4.1-flash-1017')
+  assert.equal(body.model, 'deepseek-v4.1-flash-1214')
 
   assert.ok(LOOMY_RETIRED_MODEL_IDS.has('qwen-image-3.0-pro'))
   assert.ok(LOOMY_RETIRED_MODEL_IDS.has('mimo-v2.5'))
+  assert.ok(LOOMY_RETIRED_MODEL_IDS.has('deepseek-v4.1-flash-1017'))
   assert.equal(isLoomyChatModel({ id: 'qwen-image-3.0-pro', type: 'chat' }), false)
   assert.equal(isLoomyChatModel({ id: 'mimo-v2.5', type: 'chat' }), false)
+  assert.equal(isLoomyChatModel({ id: 'deepseek-v4.1-flash-1017', type: 'chat' }), false)
 
   const models = parseLoomyModels({
     data: [
@@ -1113,7 +1257,7 @@ test('loomy：对齐 deepseek-v4.1-flash-1017 wire id 并过滤已下线模型',
       { id: 'DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash (x1.0)', type: 'chat', context_length: 131072 },
     ],
   })
-  assert.deepEqual(models.map((m) => m.id), ['deepseek-v4.1-flash-1017'])
+  assert.deepEqual(models.map((m) => m.id), ['deepseek-v4.1-flash-1214'])
   assert.equal(models[0]?.priceFactor, 1)
 
   // Raccoon 目录同时透出标准数值 priceFactor（含 0 = 免费），供前端「资费」列直接展示倍率
@@ -1136,7 +1280,7 @@ test('loomy：对齐 deepseek-v4.1-flash-1017 wire id 并过滤已下线模型',
 
 // ─────────────────── 7. Canonical Models 聚合归并验证 ───────────────────
 
-test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型（含 doubaowork / croli）', () => {
+test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型（含 doubaowork）', () => {
   assert.equal(Object.hasOwn(CANONICAL_NAMES, 'hy3'), false)
   assert.equal(Object.hasOwn(CANONICAL_NAMES, 'hy3-x'), false)
 
@@ -1146,12 +1290,15 @@ test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型�
   // DeepSeek V4.1 Flash 全渠道归并
   for (const [provider, id, name] of [
     ['codearts', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1017'],
-    ['loomy', 'deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash'],
+    ['codearts', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash'],
+    ['loomy', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash'],
     ['raccoon', 'sn-deepseek-v4-1-flash-1017', 'DeepSeek V4.1 Flash'],
+    ['raccoon', 'sn-deepseek-v4-1-flash-1214', 'DeepSeek V4.1 Flash'],
     ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1017', 'DeepSeek-V4.1-Flash'],
+    ['modelscope', 'deepseek-ai/DeepSeek-V4.1-Flash-1214', 'DeepSeek-V4.1-Flash'],
     ['qodercn', 'dfmodel', 'DeepSeek-Flash'],
     ['doubaowork', 'deepseek-v4.1-flash-1017', 'DeepSeek V4.1 Flash'],
-    ['croli', 'deepseek-v4.1-flash', 'DeepSeek V4.1 Flash'],
+    ['doubaowork', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash'],
   ] as const) {
     assert.equal(canonicalKeyFor(provider, id, name)?.key, 'deepseek-v4-1-flash', `${provider}:${id}`)
   }
@@ -1160,17 +1307,14 @@ test('canonical-models：清理 hy3 死条目并准确聚合跨渠道新模型�
   assert.equal(canonicalKeyFor('zcode', 'GLM-5.4', 'GLM-5.4')?.key, 'glm-5-4')
   assert.equal(canonicalKeyFor('raccoon', 'sn-glm-5-4', 'GLM-5.4')?.key, 'glm-5-4')
   assert.equal(canonicalKeyFor('doubaowork', 'glm-5.4', 'GLM-5.4')?.key, 'glm-5-4')
-  assert.equal(canonicalKeyFor('croli', 'glm-5.4', 'GLM-5.4')?.key, 'glm-5-4')
 
   assert.equal(canonicalKeyFor('raccoon', 'sn-kimi-k3-1-pro', 'Kimi K3.1 Pro')?.key, 'kimi-k3-1-pro')
   assert.equal(canonicalKeyFor('doubaowork', 'kimi-k3.1-pro', 'Kimi K3.1 Pro')?.key, 'kimi-k3-1-pro')
-  assert.equal(canonicalKeyFor('croli', 'kimi-k3', 'Kimi K3')?.key, 'kimi-k3')
 
   assert.equal(canonicalKeyFor('cline', 'cline-free/minimax-m3.1-flash', 'MiniMax M3.1 Flash')?.key, 'minimax-m3-1-flash')
   assert.equal(canonicalKeyFor('minimax', 'MiniMax-M3.1-Flash-Preview', 'MiniMax M3.1 Flash Preview')?.key, 'minimax-m3-1-flash')
   assert.equal(canonicalKeyFor('opencode', 'minimax-m3.1-flash-free', 'MiniMax M3.1 Flash Free')?.key, 'minimax-m3-1-flash')
   assert.equal(canonicalKeyFor('doubaowork', 'minimax-m3.1-flash', 'MiniMax M3.1 Flash')?.key, 'minimax-m3-1-flash')
-  assert.equal(canonicalKeyFor('croli', 'minimax-m3.1-flash', 'MiniMax M3.1 Flash')?.key, 'minimax-m3-1-flash')
 
   // 裸名别名映射
   assert.equal(aggregateAliasForBareModel('GLM-5.4'), 'glm-5-4')
@@ -1273,7 +1417,7 @@ test('🔴 raccoon：IAM 扫码轮询识别 pending / logging / AUTH_QRCODE_EXPI
   assert.equal(enriched.extras['orgCode'], 'org-1')
 })
 
-test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同日去重自动签到并回写余额，纯 csk_ 静默跳过', async () => {
+test('🔴 cron 默认自动签到：商汤 Raccoon 按 UTC+8 同日去重自动签到并回写余额', async () => {
   const { runScheduledProviderCheckins } = await import('../src/index.ts')
   const { cstDay } = await import('../src/upstream/travel.ts')
   resetRaccoonIamConfirmCacheForTest()
@@ -1282,29 +1426,10 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
   const today = cstDay(now)
   const expSec = Math.floor(now / 1000) + 86400
   const raccoonJwt = makeUnsignedJwt({ sub: 'rc-cron-1', exp: expSec })
-  const croliJwt = makeUnsignedJwt({ sub: 'user_croli_cron', exp: expSec })
 
   const creds = new Map<string, unknown>([
     ['raccoon:rc1', raccoonProvider.parseCredential({ access_token: raccoonJwt, user_id: 'rc1' })],
     ['raccoon:rc_done', raccoonProvider.parseCredential({ access_token: raccoonJwt, user_id: 'rc_done' })],
-    ['croli:cr1', {
-      provider: 'croli',
-      uid: 'cr1',
-      accessToken: croliJwt,
-      refreshToken: 'rt_1',
-      expiresAt: expSec * 1000,
-      nickname: 'Croli Cron',
-      extras: { clerkJwt: croliJwt },
-    }],
-    ['croli:cr_csk_only', {
-      provider: 'croli',
-      uid: 'cr_csk_only',
-      accessToken: 'csk_pure_gateway_key_123456',
-      refreshToken: '',
-      expiresAt: 0,
-      nickname: 'Croli CSK Only',
-      extras: { gatewayKey: 'csk_pure_gateway_key_123456' },
-    }],
   ])
 
   const checkedUids: string[] = []
@@ -1324,12 +1449,8 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
     { uid: 'buddy-u1', provider: 'buddy', realm: 'cn', disabled: false, lastCheckinDay: '' },
     { uid: 'raccoon:rc1', provider: 'raccoon', realm: 'cn', disabled: false, lastCheckinDay: '' },
     { uid: 'raccoon:rc_done', provider: 'raccoon', realm: 'cn', disabled: false, lastCheckinDay: today },
-    { uid: 'croli:cr1', provider: 'croli', realm: 'cn', disabled: false, lastCheckinDay: '' },
-    { uid: 'croli:cr_csk_only', provider: 'croli', realm: 'cn', disabled: false, lastCheckinDay: '' },
   ]
 
-  let croliCheckedIn = false
-  let croliEventReported = false
   const hitUrls: string[] = []
   await withMockFetch((async (input: RequestInfo | URL) => {
     const url = String(input)
@@ -1344,41 +1465,6 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
     if (url.includes('/api/web/points/v1/balance')) {
       return jsonResponse({ code: 0, data: { available_points: 3300, daily_points: 300 } })
     }
-    // Croli 签到（+100）+ 首聊奖励（+200）+ 余额
-    if (url.includes('/credits/v1/ops/home')) {
-      return jsonResponse({
-        data: {
-          enabled: true,
-          programs: [{
-            status: 'active',
-            tasks: [
-              { id: 't-checkin', key: 'daily-checkin', status: croliCheckedIn ? 'claimed' : 'available' },
-              {
-                id: 't-chat',
-                key: 'daily-first-chat',
-                periodKey: today,
-                status: croliEventReported ? 'claimable' : 'available',
-                milestones: [{ index: 0, status: croliEventReported ? 'claimable' : 'pending' }],
-              },
-            ],
-          }],
-        },
-      })
-    }
-    if (url.includes('/credits/v1/ops/checkin')) {
-      croliCheckedIn = true
-      return jsonResponse({ data: { creditsAwarded: 100 } })
-    }
-    if (url.includes('/credits/v1/ops/events')) {
-      croliEventReported = true
-      return jsonResponse({ data: { ok: true } })
-    }
-    if (url.includes('/credits/v1/ops/tasks/t-chat/claim')) {
-      return jsonResponse({ data: { creditsAwarded: 200 } })
-    }
-    if (url.includes('/credits/v1/account/balance')) {
-      return jsonResponse({ balance: 1300 })
-    }
     return jsonResponse({ code: 0, data: {} })
   }) as unknown as typeof fetch, async () => {
     const summary = await runScheduledProviderCheckins(
@@ -1387,17 +1473,12 @@ test('🔴 cron 默认自动签到：商汤 Raccoon 与 Croli 均按 UTC+8 同�
       fakeAccounts as never,
       fakePool as never,
     )
-    assert.equal(summary.checked, 2, '商汤 rc1 与 Croli cr1 均应自动完成签到')
-    assert.equal(summary.skipped, 2, '今日已签的 rc_done 与纯 csk_ 应静默跳过')
+    assert.equal(summary.checked, 1, '商汤 rc1 应自动完成签到')
+    assert.equal(summary.skipped, 1, '今日已签的 rc_done 应静默跳过')
     assert.equal(summary.failed, 0)
   })
 
-  assert.deepEqual(checkedUids, ['raccoon:rc1', 'croli:cr1'])
-  assert.deepEqual(balancedUids, [
-    { uid: 'raccoon:rc1', credits: 3300 },
-    { uid: 'croli:cr1', credits: 1300 },
-  ])
+  assert.deepEqual(checkedUids, ['raccoon:rc1'])
+  assert.deepEqual(balancedUids, [{ uid: 'raccoon:rc1', credits: 3300 }])
   assert.ok(hitUrls.some((u) => u.includes('/api/web/office/v3/setting_info')))
-  assert.ok(hitUrls.some((u) => u.includes('/credits/v1/ops/checkin')))
-  assert.ok(hitUrls.some((u) => u.includes('/credits/v1/ops/tasks/t-chat/claim')))
 })

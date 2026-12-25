@@ -1367,6 +1367,19 @@ export function prepareCodeArtsChatBody(
     })
   }
 
+  // ── top_p 校验（对齐 CodeArts 上游约束：必须在 (0, 1] 范围内，拒绝 0 / 负数 / >1 / 非数字）──
+  if (rawBody.top_p !== undefined && rawBody.top_p !== null) {
+    const topP = rawBody.top_p
+    if (typeof topP !== 'number' || !Number.isFinite(topP) || topP <= 0 || topP > 1) {
+      throw new ProviderError({
+        provider: 'codearts',
+        httpStatus: 400,
+        retryable: false,
+        message: 'CodeArts 参数错误：top_p 必须在 (0, 1] 范围内',
+      })
+    }
+  }
+
   const out: Record<string, unknown> = { ...rawBody, stream: true, tool_stream: true }
   const contextWindow = resolveCodeArtsContextWindow(model)
   if (contextWindow > 0) {
@@ -1475,10 +1488,13 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
         useBenefit = false
         continue
       }
+      const safeHeaders = new Headers(res.headers)
+      safeHeaders.delete('content-encoding')
+      safeHeaders.delete('content-length')
       return new Response(errText, {
         status: res.status,
         statusText: res.statusText,
-        headers: res.headers,
+        headers: safeHeaders,
       })
     }
 
@@ -1496,6 +1512,35 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
         })
       }
       continue
+    }
+
+    // ③ 命中 CloudWAF 拦截或参数错误码：归类 400 非可重试，避免无意义换号与罚号冷却
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '')
+      if (isCodeArtsWafBlockMessage(errText)) {
+        throw new ProviderError({
+          provider: 'codearts',
+          httpStatus: 400,
+          retryable: false,
+          message: `CodeArts 请求被 CloudWAF 拦截（不冷却账号、不换号）：${errText.slice(0, 240)}`,
+        })
+      }
+      if (isCodeArtsParamErrorMessage(errText)) {
+        throw new ProviderError({
+          provider: 'codearts',
+          httpStatus: 400,
+          retryable: false,
+          message: `CodeArts 请求参数错误：${errText.slice(0, 240)}`,
+        })
+      }
+      const safeHeaders = new Headers(res.headers)
+      safeHeaders.delete('content-encoding')
+      safeHeaders.delete('content-length')
+      return new Response(errText, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: safeHeaders,
+      })
     }
 
     return res
@@ -2110,6 +2155,31 @@ export class CodeArtsAuthError extends ProviderError {
  *    - `invalid_grant`、`ExpiredRefreshToken`、`STS5.1806`（refresh_token 已被消费/作废）或缺少续期材料 ⇒
  *      `relogin_required`（`needsRelogin: true`，供上层标记待重登而非永久 `disabled`！）。
  */
+/** 识别华为 CloudWAF 访问拦截响应（属请求级拦截，不换号不冷却账号）。 */
+export function isCodeArtsWafBlockMessage(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  return lower.includes('inferhub.maas.003002002.502')
+    && (lower.includes('cloudwaf') || String(text ?? '').includes('访问被拦截'))
+}
+
+/** 识别 CodeArts 请求级参数错误码（不换号不冷却账号）。 */
+export function isCodeArtsParamErrorMessage(text: string): boolean {
+  const lower = String(text ?? '').toLowerCase()
+  for (const sig of [
+    'inferhub.001001005',
+    'request param is invalid',
+    'inferhub.001001014',
+    'tool type is invalid',
+    'inferhub.001001017',
+    'length over limit',
+    'inferhub.001001028',
+    'top_p cannot be zero',
+  ]) {
+    if (lower.includes(sig)) return true
+  }
+  return false
+}
+
 export function classifyCodeArtsError(input: unknown, explicitStatus?: number): CodeArtsErrorClassification {
   if (input instanceof CodeArtsAuthError) {
     return {
@@ -2592,8 +2662,14 @@ export const codeartsProvider: Provider = {
    */
   shouldRotate(status: number, detail?: string): boolean {
     if (detail !== undefined) {
-      // 81011 内容安全审核拒答与 TM.000010051 无权调用均属请求级拒绝，绝不换号或罚账号冷却
-      if (/TM\.000010051|\b81011\b/i.test(detail)) return false
+      // 81011 内容安全审核拒答、TM.000010051 无权调用、CloudWAF 拦截与参数错码均属请求级拒绝，绝不换号或罚账号冷却
+      if (
+        /TM\.000010051|\b81011\b/i.test(detail)
+        || isCodeArtsWafBlockMessage(detail)
+        || isCodeArtsParamErrorMessage(detail)
+      ) {
+        return false
+      }
       if (/TM\.00001050|TM\.00000001/i.test(detail)) return true
     }
     if (status === 429 || status === 402 || status === 401 || status === 403) return true

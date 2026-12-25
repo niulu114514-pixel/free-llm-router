@@ -6,12 +6,11 @@ import {
   ChevronDown,
   ChevronRight,
   Download,
-  Globe,
   GripVertical,
+  HelpCircle,
   Layers,
   List,
   Loader2,
-  Monitor,
   MoreHorizontal,
   Pin,
   PinOff,
@@ -62,12 +61,38 @@ import {
   useToggleAccount,
 } from '@/lib/queries'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
 import { accountStatus, fmtRemaining, recoveryText, STATUS_META, type AccountStatus } from '@/lib/status'
 import type { Account, PinMode, Provider, Realm } from '@/lib/types'
 import { cn, fmtInt, fmtRelative } from '@/lib/utils'
 import { AddAccountDialog } from './AddAccountDialog'
 import { ProviderSheet, type SheetTab } from './ProviderSheet'
+
+/** 按供应商给出易懂的余额口径说明，避免用户看到 0 积分或 — 时误以为登录失败。 */
+export function providerBalanceHint(provider: Provider | undefined): string {
+  if (provider && !provider.capabilities.balance) {
+    return provider.capabilities.balanceBlockedReason || '该供应商未提供在线余额查询接口，不影响正常调用对话。'
+  }
+  const id = provider?.id ?? ''
+  if (id === 'qoder' || id === 'qodercn') {
+    return 'Qoder 按套餐与赠送积分计费：未开通对应套餐或赠送积分用完时会显示 0（部分模型可能触发 112 套餐限制），登录本身仍是有效的；可点「刷新余额」同步最新数值。'
+  }
+  if (id === 'minimax') {
+    return 'MiniMax 余额统计来自可用积分包：当前无生效积分包或刚登录尚未同步时会显示 0，可点「刷新余额」立即查询。'
+  }
+  if (id === 'buddy' || id === 'workbuddy') {
+    return 'Buddy 余额包含签到/任务赠送的周期积分与永久积分；刚登录或刚领奖后可点「刷新余额」立即同步。'
+  }
+  if (id === 'gemini') {
+    return 'Gemini 静态 API Key 模式不提供在线余额接口，仅 OAuth 模式支持查询余额；0 或未刷新不影响正常调用。'
+  }
+  if (id === 'opencode' || id === 'modelscope') {
+    return '该供应商免费或按速率限额提供服务，余额显示 0 或未查询属正常现象，不影响正常调用。'
+  }
+  return '显示 0 可能表示该账号当前暂无可用积分，或刚登录尚未刷新余额；不同供应商余额口径不同，0 积分不代表登录失败，可点「刷新余额」立即同步。'
+}
+
+const GENERAL_CREDITS_GUIDE =
+  '0 可能表示该账号当前无可用积分，或刚登录尚未刷新余额；不支持查余额的供应商会显示「—」。各供应商余额口径不同（例如 Qoder 套餐/112 限制、MiniMax 积分包等），0 积分不代表登录失败。'
 
 type Filter = 'all' | 'ok' | 'issue' | 'disabled'
 type ViewMode = 'grouped' | 'flat'
@@ -77,6 +102,7 @@ export function ProvidersPage() {
   const accounts = useAccounts()
   const pool = usePool()
   const pins = usePins()
+  const batchBalance = useBatchRefreshBalance()
   const [filter, setFilter] = useState<Filter>('all')
   const [selectedProvider, setSelectedProvider] = useState('')
   const [viewMode, setViewMode] = useState<ViewMode>('grouped')
@@ -119,7 +145,11 @@ export function ProvidersPage() {
     return m
   }, [accounts.data])
 
-  const providerName = (id: string) => providers.data?.providers.find((p) => p.id === id)?.name ?? id
+  const providerMap = useMemo(
+    () => new Map((providers.data?.providers ?? []).map((p) => [p.id, p])),
+    [providers.data],
+  )
+  const providerName = (id: string) => providerMap.get(id)?.name ?? id
 
   const providerOrderIndex = useMemo(() => {
     const m = new Map<string, number>()
@@ -193,6 +223,11 @@ export function ProvidersPage() {
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accounts.data, selectedProvider, filter, q, providers.data])
+
+  const refreshableRows = useMemo(
+    () => rows.filter((a) => !a.disabled && providerMap.get(a.provider)?.capabilities.balance !== false),
+    [rows, providerMap],
+  )
 
   const c = pool.data
   const withAccounts = providers.data?.providers.filter((p) => byProvider.has(p.id)).length ?? 0
@@ -389,6 +424,21 @@ export function ProvidersPage() {
                 variant="outline"
                 size="sm"
                 className="h-8 text-xs"
+                disabled={batchBalance.isPending || refreshableRows.length === 0}
+                onClick={() => batchBalance.mutate(refreshableRows)}
+                title={
+                  refreshableRows.length > 0
+                    ? `同步当前列表中 ${fmtInt(refreshableRows.length)} 个支持查余额账号的最新积分（不消耗对话配额）`
+                    : '当前列表中没有可刷新余额的启用账号'
+                }
+              >
+                <RefreshCw className={cn(batchBalance.isPending && 'animate-spin')} strokeWidth={1.75} />
+                {batchBalance.isPending ? '刷新中…' : '刷新余额'}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                className="h-8 text-xs"
                 disabled={exporting || !(accounts.data?.length)}
                 onClick={() => void handleExportInventory()}
                 title="导出全部账号元数据与凭据状态清单（不含明文访问令牌）"
@@ -530,7 +580,9 @@ export function ProvidersPage() {
               providerList.map((p) => {
                 const list = byProvider.get(p.id) ?? []
                 const ok = list.filter((a) => accountStatus(a) === 'ok').length
+                const sumCredits = list.reduce((s, a) => s + Math.max(0, a.credits || 0), 0)
                 const pin = pins.data?.find((x) => x.provider === p.id)
+                const balanceTip = providerBalanceHint(p)
                 return (
                   <button
                     key={p.id}
@@ -548,11 +600,19 @@ export function ProvidersPage() {
                           </span>
                         )}
                       </div>
-                      <div className="text-muted-foreground mt-0.5 flex items-center gap-1.5 text-xs">
+                      <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
                         {list.length ? (
                           <>
-                            <span className={cn('size-1.5 rounded-full', ok === list.length ? 'bg-success' : ok ? 'bg-warning' : 'bg-danger')} />
-                            {ok}/{list.length} 可用
+                            <span className="inline-flex items-center gap-1.5">
+                              <span className={cn('size-1.5 rounded-full', ok === list.length ? 'bg-success' : ok ? 'bg-warning' : 'bg-danger')} />
+                              <span className="font-sans tabular-nums">
+                                {ok}/{list.length} 可用
+                              </span>
+                            </span>
+                            <span className="text-muted-foreground/50">·</span>
+                            <span className="font-sans tabular-nums" title={balanceTip}>
+                              {!p.capabilities.balance ? '不支持查余额' : sumCredits > 0 ? `${fmtInt(sumCredits)} 积分` : '0 积分'}
+                            </span>
                           </>
                         ) : (
                           '暂无账号'
@@ -736,10 +796,19 @@ export function AccountsTable({
   const [confirm, setConfirm] = useState<Account | null>(null)
   /** 正在编辑防封设置的账号（null = 弹窗关闭）。 */
   const [safetyFor, setSafetyFor] = useState<Account | null>(null)
-  /** 正在查看/解绑 Croli 设备的账号（null = 弹窗关闭）。 */
-  const [croliDevicesFor, setCroliDevicesFor] = useState<Account | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
+  /** 点击积分表头 `?` 展开/收起余额口径说明（照顾移动端无法 hover title 的场景）。 */
+  const [showCreditsGuide, setShowCreditsGuide] = useState(false)
+
+  const providerMap = useMemo(
+    () => new Map((providers.data?.providers ?? []).map((p) => [p.id, p])),
+    [providers.data],
+  )
+  const refreshableRows = useMemo(
+    () => rows.filter((a) => !a.disabled && providerMap.get(a.provider)?.capabilities.balance !== false),
+    [rows, providerMap],
+  )
 
   const selectable = !compact
   const selectedAccounts = useMemo(
@@ -929,6 +998,23 @@ export function AccountsTable({
         </div>
       )}
 
+      {showCreditsGuide && (
+        <div className="flex items-start justify-between gap-3 border-t border-black/[0.05] bg-[#0071E3]/[0.04] px-4 py-2.5 text-xs leading-relaxed dark:border-white/[0.06] dark:bg-[#0A84FF]/[0.07]">
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="font-medium text-foreground">积分列说明</div>
+            <p className="text-muted-foreground">{GENERAL_CREDITS_GUIDE}</p>
+          </div>
+          <button
+            type="button"
+            aria-label="收起积分说明"
+            onClick={() => setShowCreditsGuide(false)}
+            className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer rounded p-1"
+          >
+            <X className="size-3.5" strokeWidth={1.75} />
+          </button>
+        </div>
+      )}
+
       <Table>
         <THead sticky={!compact}>
           <tr>
@@ -949,7 +1035,33 @@ export function AccountsTable({
             <TH>账号</TH>
             {showProviderCol && <TH className="hidden md:table-cell">供应商</TH>}
             <TH>状态</TH>
-            <TH className="text-right">积分</TH>
+            <TH className="text-right">
+              <span className="inline-flex items-center justify-end gap-1">
+                <span>积分</span>
+                <button
+                  type="button"
+                  aria-label="查看积分口径说明"
+                  aria-expanded={showCreditsGuide}
+                  title={GENERAL_CREDITS_GUIDE}
+                  onClick={() => setShowCreditsGuide((v) => !v)}
+                  className="text-muted-foreground/80 hover:text-foreground inline-flex cursor-pointer items-center rounded p-0.5 transition-colors"
+                >
+                  <HelpCircle className="size-3.5" strokeWidth={1.75} />
+                </button>
+                {refreshableRows.length > 0 && (
+                  <button
+                    type="button"
+                    aria-label="刷新全部余额"
+                    title={`刷新当前列表 ${fmtInt(refreshableRows.length)} 个支持查余额账号的积分`}
+                    disabled={batchBalance.isPending}
+                    onClick={() => batchBalance.mutate(refreshableRows)}
+                    className="text-muted-foreground/80 hover:text-primary inline-flex cursor-pointer items-center rounded p-0.5 transition-colors disabled:opacity-40"
+                  >
+                    <RefreshCw className={cn('size-3.5', batchBalance.isPending && 'animate-spin')} strokeWidth={1.75} />
+                  </button>
+                )}
+              </span>
+            </TH>
             {!compact && <TH className="hidden text-right lg:table-cell">成功 / 失败</TH>}
             <TH className={compact ? 'hidden 2xl:table-cell' : 'hidden sm:table-cell'}>最近成功</TH>
             <TH className="w-10" />
@@ -1085,24 +1197,60 @@ export function AccountsTable({
                     )
                   })()}
                 </TD>
-                <TD className="tabular text-right whitespace-nowrap">
-                  <div className="font-medium text-foreground tabular-nums">{fmtInt(a.credits)}</div>
-                  {(a.creditsExpiring ?? 0) > 0 ? (
-                    <div
-                      className="mt-0.5 flex items-center justify-end gap-1 text-[11px] font-normal whitespace-nowrap text-amber-500"
-                      title={a.creditsEarliestExpiry ? `最早到期时刻：${new Date(a.creditsEarliestExpiry).toLocaleString()}` : ''}
-                    >
-                      <span className="tabular-nums">临期 {fmtInt(a.creditsExpiring ?? 0)}</span>
-                      {a.creditsEarliestExpiry && a.creditsEarliestExpiry > Date.now() && (
-                        <span className="text-[10px] whitespace-nowrap text-muted-foreground">
-                          · {fmtRelative(a.creditsEarliestExpiry)}到期
-                        </span>
+                {(() => {
+                  const prov = providerMap.get(a.provider)
+                  const canBalance = prov ? prov.capabilities.balance : true
+                  const tip = providerBalanceHint(prov)
+                  if (!canBalance) {
+                    return (
+                      <TD className="text-right whitespace-nowrap" title={tip}>
+                        <div className="text-muted-foreground font-sans font-medium tabular-nums">—</div>
+                        <div className="text-muted-foreground mt-0.5 text-[10.5px] font-normal whitespace-nowrap">不支持查余额</div>
+                      </TD>
+                    )
+                  }
+                  if (a.credits <= 0) {
+                    return (
+                      <TD className="text-right whitespace-nowrap" title={tip}>
+                        <div className="text-muted-foreground font-sans font-medium tabular-nums">0</div>
+                        <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[10.5px] font-normal whitespace-nowrap">
+                          <span className="text-muted-foreground">无额度或未刷新</span>
+                          {!a.disabled && (
+                            <button
+                              type="button"
+                              disabled={balance.isPending}
+                              onClick={() => balance.mutate(a)}
+                              className="text-primary hover:underline cursor-pointer disabled:opacity-50"
+                              title="立即从上游刷新该账号余额"
+                            >
+                              刷新
+                            </button>
+                          )}
+                        </div>
+                      </TD>
+                    )
+                  }
+                  return (
+                    <TD className="tabular text-right whitespace-nowrap" title={tip}>
+                      <div className="font-sans font-medium text-foreground tabular-nums">{fmtInt(a.credits)}</div>
+                      {(a.creditsExpiring ?? 0) > 0 ? (
+                        <div
+                          className="mt-0.5 flex items-center justify-end gap-1 text-[11px] font-normal whitespace-nowrap text-amber-500"
+                          title={a.creditsEarliestExpiry ? `最早到期时刻：${new Date(a.creditsEarliestExpiry).toLocaleString()}` : ''}
+                        >
+                          <span className="font-sans tabular-nums">临期 {fmtInt(a.creditsExpiring ?? 0)}</span>
+                          {a.creditsEarliestExpiry && a.creditsEarliestExpiry > Date.now() && (
+                            <span className="text-[10px] whitespace-nowrap text-muted-foreground">
+                              · {fmtRelative(a.creditsEarliestExpiry)}到期
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="mt-0.5 text-[10.5px] font-normal whitespace-nowrap text-muted-foreground">常规额度</div>
                       )}
-                    </div>
-                  ) : (
-                    <div className="mt-0.5 text-[10.5px] font-normal whitespace-nowrap text-muted-foreground">纯永久</div>
-                  )}
-                </TD>
+                    </TD>
+                  )
+                })()}
                 {!compact && (
                   <TD className="tabular text-muted-foreground hidden text-right lg:table-cell">
                     <span className="text-foreground">{fmtInt(a.successCount)}</span> / {fmtInt(a.errTotal)}
@@ -1145,11 +1293,6 @@ export function AccountsTable({
                       <MenuItem onSelect={() => setSafetyFor(a)}>
                         <Shield /> 防封设置（本账号）
                       </MenuItem>
-                      {a.provider === 'croli' && (
-                        <MenuItem onSelect={() => setCroliDevicesFor(a)}>
-                          <Monitor /> 管理绑定设备
-                        </MenuItem>
-                      )}
                       <MenuItem onSelect={() => toggle.mutate(a)}>
                         <Power /> {a.disabled ? '启用（同时清除冷却）' : '停用'}
                       </MenuItem>
@@ -1209,11 +1352,22 @@ export function AccountsTable({
                             <span className={cn('size-1.5 rounded-full', dotColor)} />
                             {g.ok}/{g.items.length} 可用
                           </span>
-                          {g.credits > 0 && (
-                            <span className="text-muted-foreground hidden font-sans text-xs tabular-nums sm:inline">
-                              合计 {fmtInt(g.credits)} 积分
-                            </span>
-                          )}
+                          {(() => {
+                            const prov = providerMap.get(g.id)
+                            const tip = providerBalanceHint(prov)
+                            if (prov && !prov.capabilities.balance) {
+                              return (
+                                <span className="text-muted-foreground hidden text-xs sm:inline" title={tip}>
+                                  不支持查余额
+                                </span>
+                              )
+                            }
+                            return (
+                              <span className="text-muted-foreground hidden font-sans text-xs tabular-nums sm:inline" title={tip}>
+                                {g.credits > 0 ? `合计 ${fmtInt(g.credits)} 积分` : '0 积分（无额度或未刷新）'}
+                              </span>
+                            )
+                          })()}
                         </button>
                         {onOpenProvider && (
                           <button
@@ -1264,7 +1418,6 @@ export function AccountsTable({
       </Dialog>
 
       <AccountSafetyDialog account={safetyFor} onClose={() => setSafetyFor(null)} />
-      <CroliDevicesDialog account={croliDevicesFor} onClose={() => setCroliDevicesFor(null)} />
     </>
   )
 }
@@ -1521,286 +1674,5 @@ function SafetyField({
         )}
       </div>
     </div>
-  )
-}
-
-interface CroliDeviceItem {
-  deviceId: string
-  deviceName: string
-  deviceModel: string
-  keyStorage: string
-  boundTime: string
-  lastSeenTime: string
-  isCurrent: boolean
-}
-
-interface CroliEgressNodeInfo {
-  url: string
-  rawKey?: string
-  label: string
-}
-
-interface CroliDeviceListResponse {
-  devices: CroliDeviceItem[]
-  currentDeviceId: string
-  limit: number
-  egress?: CroliEgressNodeInfo
-  egressPool?: CroliEgressNodeInfo[]
-}
-
-/** Croli 绑定设备与固定出口管理弹窗：支持查看 3 台配额占用、一键解绑旧设备及切换固定 VPS 出口 IP。 */
-function CroliDevicesDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState('')
-  const [data, setData] = useState<CroliDeviceListResponse | null>(null)
-  const [confirmId, setConfirmId] = useState<string | null>(null)
-  const [removingId, setRemovingId] = useState<string | null>(null)
-  const [savingEgress, setSavingEgress] = useState(false)
-
-  const loadDevices = async (target: Account) => {
-    setLoading(true)
-    setError('')
-    setConfirmId(null)
-    try {
-      const qs = new URLSearchParams({ uid: target.uid, realm: target.realm })
-      const res = await api<CroliDeviceListResponse>(`/admin/providers/croli/devices?${qs.toString()}`)
-      setData(res)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-      setData(null)
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    if (!account) {
-      setData(null)
-      setError('')
-      setConfirmId(null)
-      setRemovingId(null)
-      return
-    }
-    void loadDevices(account)
-  }, [account?.uid, account?.realm])
-
-  const handleRemove = async (deviceId: string) => {
-    if (!account) return
-    setRemovingId(deviceId)
-    try {
-      const res = await api<{ removed: boolean; clearedLocal: boolean }>('/admin/providers/croli/devices/remove', {
-        method: 'POST',
-        json: { uid: account.uid, realm: account.realm, deviceId },
-      })
-      toast.success(
-        res.clearedLocal
-          ? '已解绑设备并清理本地缓存，下次对话将自动安全重绑'
-          : '已解绑该设备，释放 1 个设备名额',
-      )
-      setConfirmId(null)
-      await loadDevices(account)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '移除设备失败')
-    } finally {
-      setRemovingId(null)
-    }
-  }
-
-  const handleSwitchEgress = async (node: CroliEgressNodeInfo) => {
-    if (!account) return
-    setSavingEgress(true)
-    try {
-      const res = await api<{ ok: boolean; egress: CroliEgressNodeInfo }>('/admin/providers/croli/egress', {
-        method: 'POST',
-        json: { uid: account.uid, realm: account.realm, egressProxy: node.rawKey || node.url },
-      })
-      toast.success(`已固定绑定出口：${res.egress.label}`)
-      setData((prev) => (prev ? { ...prev, egress: res.egress } : prev))
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '切换出口失败')
-    } finally {
-      setSavingEgress(false)
-    }
-  }
-
-  const count = data?.devices.length ?? 0
-  const limit = data?.limit ?? 3
-  const atLimit = data !== null && count >= limit
-  const egressPool = data?.egressPool ?? []
-
-  return (
-    <Dialog
-      open={account !== null}
-      onOpenChange={(o) => !o && onClose()}
-      title="Croli 绑定设备与出口节点"
-      description="每个账号固定绑定 1 台独立虚拟设备与 1 个 VPS 出口 IP；最多允许 3 台设备，可随时解绑旧设备。"
-      footer={
-        <>
-          <Button
-            variant="outline"
-            disabled={loading || !account}
-            onClick={() => account && void loadDevices(account)}
-          >
-            <RefreshCw className={cn('size-3.5', loading && 'animate-spin')} strokeWidth={1.75} />
-            刷新列表
-          </Button>
-          <Button onClick={onClose}>关闭</Button>
-        </>
-      }
-    >
-      {account && (
-        <div className="space-y-3">
-          <div className="bg-muted/60 flex items-center justify-between gap-3 rounded-lg px-4 py-2.5">
-            <div className="min-w-0">
-              <div className="truncate font-medium">{account.nickname || '未命名'}</div>
-              <div className="text-muted-foreground truncate font-mono text-[11.5px]" title={account.uid}>
-                {account.uid}
-              </div>
-            </div>
-            {data && (
-              <Badge
-                tone={atLimit ? 'warning' : 'success'}
-                className="shrink-0 font-sans tabular-nums"
-              >
-                {count} / {limit} 台{atLimit ? ' · 已达上限' : ''}
-              </Badge>
-            )}
-          </div>
-
-          {data?.egress && (
-            <div className="space-y-2 rounded-xl border border-black/[0.06] bg-white px-3.5 py-3 dark:border-white/[0.07] dark:bg-[#121215]">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2 text-xs font-medium">
-                  <Globe className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
-                  <span>固定出口 IP 节点</span>
-                </div>
-                <span className="inline-flex shrink-0 items-center rounded-md bg-[#0071E3]/10 px-2 py-0.5 text-[11px] font-medium text-[#0071E3] dark:bg-[#0A84FF]/15 dark:text-[#64B5FF]">
-                  {data.egress.label}
-                </span>
-              </div>
-              {egressPool.length > 1 && (
-                <div className="flex flex-wrap gap-1.5 pt-0.5">
-                  {egressPool.map((node) => {
-                    const active = (data.egress?.rawKey || data.egress?.url) === (node.rawKey || node.url)
-                    return (
-                      <button
-                        key={node.rawKey || node.url}
-                        type="button"
-                        disabled={savingEgress || active}
-                        onClick={() => void handleSwitchEgress(node)}
-                        className={cn(
-                          'cursor-pointer rounded-lg border px-2.5 py-1 text-xs font-medium transition-all active:scale-[0.98] disabled:cursor-default',
-                          active
-                            ? 'border-[#0071E3] bg-[#0071E3] text-white'
-                            : 'border-black/10 bg-black/[0.02] text-foreground hover:bg-black/[0.05] dark:border-white/10 dark:bg-white/[0.03] dark:hover:bg-white/[0.07]',
-                        )}
-                      >
-                        {node.label}
-                      </button>
-                    )
-                  })}
-                </div>
-              )}
-              <p className="text-muted-foreground text-[11.5px] leading-relaxed">
-                {egressPool.length > 1
-                  ? '该账号的登录续期、签到、余额与对话全链路固定走所选 VPS 出口；非必要请勿频繁切换，避免跨区漂移。'
-                  : '当前仅使用本机直连；在服务器配置 CROLI_EGRESS_PROXIES 后即可启用多 VPS 出口分流。'}
-              </p>
-            </div>
-          )}
-
-          {loading && !data && <Skeleton className="h-28 w-full" />}
-
-          {error && (
-            <div className="text-danger bg-danger/5 border-danger/20 rounded-lg border px-3 py-2.5 text-xs break-words">
-              {error}
-            </div>
-          )}
-
-          {data && data.devices.length === 0 && (
-            <div className="text-muted-foreground rounded-lg border border-dashed border-black/10 px-4 py-6 text-center text-xs dark:border-white/10">
-              当前账号下暂无已绑定设备，首次发起对话时将自动绑定并持久化。
-            </div>
-          )}
-
-          {data && data.devices.length > 0 && (
-            <div className="divide-y divide-black/[0.06] overflow-hidden rounded-xl border border-black/[0.06] bg-white dark:divide-white/[0.07] dark:border-white/[0.07] dark:bg-[#121215]">
-              {data.devices.map((d) => {
-                const isConfirming = confirmId === d.deviceId
-                const isBusy = removingId === d.deviceId
-                const shortId = d.deviceId.length > 16 ? `${d.deviceId.slice(0, 8)}…${d.deviceId.slice(-6)}` : d.deviceId
-                const title = d.deviceName || d.deviceModel || '未命名设备'
-                const boundMs = d.boundTime ? Date.parse(d.boundTime) : NaN
-                const seenMs = d.lastSeenTime ? Date.parse(d.lastSeenTime) : NaN
-                return (
-                  <div key={d.deviceId} className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-3">
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <Monitor className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
-                        <span className="truncate text-sm font-medium">{title}</span>
-                        {d.isCurrent && (
-                          <span className="inline-flex shrink-0 items-center rounded-md bg-[#0071E3]/10 px-1.5 py-0.5 text-[11px] font-medium text-[#0071E3] dark:bg-[#0A84FF]/15 dark:text-[#64B5FF]">
-                            当前路由器
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-6 text-[11.5px]">
-                        {d.deviceName && d.deviceModel && <span className="truncate">{d.deviceModel}</span>}
-                        <span className="truncate font-mono" title={d.deviceId}>
-                          ID {shortId}
-                        </span>
-                        {Number.isFinite(seenMs) && seenMs > 0 && (
-                          <span>最近使用 {fmtRelative(seenMs)}</span>
-                        )}
-                        {!Number.isFinite(seenMs) && Number.isFinite(boundMs) && boundMs > 0 && (
-                          <span>绑定于 {fmtRelative(boundMs)}</span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {isConfirming ? (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            className="h-7 px-2.5 text-xs"
-                            disabled={isBusy}
-                            onClick={() => setConfirmId(null)}
-                          >
-                            取消
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            className="h-7 px-2.5 text-xs"
-                            disabled={isBusy}
-                            onClick={() => void handleRemove(d.deviceId)}
-                          >
-                            {isBusy ? <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} /> : null}
-                            确认移除
-                          </Button>
-                        </>
-                      ) : (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-7 px-2.5 text-xs"
-                          disabled={removingId !== null}
-                          onClick={() => setConfirmId(d.deviceId)}
-                        >
-                          <Trash2 className="size-3.5" strokeWidth={1.75} />
-                          移除
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
-        </div>
-      )}
-    </Dialog>
   )
 }

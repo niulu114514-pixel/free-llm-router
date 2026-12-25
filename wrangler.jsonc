@@ -114,12 +114,12 @@
   //（见 src/panel/index.ts 的说明）。不用 Workers Static Assets：面板必须挂在 /panel/* 下
   // 并统一加安全头 —— Text import 更直接，部署时也不需要装前端依赖。
   "rules": [
-    { "type": "Text", "fallthrough": true, "globs": ["src/panel/**/*.js.txt", "src/panel/**/*.css.txt"] }
+    { "type": "Text", "fallthrough": true, "globs": ["src/panel/**/*.js.txt", "src/panel/**/*.css.txt", "src/panel/**/*.svg.txt"] }
   ],
 
   "vars": {
     // 上游域名（CN 域）。global 域留作后续扩展。
-    "UPSTREAM_CHAT_BASE": "https://copilot.tencent.com",
+    "UPSTREAM_CHAT_BASE": "https://www.workbuddy.cn",
     "UPSTREAM_BILLING_BASE": "https://www.codebuddy.cn",
     "UPSTREAM_WEB_BASE": "https://www.workbuddy.cn"
   }

@@ -73,22 +73,22 @@ test('🔴 国际服必须带齐 5 个会话头，且两两对应关系正确', 
   assert.match(h['X-Conversation-Message-ID'] ?? '', HEX32, '消息级 ID 必须是 32 位 hex')
 })
 
-test('🔴 国际服身份必须是桌面端 5.11.7 + CLI/2.176.0，且 UA 中段是**小写** workbuddy-ai、携带国际版 X-Client-* 三头', () => {
+test('🔴 国际服身份必须是桌面端 5.12.5 + CLI/2.181.0，且 UA 中段是**小写** workbuddy-ai、携带国际版 X-Client-* 三头', () => {
   const h = intl()
-  assert.equal(h['X-IDE-Version'], '5.11.7', 'X-IDE-Version 必须是 5.11.7')
+  assert.equal(h['X-IDE-Version'], '5.12.5', 'X-IDE-Version 必须是 5.12.5')
   assert.equal(h['X-IDE-Version'], INTL_DESKTOP_VERSION, '实现常量与断言口径必须一致')
   assert.equal(
     h['User-Agent'],
-    'WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0',
-    'UA 必须逐字对齐国际分发包 5.11.7（含小写 workbuddy-ai 与 CLI/2.176.0）',
+    'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0',
+    'UA 必须逐字对齐国际分发包 5.12.5（含小写 workbuddy-ai 与 CLI/2.181.0）',
   )
-  assert.ok(h['User-Agent']?.includes('workbuddy-ai/5.11.7'), '中段必须是小写 workbuddy-ai')
-  assert.ok(!h['User-Agent']?.includes('5.11.3'), '国际服不得混入国内包的 5.11.3')
+  assert.ok(h['User-Agent']?.includes('workbuddy-ai/5.12.5'), '中段必须是小写 workbuddy-ai')
+  assert.ok(!h['User-Agent']?.includes('5.13.1'), '国际服不得混入国内包的 5.13.1')
   // ⚠️ 旧的 `WorkBuddy AI`（带空格大写）已失效，任何残留都说明有人把旧值改回来了
   assert.ok(!h['User-Agent']?.includes('WorkBuddy AI'), '不得残留旧的大写中段')
   assert.equal(h['User-Agent'], INTL_DESKTOP_UA)
-  // 国际版 5.11.7 携带国际专属 X-Client-* 三头，且绝不泄漏国内 WorkBuddy/5.11.3
-  assert.equal(h['X-Client-Version'], '5.11.7')
+  // 国际版 5.12.5 携带国际专属 X-Client-* 三头，且绝不泄漏国内 WorkBuddy/5.13.1
+  assert.equal(h['X-Client-Version'], '5.12.5')
   assert.equal(h['X-Client-Platform'], 'windows')
   assert.equal(h['X-Client-Product'], 'workbuddy-ai')
 
@@ -140,22 +140,22 @@ test('⚠️ intlConversationHeaders 收到空串也照样产出 5 个头（宁�
   assert.match(h['X-Root-Request-ID'] ?? '', HEX32)
 })
 
-test('🔴 国内服（variant: buddy）不得被国际服口径污染', () => {
-  // ⚠️ 实测国内口径（`CodeBuddyIDE / 1.106.1` 那套）**仍然 200**，
-  // 加不加会话头族都能通。故国际服修复绝不能顺手改到国内分支。
+test('🔴 国内服（variant: buddy）升级为 WorkBuddy 5.13.1 桌面口径且绝不带 b3', () => {
   const h = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'buddy' })
 
-  // 一个 `X-Conversation-*` 都不能出现（国内分支走 referenceChatHeaders 的 11 头口径）
-  for (const name of Object.keys(h)) {
-    assert.ok(!name.startsWith('X-Conversation-'), `国内服不得出现会话头：${name}`)
-  }
-  assert.ok(!('X-Request-ID' in h), '国内服不得出现 X-Request-ID')
-  assert.equal(h['X-IDE-Version'], '1.106.1')
-  assert.equal(h['User-Agent'], 'CodeBuddyIDE/1.106.1')
-  assert.equal(h['X-Product-Code'], 'codebuddy')
-  assert.equal(h['X-Product'], 'CodeBuddy')
-  assert.equal(h['X-IDE-Name'], 'CodeBuddy')
-  assert.equal(h['X-Domain'], 'copilot.tencent.com')
+  assert.equal(h['X-IDE-Version'], '5.13.1')
+  assert.equal(h['User-Agent'], 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
+  assert.equal(h['X-Product'], 'SaaS')
+  assert.equal(h['X-IDE-Name'], 'WorkBuddy')
+  assert.equal(h['X-IDE-Type'], 'WorkBuddy')
+  assert.equal(h['X-Domain'], 'www.workbuddy.cn')
+  assert.equal(h['X-Private-Data'], 'false')
+  assert.equal(h['X-Client-Version'], '5.13.1')
+  assert.equal(h['X-Client-Product'], 'WorkBuddy')
+  assert.ok(!('X-Product-Code' in h), '桌面端 chat 不再发 X-Product-Code')
+  assert.ok(!('X-B3-TraceId' in h), '国内服绝不得出现 b3 头')
+  assert.ok('X-Conversation-ID' in h && 'X-Request-ID' in h, '国内服桌面端应带 5 个会话头')
+  assert.ok(h['baggage']?.includes('codebuddy.session_id='), '国内服桌面端应带 baggage')
 })
 
 test('⚠️ 会话 ID 派生：同账号同会话稳定，跨账号/跨会话不同', async () => {

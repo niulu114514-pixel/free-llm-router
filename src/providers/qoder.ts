@@ -1971,6 +1971,26 @@ async function balance(
       packages.push(pkg)
     }
   }
+  // 企业版账号（userType=enterprise）：userQuota / addOnQuota 可能都不下发，
+  // 额度只在 orgResourcePackage（cap 即 total；缺失时用 used+remaining 兜底）。
+  const orgRaw = record.orgResourcePackage
+  if (typeof orgRaw === 'object' && orgRaw !== null && !Array.isArray(orgRaw)) {
+    const org = orgRaw as Record<string, unknown>
+    const num = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) ? v : undefined
+    const cap = num(org.cap)
+    const orgRemainingRaw = num(org.remaining)
+    const orgUsed = num(org.used)
+    if (cap !== undefined || orgRemainingRaw !== undefined) {
+      const orgTotal = cap !== undefined && cap > 0 ? cap : Math.max(0, (orgUsed ?? 0) + (orgRemainingRaw ?? 0))
+      const orgRemaining = orgRemainingRaw !== undefined
+        ? Math.max(0, orgRemainingRaw)
+        : Math.max(0, orgTotal - (orgUsed ?? 0))
+      if (orgTotal > 0 || orgRemaining > 0) {
+        packages.push({ name: '企业资源包', amount: orgRemaining, expiry: 0 })
+      }
+    }
+  }
   // ⚠️ 一个包都没解析出来 → **抛错**（「响应形状与预期不符」），而不是返回 0
   // —— 后者会让用户以为额度被清空了。
   if (packages.length === 0) {
@@ -2319,14 +2339,19 @@ async function checkin(
     // 「没有可领项」**无法区分**，如实报错说明缺什么，绝不谎报已领。
     if (product.checkinRequiresMachine && !hasMachine) {
       const envCode = qoderRuntimeInfoEnv(product.id)
-      throw new ProviderError({
-        provider: product.id,
-        message: 'Qoder 国际版自动签到需要真实设备身份头 `Cosy-MachineToken` + `Cosy-MachineType`（必须成对，派生/伪造值无效）。'
+      // 国际版面板设备码登录无法产出真实 UMID 机器身份（runtime-info 是桌面端本机组件）。
+      // 把这类「确定性的配置缺失」标为 requiresManual（而不是抛错），让 cron 记
+      // lastManualCheckinDay 并跳过当日重复探测（避免 6 次/日刷失败日志），面板如实提示。
+      return {
+        alreadyDone: false,
+        gained: 0,
+        requiresManual: true,
+        detail: 'Qoder 国际版自动签到需要真实设备身份头 `Cosy-MachineToken` + `Cosy-MachineType`（必须成对，派生/伪造值无效）。'
           + '请在导入凭据时把这两个值一并放进 `machineToken` / `machineType`（可选 `machineCode` / `machineHostname`）字段'
           + `（取自官方客户端 / qodercli：执行 \`runtime-info ${envCode} --account-stdin\` 并传入 \`{"account":"${credential.uid}"}\`，`
           + '注意国际版环境码必须是 `3` 而非裸跑默认的国内 `0`；或取桌面端 `machine_token.json` 的 `token` / `type`）。'
           + `缺这两个头时服务端不下发可领项（${listed}）`,
-      })
+      }
     }
     // ⚠️ 不返回 `alreadyDone:true`：调用方会据此记「今日已签到」，
     // 而这里服务端确实没有给可领项 —— 如实报错，下一轮 cron 再试。

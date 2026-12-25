@@ -136,14 +136,25 @@ export function resolveIntlAdaptiveModel(model: string): string {
   const intlCatalog = catalogModelIdsByProvider.get('workbuddy')
   if (intlCatalog === undefined || intlCatalog.size === 0) return model
 
+  // 若原请求模型在国际服已确认为 x0.00 免费模型，仅在目标对偶变体同为免费时才允许映射（防静默扣费）
+  const intlFree = confirmedFreeModelsByProvider.get('workbuddy')
+  const isFreeSwapAllowed = (fromId: string, toId: string): boolean => {
+    if (intlFree === undefined || !intlFree.has(fromId)) return true
+    return intlFree.has(toId)
+  }
+
   if (lower === INTL_ADAPTIVE_FLASH_BASE) {
     if (intlCatalog.has(INTL_ADAPTIVE_FLASH_BASE)) return model
-    if (intlCatalog.has(INTL_ADAPTIVE_FLASH_SG)) return `${prefix}${INTL_ADAPTIVE_FLASH_SG}`
+    if (intlCatalog.has(INTL_ADAPTIVE_FLASH_SG) && isFreeSwapAllowed(INTL_ADAPTIVE_FLASH_BASE, INTL_ADAPTIVE_FLASH_SG)) {
+      return `${prefix}${INTL_ADAPTIVE_FLASH_SG}`
+    }
     return model
   }
 
   if (intlCatalog.has(INTL_ADAPTIVE_FLASH_SG)) return model
-  if (intlCatalog.has(INTL_ADAPTIVE_FLASH_BASE)) return `${prefix}${INTL_ADAPTIVE_FLASH_BASE}`
+  if (intlCatalog.has(INTL_ADAPTIVE_FLASH_BASE) && isFreeSwapAllowed(INTL_ADAPTIVE_FLASH_SG, INTL_ADAPTIVE_FLASH_BASE)) {
+    return `${prefix}${INTL_ADAPTIVE_FLASH_BASE}`
+  }
   return model
 }
 
@@ -185,13 +196,13 @@ interface VariantConfig {
 /**
  * 国内版（腾讯 CodeBuddy / WorkBuddy 中国区）。
  *
- * 端点来自参考项目 `src/product.ts:269-274`（`id: 'buddy'`，
- * `endpoint: 'https://copilot.tencent.com'`）。
+ * 2026-12 升级至官方 WorkBuddy 桌面端主入口 `https://www.workbuddy.cn`
+ * （`copilot.tencent.com` 为旧备用入口，不再用于主对话与登录）。
  */
 export const BUDDY_CN: VariantConfig = {
   id: 'buddy',
   name: 'Buddy（国内版）',
-  chatBase: 'https://copilot.tencent.com',
+  chatBase: 'https://www.workbuddy.cn',
   billingBase: 'https://www.codebuddy.cn',
   webBase: 'https://www.workbuddy.cn',
   checkin: true,
@@ -343,6 +354,49 @@ export function toProviderModels(models: OpenAiModel[]): ProviderModel[] {
   }))
 }
 
+/** 按账号并发去重（singleflight）与 15s 刚轮换旧令牌短路复用（防腾讯 OAuth2 Rotation 吊销 12153）。 */
+const BUDDY_RECENT_REFRESH_TTL_MS = 15_000
+const BUDDY_MAX_RECENT_REFRESH_CACHE = 128
+
+interface BuddyRecentRefreshEntry {
+  prevAccessToken: string
+  prevRefreshToken: string
+  fresh: ProviderCredential
+  at: number
+}
+
+const buddyRefreshInFlight = new Map<string, Promise<ProviderCredential>>()
+const buddyRecentRefreshCache = new Map<string, BuddyRecentRefreshEntry>()
+
+/** 测试辅助：清空 buddy/workbuddy 刷新并发去重表与短期缓存。 */
+export function resetBuddyRefreshStateForTest(): void {
+  buddyRefreshInFlight.clear()
+  buddyRecentRefreshCache.clear()
+}
+
+function raceBuddyRefreshWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error('刷新已取消'))
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason ?? new Error('刷新已取消'))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      },
+    )
+  })
+}
+
 /** 构造一个变体的 Provider（绑定该变体的域名）。 */
 export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
   /** 国内版允许被 env 覆盖（本地调试指向 mock）；国际版恒用官方域名。 */
@@ -407,7 +461,7 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
   /** 「发出请求 → 收到响应头」的预算。超时即中止并交给网关换号（见 `chat()` 的说明）。 */
 const FIRST_FRAME_TIMEOUT_MS = 120_000
 
-async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
+  async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
     // 复用网关的请求体准备逻辑（4 处必改 + 工具配对清理）
     let body: string
     try {
@@ -441,6 +495,10 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
         message: error instanceof Error ? error.message : String(error),
       })
     }
+
+    // 与 listModels() (/v3/config) 同源派生设备 ID，消除同号双设备指纹分裂
+    const machineId = await deriveDeviceId(credential.uid, 'machine')
+    const sessionId = await deriveDeviceId(credential.uid, 'session')
 
     /**
      * 🔴 **首帧超时**（2026-10-21 审查补，M3 指出：buddy.chat 此前**完全没有**超时）。
@@ -485,6 +543,9 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
         uid: credential.uid,
         accessToken: credential.accessToken,
         variant: config.id,
+        machineId,
+        sessionId,
+        ...(request.sessionTrace === undefined ? {} : { sessionTrace: request.sessionTrace }),
         ...(request.conversation === undefined
           ? {}
           : {
@@ -565,25 +626,83 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
    * - 国际版 → `www.workbuddy.ai`
    *（见 upstream/auth.ts 的 `origin` 判定，按 `realm` 选）。
    */
-  async function refresh(credential: ProviderCredential): Promise<ProviderCredential> {
-    const realm = credential.extras['realm'] ?? 'cn'
-    const r = await refreshCredential({
-      chatBase: bases.chat,
-      realm,
-      refreshToken: credential.refreshToken,
-      accessToken: credential.accessToken,
-      uid: credential.uid,
-      enterpriseId: credential.extras['enterpriseId'] ?? '',
-    })
-    return {
-      ...credential,
-      accessToken: r.accessToken,
-      // ⚠️ 上游可能不返回新 refreshToken —— 此时**保留旧的**，
-      // 否则下一次续期会因为 refreshToken 为空而彻底失败。
-      refreshToken: r.refreshToken === '' ? credential.refreshToken : r.refreshToken,
-      expiresAt: r.expiresAt,
-      extras: { ...credential.extras, domain: r.domain },
+  async function refresh(credential: ProviderCredential, signal?: AbortSignal): Promise<ProviderCredential> {
+    // 变体权威域优先，避免 buddy 错发 global Origin 或 workbuddy 空 realm 错发 cn Origin
+    const realm: 'cn' | 'global' =
+      config.id === WORKBUDDY_INTL.id ? 'global' : 'cn'
+    const normalizedUid = credential.uid.replace(/^workbuddy:/, '')
+    const refreshKey = `${config.id}:${normalizedUid}`
+    const cacheKey = `${config.id}:${normalizedUid}`
+    const now = Date.now()
+
+    for (const [k, entry] of buddyRecentRefreshCache) {
+      if (now - entry.at > BUDDY_RECENT_REFRESH_TTL_MS) {
+        buddyRecentRefreshCache.delete(k)
+      }
     }
+
+    const recent = buddyRecentRefreshCache.get(cacheKey)
+    if (
+      recent !== undefined &&
+      now - recent.at <= BUDDY_RECENT_REFRESH_TTL_MS &&
+      ((credential.accessToken !== '' && credential.accessToken === recent.prevAccessToken) ||
+        (credential.refreshToken !== '' && credential.refreshToken === recent.prevRefreshToken)) &&
+      recent.fresh.accessToken !== credential.accessToken
+    ) {
+      return recent.fresh
+    }
+
+    // 仅当 in-flight 针对的是同一份旧 refreshToken 时才合并；若用户刚重导了新凭据，则独立刷新避免覆盖新号
+    const flightKey = credential.refreshToken !== '' ? `${refreshKey}:${credential.refreshToken}` : refreshKey
+    let shared = buddyRefreshInFlight.get(flightKey)
+    if (shared === undefined) {
+      const prevAccessToken = credential.accessToken
+      const prevRefreshToken = credential.refreshToken
+      shared = refreshCredential({
+        chatBase: bases.chat,
+        realm,
+        refreshToken: credential.refreshToken,
+        accessToken: credential.accessToken,
+        uid: normalizedUid,
+        enterpriseId: credential.extras['enterpriseId'] ?? '',
+      })
+        .then((r) => {
+          const prevDomain = credential.extras['domain'] ?? ''
+          const fresh: ProviderCredential = {
+            ...credential,
+            accessToken: r.accessToken,
+            // ⚠️ 上游可能不返回新 refreshToken —— 此时保留旧的，避免下次续期因空串失败。
+            refreshToken: r.refreshToken === '' ? credential.refreshToken : r.refreshToken,
+            expiresAt: r.expiresAt,
+            // ⚠️ 续期响应缺 domain 时保留原有 domain，绝不把 www.workbuddy.ai 清空（防误迁移成国内版）。
+            extras: {
+              ...credential.extras,
+              realm,
+              domain: r.domain !== '' ? r.domain : prevDomain,
+            },
+          }
+          buddyRecentRefreshCache.delete(cacheKey)
+          if (buddyRecentRefreshCache.size >= BUDDY_MAX_RECENT_REFRESH_CACHE) {
+            const oldestKey = buddyRecentRefreshCache.keys().next().value
+            if (oldestKey !== undefined) buddyRecentRefreshCache.delete(oldestKey)
+          }
+          buddyRecentRefreshCache.set(cacheKey, {
+            prevAccessToken,
+            prevRefreshToken,
+            fresh,
+            at: Date.now(),
+          })
+          buddyRefreshInFlight.delete(flightKey)
+          return fresh
+        })
+        .catch((err) => {
+          buddyRefreshInFlight.delete(flightKey)
+          throw err
+        })
+      buddyRefreshInFlight.set(flightKey, shared)
+    }
+
+    return await raceBuddyRefreshWithSignal(shared, signal)
   }
 
   const provider: Provider = {

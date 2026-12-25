@@ -22,6 +22,7 @@ import { DEFAULT_PROVIDER, findProvider } from '../providers/index.js'
 import { bindBuddy, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
 import type { Provider, ProviderCredential } from '../providers/types.js'
 import { modelAllowed, type ApiKeyRecord } from '../store/apikeys.js'
+import { isRefreshRevokedError } from '../upstream/auth.js'
 import { classify, UpstreamError } from '../upstream/client.js'
 import {
   bytesToBase64,
@@ -96,6 +97,7 @@ export function isAllowedMediaProxyUrl(rawUrl: string): boolean {
   try {
     const u = new URL(rawUrl)
     if (u.protocol !== 'https:') return false
+    if (u.username !== '' || u.password !== '') return false
     const host = u.hostname.toLowerCase()
     if (host === '') return false
     return ALLOWED_MEDIA_PROXY_SUFFIXES.some((suffix) => host.endsWith(suffix))
@@ -375,7 +377,7 @@ function creditTier(account: AccountState): number {
 }
 
 function isHealthyCandidate(account: AccountState, now: number): boolean {
-  if (account.disabled) return false
+  if (account.disabled || account.needsRelogin === true) return false
   const raw = account as unknown as Record<string, unknown>
   const deadlines = [
     account.until,
@@ -595,7 +597,7 @@ function applyAccountPenaltyIfNeeded(
 
   let kind: 'soft' | 'hard' | 'breaker' | 'session_dead' | 'restricted' | 'model' | undefined
   let reason = redactThreeDSecrets(error instanceof Error ? error.message : String(error)).slice(0, 160)
-  let cause: 'rate_limited' | undefined
+  let modelCause: 'busy' | undefined
 
   if (error instanceof UpstreamError) {
     switch (error.kind) {
@@ -612,7 +614,7 @@ function applyAccountPenaltyIfNeeded(
         //    传了具体媒体模型时只做模型级局部冷却，绝不把整个健康聊天账号挂上 soft 冷却误伤对话选号。
         if (model) {
           kind = 'model'
-          cause = 'rate_limited'
+          modelCause = 'busy'
         } else {
           kind = 'soft'
         }
@@ -631,7 +633,7 @@ function applyAccountPenaltyIfNeeded(
         else if (error.httpStatus === 429) {
           if (model) {
             kind = 'model'
-            cause = 'rate_limited'
+            modelCause = 'busy'
           } else {
             kind = 'soft'
           }
@@ -647,7 +649,7 @@ function applyAccountPenaltyIfNeeded(
     else if (c.kind === 'rate_limited') {
       if (model) {
         kind = 'model'
-        cause = 'rate_limited'
+        modelCause = 'busy'
       } else {
         kind = 'soft'
       }
@@ -661,7 +663,7 @@ function applyAccountPenaltyIfNeeded(
       kind,
       now,
       reason,
-      ...(kind === 'model' && model ? { model, cause } : {}),
+      ...(kind === 'model' && model ? { model, ...(modelCause !== undefined ? { modelCause } : {}) } : {}),
     })
     .catch((e: unknown) => {
       console.warn('[media-router] applyFailure 写入失败：', e instanceof Error ? e.message : String(e))
@@ -821,7 +823,11 @@ export async function executeMediaWithFailover<T>(
         if (isAuthFailure(firstError)) {
           try {
             const refreshed = await doRefresh(target.providerId, cred, env)
-            if (refreshed !== undefined && refreshed.accessToken !== '' && refreshed.accessToken !== cred.accessToken) {
+            if (
+              refreshed !== undefined &&
+              refreshed.accessToken !== '' &&
+              (refreshed.accessToken !== cred.accessToken || refreshed.refreshToken !== cred.refreshToken)
+            ) {
               if (typeof pool.putCredential === 'function') {
                 await pool.putCredential(candidate.uid, refreshed, Date.now())
               }
@@ -839,6 +845,10 @@ export async function executeMediaWithFailover<T>(
               return { value: retryValue, account: activeAccount, attempts: totalAttempts }
             }
           } catch (refreshOrRetryErr) {
+            if (isRefreshRevokedError(refreshOrRetryErr) && typeof pool.markNeedsRelogin === 'function') {
+              const reason = refreshOrRetryErr instanceof Error ? refreshOrRetryErr.message : String(refreshOrRetryErr)
+              await pool.markNeedsRelogin(candidate.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+            }
             finalError = refreshOrRetryErr
           }
         }
@@ -960,7 +970,7 @@ async function resolveDefaultMediaRealm(env: Env): Promise<string> {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
     const accounts = await pool.listAccounts('global', Date.now())
     const hasIntl = accounts.some(
-      (a) => !a.disabled && (a.provider ?? DEFAULT_PROVIDER) === WORKBUDDY_INTL.id,
+      (a) => !a.disabled && a.needsRelogin !== true && (a.provider ?? DEFAULT_PROVIDER) === WORKBUDDY_INTL.id,
     )
     return hasIntl ? 'global' : 'cn'
   } catch {
@@ -1072,8 +1082,21 @@ async function callSingleOwnerWithRefresh<T>(
     return { value, account }
   } catch (error) {
     if (isAuthFailure(error)) {
-      const refreshed = await refreshImpl(owner.providerId, cred, env).catch(() => undefined)
-      if (refreshed !== undefined && refreshed.accessToken !== '' && refreshed.accessToken !== cred.accessToken) {
+      let refreshed: ProviderCredential | undefined
+      try {
+        refreshed = await refreshImpl(owner.providerId, cred, env)
+      } catch (refreshErr) {
+        if (isRefreshRevokedError(refreshErr) && typeof pool.markNeedsRelogin === 'function') {
+          const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+          await pool.markNeedsRelogin(owner.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+        }
+        refreshed = undefined
+      }
+      if (
+        refreshed !== undefined &&
+        refreshed.accessToken !== '' &&
+        (refreshed.accessToken !== cred.accessToken || refreshed.refreshToken !== cred.refreshToken)
+      ) {
         if (typeof pool.putCredential === 'function') {
           await pool.putCredential(owner.uid, refreshed, Date.now())
         }
@@ -1104,7 +1127,7 @@ async function probeAndAdoptTask<T>(
     const accounts = await pool.listAccounts(target.realm, Date.now())
     for (const acc of accounts) {
       if (probed >= MAX_PROBE_ACCOUNTS) break
-      if (acc.disabled) continue
+      if (acc.disabled || acc.needsRelogin === true) continue
       if ((acc.provider ?? DEFAULT_PROVIDER) !== target.providerId) continue
 
       const rawCred = await pool.getCredential(acc.uid)
@@ -1136,7 +1159,11 @@ async function probeAndAdoptTask<T>(
         if (isAuthFailure(firstErr)) {
           try {
             const refreshed = await refreshImpl(target.providerId, cred, env)
-            if (refreshed !== undefined && refreshed.accessToken !== '' && refreshed.accessToken !== cred.accessToken) {
+            if (
+              refreshed !== undefined &&
+              refreshed.accessToken !== '' &&
+              (refreshed.accessToken !== cred.accessToken || refreshed.refreshToken !== cred.refreshToken)
+            ) {
               if (typeof pool.putCredential === 'function') {
                 await pool.putCredential(acc.uid, refreshed, Date.now())
               }
@@ -1153,6 +1180,10 @@ async function probeAndAdoptTask<T>(
               return { value: retryVal, account: selected }
             }
           } catch (retryErr) {
+            if (isRefreshRevokedError(retryErr) && typeof pool.markNeedsRelogin === 'function') {
+              const reason = retryErr instanceof Error ? retryErr.message : String(retryErr)
+              await pool.markNeedsRelogin(acc.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+            }
             err = retryErr
           }
         }

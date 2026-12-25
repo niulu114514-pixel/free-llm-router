@@ -98,7 +98,7 @@ test('v2.1.3：TTS 限流（rate_limited）仅触发 hunyuan-tts-2.5 局部模�
   assert.equal(penalties[0]?.uid, 'u1')
   assert.equal(penalties[0]?.kind, 'model', '语音限流必须走模型局部冷却，绝不能写入整号 soft 冷却')
   assert.equal(penalties[0]?.model, 'hunyuan-tts-2.5')
-  assert.equal(penalties[0]?.cause, 'rate_limited')
+  assert.equal(penalties[0]?.modelCause, 'busy')
 })
 
 test('v2.1.3：Buddy 断签补登接口请求体同时携带 target_date 与 date，避免 invalid target_date format', async () => {

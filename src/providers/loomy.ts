@@ -157,14 +157,55 @@ export function loomyBusinessHeaders(token: string): Record<string, string> {
  * 但官方客户端在 session 模式下也是两个都发（`src/loomy.ts:217-231`），
  * 保持一致可避免上游将来改判据。
  * ⚠️ `Bearer ` 前缀**必需**：实测无前缀同样回 `100002 缺少 token`。
+ *
+ * ⚠️ 追踪头对齐官方客户端（`2404723600/dsh-router-loomy/docs/loomy-upstream.md`、
+ * `xingluoyuankong/loomy2api/docs/PROTOCOL.md`）：`traceparent` 缺失会导致
+ * 上游连接挂死到超时，`loomy-version` 只校验存在性，`chatid`/`msgid`/
+ * `invokeorigin` 用于服务端积分入账与链路关联。
  */
 export function loomyChatHeaders(token: string): Record<string, string> {
+  const traceId = crypto.randomUUID().replace(/-/g, '')
+  const spanId = crypto.randomUUID().replace(/-/g, '').slice(0, 16)
   return {
     Accept: 'text/event-stream',
     'Content-Type': 'application/json',
     Authorization: `Bearer ${token}`,
     token,
+    traceparent: `00-${traceId}-${spanId}-01`,
+    'loomy-version': LOOMY_CLIENT_VERSION,
+    chatid: `chat-${crypto.randomUUID()}`,
+    msgid: `msg-${crypto.randomUUID()}`,
+    invokeorigin: 'user',
   }
+}
+
+/** 官方客户端版本标识（追踪头 `loomy-version`，服务端只校验存在性）。 */
+export const LOOMY_CLIENT_VERSION = '0.9.39'
+
+/**
+ * 上游「模型服务当前繁忙」429 的就地短退避序列（毫秒）。
+ *
+ * 参考 `2404723600/dsh-router-loomy/docs/loomy-upstream.md`：
+ * 讯飞侧推理集群瞬时繁忙（`provider_name=iflytek-spark-loomy-2`）恢复窗口 8 秒到约 2 分钟，
+ * 与请求频率无稳定对应关系。provider 内先 2s / 4s 退避重试 2 次（受 AbortSignal 约束），
+ * 用尽后交由网关只写短冷却，而不是把账号长期拉黑。
+ */
+export const LOOMY_BUSY_RETRY_DELAYS_MS = [2_000, 4_000] as const
+
+/** 重试用尽后回传给网关的短冷却（毫秒）：5 秒后即可再次尝试。 */
+export const LOOMY_BUSY_COOLDOWN_MS = 5_000
+
+/** 单测可覆盖的退避延时（默认 2s / 4s；单测注入短延时避免真等 6 秒）。 */
+let loomyBusyRetryDelaysMs: readonly number[] = LOOMY_BUSY_RETRY_DELAYS_MS
+
+/** 单测辅助：注入短退避序列。 */
+export function setLoomyBusyRetryDelaysForTest(delays: readonly number[]): void {
+  loomyBusyRetryDelaysMs = delays.map((ms) => (Number.isFinite(ms) ? Math.max(0, Math.trunc(ms)) : 0))
+}
+
+/** 单测辅助：恢复默认 2s / 4s 退避序列。 */
+export function resetLoomyBusyRetryDelaysForTest(): void {
+  loomyBusyRetryDelaysMs = LOOMY_BUSY_RETRY_DELAYS_MS
 }
 
 // ── 讯飞账号（CAccount）HMAC-SHA1 签名 ──────────────────────────────
@@ -661,16 +702,21 @@ export function loomyDisplayName(rawName: string): string {
 export const LOOMY_RETIRED_MODEL_IDS: ReadonlySet<string> = new Set([
   'qwen-image-3.0-pro',
   'mimo-v2.5',
+  // 上游已于 2026-12-18 下线 1017（请求会被静默降级至 spark-x2.6），继任 wire id 为 deepseek-v4.1-flash-1214
+  'deepseek-v4.1-flash-1017',
 ])
 
 /**
  * Loomy 上游推理 wire id 对齐表（小写键 → 上游真实 wire id）。
  *
- * 将无日期后缀的 `DeepSeek-V4.1-Flash` / `deepseek-v4.1-flash` 对齐至实测在役的 `deepseek-v4.1-flash-1017`。
+ * 将无日期后缀的 `DeepSeek-V4.1-Flash` / `deepseek-v4.1-flash` 对齐至在役的 `deepseek-v4.1-flash-1214`。
  */
 export const LOOMY_WIRE_MODEL_ALIASES: Readonly<Record<string, string>> = {
-  'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1017',
-  'deepseek-v4-1-flash': 'deepseek-v4.1-flash-1017',
+  'deepseek-v4.1-flash': 'deepseek-v4.1-flash-1214',
+  'deepseek-v4-1-flash': 'deepseek-v4.1-flash-1214',
+  'deepseek-v4.1-flash-1017': 'deepseek-v4.1-flash-1214',
+  'deepseek-v4.1-flash-1214': 'deepseek-v4.1-flash-1214',
+  'deepseek-v4-1-flash-1214': 'deepseek-v4.1-flash-1214',
 }
 
 /** 将请求模型名归一化为 Loomy 上游实际接受的 wire id。 */
@@ -755,6 +801,13 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
     if (LOOMY_RETIRED_MODEL_IDS.has(id.toLowerCase())) continue
     const rawName = typeof entry.name === 'string' && entry.name.length > 0 ? entry.name : id
     const contextWindow = Number(entry.context_length)
+    const maxOutputRaw = Number(entry.max_output_tokens)
+    const reasoningEfforts = Array.isArray(entry.reasoning_efforts)
+      ? entry.reasoning_efforts.filter((v): v is string => typeof v === 'string' && v.trim() !== '').map((v) => v.trim())
+      : []
+    const defaultEffort = typeof entry.default_reasoning_effort === 'string' && entry.default_reasoning_effort.trim() !== ''
+      ? entry.default_reasoning_effort.trim()
+      : undefined
     const { rate } = splitLoomyRate(rawName)
     const parsedFactor = rate.length > 0 ? Number(rate.replace(/^[x×]/i, '')) : Number.NaN
     const priceFactor = Number.isFinite(parsedFactor) && parsedFactor >= 0 ? parsedFactor : undefined
@@ -762,13 +815,13 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
       id,
       name: loomyDisplayName(rawName),
       contextWindow: Number.isFinite(contextWindow) && contextWindow > 0 ? contextWindow : 0,
-      // Loomy 的目录里没有「单次输出上限」字段 ⇒ 如实给 0（未知），
-      // 编造数值会让客户端算出错误的预算。
-      maxOutput: 0,
+      maxOutput: Number.isFinite(maxOutputRaw) && maxOutputRaw > 0 ? maxOutputRaw : 0,
       supportsImage: readInputModalities(entry).includes('image'),
       // 仅当上游显式标 x0 时视为免费，其余保留真实倍率（如 x0.8 是低倍率而非免费）。
       isFree: priceFactor === 0,
       ...(priceFactor !== undefined ? { priceFactor } : {}),
+      ...(reasoningEfforts.length > 0 ? { reasoningEfforts } : {}),
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
     })
   }
   return models
@@ -785,6 +838,17 @@ export function parseLoomyModels(payload: unknown): ProviderModel[] {
  */
 async function listModels(credential: ProviderCredential, signal: AbortSignal): Promise<ProviderModel[]> {
   const payload = await loomyBusinessRaw(credential, '/models', { method: 'GET' }, signal)
+  // 先校验信封层错误（防止 100002 登录失效被 parseLoomyModels 解析成 [] 后误报「目录为空」）
+  const envCheck = parseLoomyEnvelope<unknown>(payload)
+  if (typeof payload === 'object' && payload !== null && !Array.isArray(payload) && typeof (payload as Record<string, unknown>).code === 'string' && !envCheck.ok) {
+    const isAuth = envCheck.code === LOOMY_AUTH_ERROR_CODE
+    throw new ProviderError({
+      provider: 'loomy',
+      httpStatus: isAuth ? 401 : 502,
+      message: `Loomy 模型目录拉取失败（code=${envCheck.code}）：${envCheck.message || '未知业务错误'}`,
+      retryable: false,
+    })
+  }
   const models = parseLoomyModels(payload)
   if (models.length === 0) {
     // ⚠️ 空目录必须显式失败，不能返回空数组「冒充成功」——
@@ -818,8 +882,28 @@ async function listModels(credential: ProviderCredential, signal: AbortSignal): 
 export function prepareLoomyBody(body: Record<string, unknown>, model: string): string {
   const wireModel = resolveLoomyWireModel(model)
   const out: Record<string, unknown> = { ...body, model: wireModel, stream: true }
+  // 兼容 /v1/responses 输出的 max_completion_tokens → max_tokens
+  if (out.max_tokens === undefined && typeof out.max_completion_tokens === 'number' && Number.isFinite(out.max_completion_tokens)) {
+    out.max_tokens = out.max_completion_tokens
+    delete out.max_completion_tokens
+  }
+  if (out.stream_options === undefined) {
+    out.stream_options = { include_usage: true }
+  }
   if (Array.isArray(out.messages)) {
-    out.messages = cleanupToolPairing(out.messages)
+    let msgs = cleanupToolPairing(out.messages)
+    // DeepSeek 多轮思考一致性：历史 assistant 缺 reasoning_content 时补空串，避免上游报错
+    if (/deepseek/i.test(wireModel)) {
+      msgs = msgs.map((raw) => {
+        if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return raw
+        const m = raw as Record<string, unknown>
+        if (m.role === 'assistant' && m.reasoning_content === undefined) {
+          return { ...m, reasoning_content: '' }
+        }
+        return m
+      })
+    }
+    out.messages = msgs
   }
   return JSON.stringify(out)
 }
@@ -870,13 +954,128 @@ function cleanupToolPairing(messages: unknown[]): unknown[] {
       })
       if (kept.length !== msg.tool_calls.length) {
         changed = true
-        if (kept.length === 0) delete msg.tool_calls
-        else msg.tool_calls = kept
+        const copy = { ...msg }
+        if (kept.length === 0) delete copy.tool_calls
+        else copy.tool_calls = kept
+        out.push(copy)
+        continue
       }
     }
     out.push(msg)
   }
   return changed ? out : messages
+}
+
+/** 仅接受非空字符串；对象 / 数字 / null 一律当没拿到（绝不抛错）。 */
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+/** 解码正则捕获的 JSON 字符串片段；失败时原样返回，绝不抛错。 */
+function decodeJsonString(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined
+  try {
+    return readNonEmptyString(JSON.parse(`"${raw}"`) as unknown)
+  } catch {
+    return readNonEmptyString(raw)
+  }
+}
+
+/** 从 `error` 对象里读 `metadata.provider_name`（缺失或非字符串一律当没拿到）。 */
+function readProviderName(errorRecord: Record<string, unknown>): string | undefined {
+  const metadata = errorRecord.metadata
+  if (metadata !== null && typeof metadata === 'object' && !Array.isArray(metadata)) {
+    const name = readNonEmptyString((metadata as Record<string, unknown>).provider_name)
+    if (name !== undefined) return name
+  }
+  // 少数形态把 provider_name 放在 error 顶层；同样只认字符串
+  return readNonEmptyString(errorRecord.provider_name)
+}
+
+/**
+ * 逐层容错解析 429 / 繁忙错误体里的 `error.message` 与 `error.metadata.provider_name`。
+ *
+ * 上游错误体可能变化：`error` 可能是字符串、对象或缺失，`metadata` 可能缺失，
+ * `provider_name` 可能是字符串或嵌套对象。**非字符串一律当没拿到，绝不抛错**。
+ */
+export function parseLoomyBusyErrorBody(bodyText: string): { message?: string; providerName?: string } {
+  const text = typeof bodyText === 'string' ? bodyText : ''
+  let parsed: unknown
+  let jsonOk = false
+  try {
+    parsed = JSON.parse(text)
+    jsonOk = true
+  } catch {
+    parsed = undefined
+  }
+
+  let message: string | undefined
+  let providerName: string | undefined
+
+  if (jsonOk && parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const record = parsed as Record<string, unknown>
+    const error = record.error
+    if (typeof error === 'string') {
+      message = readNonEmptyString(error)
+    } else if (error !== null && typeof error === 'object' && !Array.isArray(error)) {
+      const errorRecord = error as Record<string, unknown>
+      message = readNonEmptyString(errorRecord.message) ?? readNonEmptyString(errorRecord.msg)
+      providerName = readProviderName(errorRecord)
+    }
+    if (message === undefined) message = readNonEmptyString(record.message) ?? readNonEmptyString(record.msg)
+    if (providerName === undefined) providerName = readNonEmptyString(record.provider_name)
+  } else if (!jsonOk) {
+    // 非 JSON 文本：保守地用正则抽取，失败返回 undefined（绝不抛错）
+    const msgMatch = /"message"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text)
+    const pnMatch = /"provider_name"\s*:\s*"((?:\\.|[^"\\])*)"/.exec(text)
+    message = decodeJsonString(msgMatch?.[1])
+    providerName = decodeJsonString(pnMatch?.[1])
+  }
+
+  return {
+    ...(message !== undefined ? { message } : {}),
+    ...(providerName !== undefined ? { providerName } : {}),
+  }
+}
+
+/**
+ * 把 epoch 毫秒格式化成 `YYYY-MM-DD HH:MM:SS UTC+8`。
+ *
+ * ⚠️ 必须用算术（`+8h` 后取 UTC 字段）：Worker / Node 时区不固定，
+ * 直接用 `getFullYear()` 会随运行环境漂移。
+ */
+export function formatLoomyResetAtUtc8(epochMs: number): string {
+  const shifted = new Date(epochMs + 8 * 60 * 60 * 1000)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())} `
+    + `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())} UTC+8`
+}
+
+/**
+ * 构造「上游模型服务当前繁忙」的可读错误文案。
+ *
+ * 文案刻意包含：
+ * 1. 上游原始 `error.message` 与 `provider_name`（若拿到）；
+ * 2. 「属上游集群繁忙，非本账号额度问题」——避免被误判为账号额度耗尽；
+ * 3. `将在 … UTC+8 重置` 的短冷却墙钟 —— 网关 `parseResetAt()` 会解析它并作为 `resetAt`
+ *    （用尽重试后 = now + 5s），只写模型级短冷却，不走长冷却/账号级惩罚。
+ */
+export function describeLoomyBusyError(
+  bodyText: string,
+  retriesDone: number,
+  nowMs = Date.now(),
+  statusLabel = 'HTTP 429 上游模型服务当前繁忙',
+): string {
+  const detail = parseLoomyBusyErrorBody(bodyText)
+  const upstreamMessage = detail.message ?? '模型服务当前繁忙，请稍候'
+  const provider = detail.providerName === undefined ? '' : `，provider_name=${detail.providerName}`
+  const retryNote = retriesDone > 0 ? `；已就地重试 ${retriesDone} 次仍繁忙` : ''
+  const resetHint = formatLoomyResetAtUtc8(nowMs + LOOMY_BUSY_COOLDOWN_MS)
+  const cooldownSec = Math.max(1, Math.round(LOOMY_BUSY_COOLDOWN_MS / 1000))
+  return `Loomy 对话失败（${statusLabel}${retryNote}${provider}）：${upstreamMessage}；`
+    + `属上游集群繁忙，非本账号额度问题；将在 ${resetHint} 重置（约 ${cooldownSec} 秒后自动恢复）`
 }
 
 /**
@@ -894,11 +1093,15 @@ function readLoomyErrorBody(text: string): string | undefined {
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
   const record = parsed as Record<string, unknown>
 
-  // OpenAI 风格错误体
+  // OpenAI 风格错误体：`error` 可能是字符串，也可能是对象
   const error = record.error
+  if (typeof error === 'string') {
+    const message = readNonEmptyString(error)
+    if (message !== undefined) return message
+  }
   if (error !== null && typeof error === 'object') {
-    const message = (error as Record<string, unknown>).message
-    if (typeof message === 'string' && message.length > 0) return message
+    const message = readNonEmptyString((error as Record<string, unknown>).message)
+    if (message !== undefined) return message
   }
   // Loomy 业务信封
   const code = record.code
@@ -927,56 +1130,127 @@ function readLoomyErrorBody(text: string): string | undefined {
  * 那会把整条流缓冲进内存（Free 计划只有 10ms CPU，且会让客户端干等）。
  * content-type 缺失或未知时**原样返回**，把判断交给网关。
  */
+function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
   const body = prepareLoomyBody(request.body, request.model)
-
-  let response: Response
-  try {
-    response = await fetch(`${LOOMY_API_BASE}/chat/completions`, {
-      method: 'POST',
-      headers: loomyChatHeaders(credential.accessToken),
-      body,
-      signal: request.signal,
-    })
-  } catch (error) {
-    throw new ProviderError({
+  // 每次调用快照退避序列（单测可注入短延时；默认 2s / 4s，最多 2 次重试）
+  const retryDelays = [...loomyBusyRetryDelaysMs]
+  const cancelledDuringBackoff = (): ProviderError =>
+    new ProviderError({
       provider: 'loomy',
-      message: `Loomy 对话请求失败：${error instanceof Error ? error.message : String(error)}`,
-      // 传输层抖动：换号可能有用（也可能是本地出口问题）
-      retryable: true,
+      kind: 'network',
+      message: '客户端已取消请求（退避中断）',
+      retryable: false,
     })
+  const waitForRetry = async (retryIndex: number): Promise<void> => {
+    if (request.signal.aborted) throw cancelledDuringBackoff()
+    await sleepWithAbort(retryDelays[retryIndex] ?? 0, request.signal)
+    // ⚠️ `sleepWithAbort` 在 abort 时只是提前 resolve：必须显式检查并中止重试，
+    // 否则会带着已取消的信号继续打上游。
+    if (request.signal.aborted) throw cancelledDuringBackoff()
   }
 
-  if (!response.ok) {
-    const text = await response.text().catch(() => '')
-    throw new ProviderError({
-      provider: 'loomy',
-      httpStatus: response.status,
-      message: `Loomy 对话失败（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
-      retryable: response.status === 429 || response.status === 402,
-    })
-  }
-
-  const contentType = response.headers.get('content-type') ?? ''
-  if (contentType.includes('application/json')) {
-    // ⚠️ 非流式：可以安全读取。用 clone 是为了**不消费**原响应 ——
-    // 万一它是合法的非流式 OpenAI 响应（如客户端发了 stream:false），
-    // 网关仍能拿到完整 body。
-    const text = await response.clone().text().catch(() => '')
-    const detail = readLoomyErrorBody(text)
-    if (detail !== undefined) {
+  const sendOnce = async (): Promise<Response> => {
+    try {
+      return await fetch(`${LOOMY_API_BASE}/chat/completions`, {
+        method: 'POST',
+        // 每次重试重新生成追踪头（traceparent / chatid / msgid 唯一）
+        headers: loomyChatHeaders(credential.accessToken),
+        body,
+        signal: request.signal,
+      })
+    } catch (error) {
       throw new ProviderError({
         provider: 'loomy',
-        httpStatus: 200,
-        message: `Loomy 对话失败（HTTP 200 业务错误）：${detail}`,
-        // ⚠️ 限流 / 余额耗尽值得换号；登录失效（100002）也换号 ——
-        // 同一份死凭据重试无意义，而池里另一个账号可能仍然可用。
+        message: `Loomy 对话请求失败：${error instanceof Error ? error.message : String(error)}`,
         retryable: true,
       })
     }
   }
 
-  return response
+  for (let attempt = 0; attempt <= retryDelays.length; attempt += 1) {
+    const response = await sendOnce()
+    if (!response.ok) {
+      const text = await response.text().catch(() => '')
+      const isAuthCode = text.includes(LOOMY_AUTH_ERROR_CODE)
+      // 429 短暂繁忙：provider 内就地短退避（2s / 4s），用尽后回传 resetAt=now+5s 短冷却
+      if (response.status === 429 && !isAuthCode) {
+        if (attempt < retryDelays.length) {
+          await waitForRetry(attempt)
+          continue
+        }
+        throw new ProviderError({
+          provider: 'loomy',
+          httpStatus: 429,
+          kind: 'rate_limited',
+          message: describeLoomyBusyError(text, attempt, Date.now()),
+          retryable: true,
+        })
+      }
+      throw new ProviderError({
+        provider: 'loomy',
+        httpStatus: response.status,
+        message: `Loomy 对话失败（HTTP ${response.status}）：${text.slice(0, 300) || '(空响应)'}`,
+        retryable: response.status === 429 || response.status === 402,
+      })
+    }
+
+    const contentType = response.headers.get('content-type') ?? ''
+    if (contentType.includes('application/json')) {
+      const text = await response.clone().text().catch(() => '')
+      const detail = readLoomyErrorBody(text)
+      const isAuthCode = text.includes(LOOMY_AUTH_ERROR_CODE)
+      const isBusy = !isAuthCode
+        && /模型服务当前繁忙|服务当前繁忙|限流|rate.?limit|too many requests|busy/i.test(
+          detail !== undefined ? `${detail}\n${text}` : text,
+        )
+      if (detail !== undefined || isBusy) {
+        if (isBusy) {
+          await response.body?.cancel().catch(() => {})
+          if (attempt < retryDelays.length) {
+            await waitForRetry(attempt)
+            continue
+          }
+          // HTTP 200 包裹的业务繁忙与 429 同一处置：短冷却、非账号额度问题
+          throw new ProviderError({
+            provider: 'loomy',
+            httpStatus: 429,
+            kind: 'rate_limited',
+            message: describeLoomyBusyError(text, attempt, Date.now(), 'HTTP 200 业务错误：上游模型服务当前繁忙'),
+            retryable: true,
+          })
+        }
+        throw new ProviderError({
+          provider: 'loomy',
+          httpStatus: isAuthCode ? 401 : 200,
+          message: `Loomy 对话失败（HTTP 200 业务错误）：${detail}（原始：${text.slice(0, 200)}）`,
+          retryable: true,
+        })
+      }
+    }
+
+    return response
+  }
+
+  throw new ProviderError({
+    provider: 'loomy',
+    message: 'Loomy 对话失败：重试流程异常结束',
+    retryable: true,
+  })
 }
 
 // ── 余额 ────────────────────────────────────────────────────────────
@@ -1032,18 +1306,22 @@ async function balance(credential: ProviderCredential, signal: AbortSignal): Pro
   }
   const daily = readNumber(data?.dailyBalance) ?? 0
   const total = readNumber(data?.availableBalance) ?? permanent + daily
+  // 每日赠送池次日 UTC+8 00:00 清零：有每日余量时算出当日 UTC+8 24:00 的精确 epoch ms，
+  // 既让聚合路由优先消耗当日将作废额度，也避免 earliestExpiry 恒为 0 被聚合路由误剔除。
+  const cstOffsetMs = 8 * 60 * 60 * 1000
+  const dayMs = 24 * 60 * 60 * 1000
+  const nowCst = Date.now() + cstOffsetMs
+  const nextMidnightUtc8Ms = (Math.floor(nowCst / dayMs) + 1) * dayMs - cstOffsetMs
+  const dailyExpiry = daily > 0 ? nextMidnightUtc8Ms : 0
 
   return {
     total,
-    // ⚠️ 每日赠送池**当天结束即作废**，故它整额都是「即将过期」。
-    // 这不是估算：`dailyBalance` 的定义就是「今天还能用、明天不累积」。
+    // 每日赠送池当天结束即作废，整额计入 expiring。
     expiring: daily,
-    // 服务端不返回每日池的重置时刻（`dailyCycleDate` 只在写端点里给），
-    // 故给 0 = 未知。编造一个「今天 24:00」会在跨时区时给出错误的时刻。
-    earliestExpiry: 0,
+    earliestExpiry: dailyExpiry,
     packages: [
       { name: '永久积分', amount: permanent, expiry: 0 },
-      { name: '每日赠送（当天有效，消耗后不回补）', amount: daily, expiry: 0 },
+      { name: '每日赠送（当天有效，消耗后不回补）', amount: daily, expiry: dailyExpiry },
     ],
   }
 }
@@ -1189,16 +1467,8 @@ export const loomyProvider: Provider = {
   shouldRotate(status, bodyText) {
     if (status === 429 || status === 402) return true
     if (status === 401 || status === 403) return true
-    /**
-     * 🔴 **HTTP 200 里的「繁忙」也必须换号**（2026-12-06 实测）。
-     *
-     * Loomy 的限流不走 429，而是 **200 + 业务 JSON**：
-     * `{"error":{"message":"模型服务当前繁忙，请稍候","type":"rate_limit_error"}}`
-     * 只看状态码会判成「不换号」⇒ 客户端立刻收到 502，
-     * 而同一时刻池里其它账号往往完全可用（实测 5 个号：1 个 429、3 个 1–2s）。
-     */
-    if (/rate_limit_error|模型服务当前繁忙|too many requests/i.test(bodyText)) return true
-    return bodyText.includes(LOOMY_AUTH_ERROR_CODE)
+    if (bodyText.includes(LOOMY_AUTH_ERROR_CODE)) return true
+    return /模型服务当前繁忙|服务当前繁忙|限流|rate.?limit|余额不足|积分不足|insufficient/i.test(bodyText)
   },
 }
 

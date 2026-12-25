@@ -28,7 +28,6 @@ import { opencodeProvider } from './opencode.js'
 import { raccoonProvider } from './raccoon.js'
 import { zcodeProvider } from './zcode.js'
 import { doubaoworkProvider } from './doubaowork.js'
-import { croliProvider } from './croli.js'
 import { meooProvider } from './meoo.js'
 import { modelscopeProvider } from './modelscope.js'
 import { parseJsonLenient } from '../upstream/import.js'
@@ -63,7 +62,6 @@ export const PROVIDERS: readonly Provider[] = [
   geminiProvider,
   modelscopeProvider,
   doubaoworkProvider,
-  croliProvider,
   meooProvider,
 ]
 
@@ -331,7 +329,7 @@ export function getBuiltinModels(): BuiltinModelInfo[] {
     { id: 'zcode/GLM-5.3-Flash', name: 'GLM 5.3 Flash', provider: 'zcode', providerName: 'ZCode', isFree: true, isBuiltin: true },
 
     // Loomy
-    { id: 'loomy/deepseek-v4.1-flash-1017', name: 'DeepSeek V4.1 Flash', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
+    { id: 'loomy/deepseek-v4.1-flash-1214', name: 'DeepSeek V4.1 Flash', provider: 'loomy', providerName: '讯飞 Loomy', isFree: false, isBuiltin: true },
     { id: 'loomy/MiniMax-M3', name: 'MiniMax M3', provider: 'loomy', providerName: '讯飞 Loomy', isFree: true, isBuiltin: true },
 
     // DoubaoWork 字节豆包工作
@@ -340,11 +338,7 @@ export function getBuiltinModels(): BuiltinModelInfo[] {
     { id: 'doubaowork/person-glm-5-3-flash-261111', name: 'GLM 5.3 Flash (0.08x)', provider: 'doubaowork', providerName: 'DoubaoWork (豆包工作)', isFree: true, isBuiltin: true },
     { id: 'doubaowork/person-deepseek-v4-pro-ga-260813', name: 'DeepSeek V4 Pro (0.46x)', provider: 'doubaowork', providerName: 'DoubaoWork (豆包工作)', isFree: false, isBuiltin: true },
 
-    // Croli AI 鳄鱼头
-    { id: 'croli/gpt-6.1-sol', name: 'GPT-6.1 Sol', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
-    { id: 'croli/DeepSeek-V4.1-Flash', name: 'DeepSeek V4.1 Flash', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
-    { id: 'croli/claude-opus-5.5', name: 'Claude Opus 5.5', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
-    { id: 'croli/claude-sonnet-5-5', name: 'Claude Sonnet 5.5', provider: 'croli', providerName: 'Croli AI (鳄鱼头)', isFree: true, isBuiltin: true },
+    // Croli 已停止支持（v2.3.0 移除）
 
     // Meoo 秒悟（仅保留兼容网关实际支持模型）
     { id: 'meoo/qwen3.6-plus', name: 'Qwen 3.6 Plus (默认)', provider: 'meoo', providerName: 'Meoo (秒悟)', isFree: true, isBuiltin: true },

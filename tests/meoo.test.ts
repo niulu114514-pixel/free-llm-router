@@ -436,7 +436,8 @@ test('Checkin 每日签到：签到成功领取与重复签到幂等处理', asy
     assert.equal(res1.gained, 2000)
     assert.ok(res1.detail.includes('2000'))
 
-    // 2. 今日已领过：dailyLoginGranted = false（幂等成功，不报错）
+    // 2. dailyLoginGranted = false 且只读 points 查不到今日 DAILY_LOGIN：
+    //    不能谎报「已签到」（调用方会写 lastCheckinDay），必须标 requiresManual
     nextResponseJson = {
       success: true,
       data: {
@@ -445,10 +446,26 @@ test('Checkin 每日签到：签到成功领取与重复签到幂等处理', asy
       },
     }
     const res2 = await checkin(cred, AbortSignal.timeout(5000))
-    assert.equal(res2.alreadyDone, true)
+    assert.equal(res2.alreadyDone, false)
     assert.equal(res2.gained, 0)
-    assert.ok(res2.detail.includes('已完成'))
-    assert.ok(res2.detail.includes('未重复发放'))
+    assert.equal(res2.requiresManual, true)
+    assert.ok(res2.detail.includes('未确认'))
+
+    // 2b. dailyLoginGranted = false 但 points 查到今日 DAILY_LOGIN 已入账 → 幂等成功
+    globalThis.fetch = (async (url: string | URL) => {
+      const u = String(url)
+      const body = u === MEOO_POINTS_URL
+        ? { success: true, data: { records: [{ type: 'DAILY_LOGIN', amount: 2000, createdAt: Date.now() }] } }
+        : { success: true, data: { dailyLoginGranted: false, dailyLoginGrantAmount: 2000 } }
+      return new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }) as unknown as typeof fetch
+    const res2b = await checkin(cred, AbortSignal.timeout(5000))
+    assert.equal(res2b.alreadyDone, true)
+    assert.equal(res2b.gained, 0)
+    assert.ok(res2b.detail.includes('已到账'))
 
     // 3. 上游 401 鉴权失败：必须抛出 ProviderError
     globalThis.fetch = (async () => {

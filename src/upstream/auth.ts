@@ -24,10 +24,102 @@
  */
 
 import { callUpstream, classify, isGatewayAuthRejection, UpstreamError } from './client.js'
-import { cliCommonHeaders, type HeaderMap } from './headers.js'
+import {
+  CLIENT_VERSION,
+  INTL_DESKTOP_VERSION,
+  clientIdentityHeaders,
+  desktopUserAgent,
+  randomHex32,
+  type HeaderMap,
+  type UpstreamRealm,
+} from './headers.js'
 
-/** CLI 登录用的 UA（与 Go 侧 `panel/login.go:29` 一致）。 */
-export const LOGIN_UA = 'CLI/2.63.2 CodeBuddy/2.63.2'
+/** 登录用的默认桌面端 RPC UA（CN 5.13.1 / CLI 2.185.0，淘汰旧 CLI/2.63.2 CodeBuddy/2.63.2）。 */
+export const LOGIN_UA = desktopUserAgent('cn')
+
+/** 归一化认证域（仅 'global' 走国际版，其余一律归入 'cn'）。 */
+function normalizeAuthRealm(realm: string): UpstreamRealm {
+  return realm.trim().toLowerCase() === 'global' ? 'global' : 'cn'
+}
+
+/** 认证域对应的前端主机名（用于 X-Domain）。 */
+function authDomainHost(realm: UpstreamRealm): string {
+  return realm === 'global' ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
+}
+
+/** 设备码与续期共用的桌面端 RPC 基础头（不发浏览器 Origin/Referer/X-Requested-With）。 */
+function rpcBaseHeaders(realm: UpstreamRealm): HeaderMap {
+  return {
+    Accept: 'application/json, text/plain, */*',
+    'User-Agent': desktopUserAgent(realm),
+    'X-Product': 'SaaS',
+    'X-Request-ID': randomHex32(),
+    ...clientIdentityHeaders(realm),
+  }
+}
+
+/** 未鉴权/未落库端点的 X-No-* 哨兵头（真机值为字符串 'true'）。 */
+function sentinelNoHeaders(includeAuth: boolean): HeaderMap {
+  return {
+    ...(includeAuth ? { 'X-No-Authorization': 'true' } : {}),
+    'X-No-User-Id': 'true',
+    'X-No-Enterprise-Id': 'true',
+    'X-No-Department-Info': 'true',
+  }
+}
+
+/** POST /v2/plugin/auth/state 请求头（真机仅 POST 带 Content-Type）。 */
+function stateHeaders(realm: UpstreamRealm): HeaderMap {
+  return {
+    ...rpcBaseHeaders(realm),
+    'Content-Type': 'application/json',
+    'X-Domain': authDomainHost(realm),
+    'X-Custom-Channel-Id': 'unknown',
+    ...sentinelNoHeaders(true),
+  }
+}
+
+/** GET /v2/plugin/auth/token 请求头（真机不含 Content-Type 与 X-Domain）。 */
+function tokenHeaders(realm: UpstreamRealm): HeaderMap {
+  return {
+    ...rpcBaseHeaders(realm),
+    ...sentinelNoHeaders(true),
+  }
+}
+
+/** GET /v2/plugin/login/account 请求头（已持 Bearer，无 X-No-Authorization）。 */
+function accountHeaders(realm: UpstreamRealm, accessToken: string): HeaderMap {
+  return {
+    ...rpcBaseHeaders(realm),
+    'X-Domain': authDomainHost(realm),
+    ...sentinelNoHeaders(false),
+    ...(accessToken === '' ? {} : { Authorization: `Bearer ${accessToken}` }),
+  }
+}
+
+/**
+ * 按真机实测补齐授权链接参数：
+ * - 两侧均补 `version`（CN `5.13.1` / GL `5.12.5`，已存在不覆盖）；
+ * - 仅 CN（`platform=workbuddy`）补 `loginSessionId`（UUIDv4，已存在不覆盖）。
+ */
+export function decorateAuthUrl(rawUrl: string, realm: string, loginSessionId?: string): string {
+  let u: URL
+  try {
+    u = new URL(rawUrl)
+  } catch {
+    return rawUrl
+  }
+  const normalized = normalizeAuthRealm(realm)
+  const version = normalized === 'global' ? INTL_DESKTOP_VERSION : CLIENT_VERSION
+  if (!u.searchParams.has('version') || u.searchParams.get('version') === '') {
+    u.searchParams.set('version', version)
+  }
+  if (normalized === 'cn' && (!u.searchParams.has('loginSessionId') || u.searchParams.get('loginSessionId') === '')) {
+    const sid = loginSessionId !== undefined && loginSessionId !== '' ? loginSessionId : crypto.randomUUID()
+    u.searchParams.set('loginSessionId', sid)
+  }
+  return u.toString()
+}
 
 /** 登录 state 的有效期：5 分钟（对齐 IDE 的 5×60s 轮询上限）。 */
 export const LOGIN_STATE_TTL_MS = 5 * 60 * 1000
@@ -65,26 +157,16 @@ export class LoginError extends Error {
   }
 }
 
-/** 各 realm 的 base 与 Origin。global 域留接口，第一版只用 cn。 */
+/** 各 realm 的设备码端点与 Origin（CN 用 platform=workbuddy，GL 用 platform=workbuddy-ai）。 */
 export function loginEndpoints(base: string, realm: string): { state: string; token: string; account: string; origin: string } {
-  const origin = realm === 'global' ? 'https://www.workbuddy.ai' : 'https://www.codebuddy.cn'
+  const normalized = normalizeAuthRealm(realm)
+  const platform = normalized === 'global' ? 'workbuddy-ai' : 'workbuddy'
+  const origin = normalized === 'global' ? 'https://www.workbuddy.ai' : 'https://www.workbuddy.cn'
   return {
-    state: `${base}/v2/plugin/auth/state?platform=CLI`,
+    state: `${base}/v2/plugin/auth/state?platform=${platform}`,
     token: `${base}/v2/plugin/auth/token?state=`,
     account: `${base}/v2/plugin/login/account?state=`,
     origin,
-  }
-}
-
-/** 登录专用出站头（与任务动作的头**不同**：登录用的是 CLI UA，不是桌面 UA）。 */
-function loginHeaders(origin: string): HeaderMap {
-  return {
-    'Content-Type': 'application/json',
-    Accept: 'application/json, text/plain, */*',
-    'X-Requested-With': 'XMLHttpRequest',
-    Origin: origin,
-    Referer: `${origin}/`,
-    'User-Agent': LOGIN_UA,
   }
 }
 
@@ -94,8 +176,9 @@ function loginHeaders(origin: string): HeaderMap {
  * 幂等、无副作用、**不消耗任何配额**（本项目出口验证探针用的就是这个端点）。
  */
 export async function startLogin(input: { chatBase: string; realm: string }): Promise<{ state: string; authUrl: string }> {
-  const ep = loginEndpoints(input.chatBase, input.realm)
-  const headers = loginHeaders(ep.origin)
+  const normalized = normalizeAuthRealm(input.realm)
+  const ep = loginEndpoints(input.chatBase, normalized)
+  const headers = stateHeaders(normalized)
 
   const res = await callUpstream<{ state?: unknown; authUrl?: unknown }>({
     method: 'POST',
@@ -111,11 +194,11 @@ export async function startLogin(input: { chatBase: string; realm: string }): Pr
 
   const data = res.envelope.data
   const state = typeof data?.state === 'string' ? data.state : ''
-  const authUrl = typeof data?.authUrl === 'string' ? data.authUrl : ''
-  if (state === '' || authUrl === '') {
+  const rawAuthUrl = typeof data?.authUrl === 'string' ? data.authUrl : ''
+  if (state === '' || rawAuthUrl === '') {
     throw new LoginError('state', `上游未返回 state/authUrl：${res.raw.slice(0, 200)}`)
   }
-  return { state, authUrl }
+  return { state, authUrl: decorateAuthUrl(rawAuthUrl, normalized) }
 }
 
 /**
@@ -131,8 +214,9 @@ export async function pollLogin(input: {
   realm: string
   state: string
 }): Promise<LoginCredential | undefined> {
-  const ep = loginEndpoints(input.chatBase, input.realm)
-  const headers = loginHeaders(ep.origin)
+  const normalized = normalizeAuthRealm(input.realm)
+  const ep = loginEndpoints(input.chatBase, normalized)
+  const headers = tokenHeaders(normalized)
 
   const res = await callUpstream<{
     accessToken?: unknown
@@ -171,7 +255,7 @@ export async function pollLogin(input: {
     const acctRes = await callUpstream<{ uid?: unknown; nickname?: unknown; enterpriseId?: unknown }>({
       method: 'GET',
       url: `${ep.account}${encodeURIComponent(input.state)}`,
-      headers: { ...headers, Authorization: `Bearer ${accessToken}` },
+      headers: accountHeaders(normalized, accessToken),
       timeoutMs: 15_000,
     })
     const acct = acctRes.envelope?.data
@@ -263,14 +347,16 @@ export async function refreshCredential(input: {
     })
   }
 
-  const origin = input.realm === 'global' ? 'https://www.workbuddy.ai' : 'https://www.codebuddy.cn'
+  const normalized = normalizeAuthRealm(input.realm)
   const headers: HeaderMap = {
-    ...loginHeaders(origin),
+    ...rpcBaseHeaders(normalized),
+    'Content-Type': 'application/json',
+    'X-Domain': authDomainHost(normalized),
     Authorization: `Bearer ${input.accessToken}`,
     // ⚠️ 安全红线：X-Refresh-Token 只能出现在续期请求里（Go 侧 headers.go:214 明确记录）
     'X-Refresh-Token': input.refreshToken,
     'X-Auth-Refresh-Source': 'ide-main',
-    'X-User-Id': input.uid,
+    'X-User-Id': input.uid.replace(/^workbuddy:/, ''),
   }
   if (input.enterpriseId !== '') headers['X-Enterprise-Id'] = input.enterpriseId
 
@@ -283,6 +369,8 @@ export async function refreshCredential(input: {
     method: 'POST',
     url: `${input.chatBase}/v2/plugin/auth/token/refresh`,
     headers,
+    // 与 WorkBuddy 5.13.1 真机抓包一致：POST 续期带空对象 '{}'（Content-Length: 2）
+    body: '{}',
     timeoutMs: 30_000,
   })
 
@@ -380,7 +468,7 @@ export function isRefreshRevokedError(error: unknown): boolean {
     error instanceof Error
       ? `${error.message} ${String((error as { detail?: unknown }).detail ?? '')}`
       : String(error ?? '')
-  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refreshToken 已失效/i.test(
+  return /invalid_grant|refresh_revoked|refresh[_ ]token[_ ]revoked|token has been revoked|refresh_token_expired|refreshToken 已被吊销|refresh[_ ]?token\s*已失效|refreshToken\s*已失效/i.test(
     text,
   )
 }

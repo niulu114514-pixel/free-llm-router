@@ -2841,7 +2841,8 @@ test('ModelScope（魔搭）供应商：注册在 PROVIDERS 末尾、双形态�
   // ① 注册表纪律：第 0 项严禁被改动，ModelScope 置于尾部区间（保持 meoo.test.ts 末位断言兼容）
   assert.equal(PROVIDERS[0]?.id, 'buddy')
   assert.equal(DEFAULT_PROVIDER, 'buddy')
-  assert.ok(PROVIDERS.some((p) => p.id === 'modelscope') && PROVIDERS.some((p) => p.id === 'doubaowork') && PROVIDERS.some((p) => p.id === 'croli'))
+  assert.ok(PROVIDERS.some((p) => p.id === 'modelscope') && PROVIDERS.some((p) => p.id === 'doubaowork'))
+  assert.equal(PROVIDERS.some((p) => p.id === 'croli'), false, 'Croli 已于 v2.3.0 停止支持并移除')
   assert.equal(PROVIDERS[PROVIDERS.length - 1]?.id, 'meoo')
 
   // ② 凭据导入：支持裸 ms-... 与 { provider: "modelscope", accessToken: "..." }，且不抢普通 { accessToken, uid }

@@ -92,10 +92,13 @@ test('🔴 没有可领项时**抛错**而不是报「今日已领」（调用�
   } finally { m.restore() }
 })
 
-test('🔴 国际版缺 machine 头且无可领项 → 用最小机器头重试一次后仍无 → 抛错说明要配 machineToken/machineType，不发 claim', async () => {
+test('🔴 国际版缺 machine 头且无可领项 → 用最小机器头重试一次后仍无 → 返回 requiresManual 提示配 machineToken/machineType，不发 claim', async () => {
   const m = mockFetch(() => json(viewOnly))
   try {
-    await assert.rejects(qoderProvider.checkin!(bare, AbortSignal.timeout(5_000)), /machineToken/)
+    const r = await qoderProvider.checkin!(bare, AbortSignal.timeout(5_000))
+    assert.equal(r.requiresManual, true)
+    assert.equal(r.alreadyDone, false)
+    assert.match(r.detail, /machineToken/)
     assert.equal(m.calls.length, 2)
     assert.match(m.calls[0]!.url, /^https:\/\/openapi\.qoder\.sh\//)
     assert.equal(m.calls[1]!.headers['cosy-machineos'], 'win32')

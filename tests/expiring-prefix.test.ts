@@ -43,8 +43,10 @@ test('🔴 `expiring/` 前缀必须在 splitModelName **之前**剥掉', () => {
   // ④ 所有路由判据都必须用 effectiveModel，不能用 rawModel
   assert.ok(/const routed = splitModelName\(effectiveModel,/.test(code),
     '⚠️ splitModelName 必须收到剥过前缀的模型名（否则 expiring 会被当成未知供应商）')
-  assert.ok(/const bareAlias = effectiveModel\.includes\('\/'\)/.test(code),
-    '⚠️ 裸名别名判据也要用 effectiveModel')
+  assert.ok(
+    /const bareAlias =[\s\S]{0,120}effectiveModel\.includes\('\/'\)/.test(code),
+    '⚠️ 裸名别名判据也要用 effectiveModel',
+  )
 
   // ⑤ 顺序：剥前缀必须在 splitModelName 之前
   const expireAt = code.indexOf('const EXPIRING_PREFIX')

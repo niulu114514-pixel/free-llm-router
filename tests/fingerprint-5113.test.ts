@@ -40,38 +40,38 @@ import {
   webHeaders,
 } from '../src/upstream/headers.ts'
 
-test('🔴 国内 5.11.3 / CLI 2.176.0 与国际 5.11.7 / CLI 2.176.0 版本段严格按 realm 对齐，绝不混拼', () => {
-  assert.equal(CLIENT_VERSION, '5.11.3')
-  assert.equal(DESKTOP_VERSION, '5.11.3')
-  assert.equal(CLI_VERSION, '2.176.0')
-  assert.equal(DESKTOP_CLI_VERSION, '2.176.0')
+test('🔴 国内 5.13.1 / CLI 2.185.0 与国际 5.12.5 / CLI 2.181.0 版本段严格按 realm 对齐，绝不混拼', () => {
+  assert.equal(CLIENT_VERSION, '5.13.1')
+  assert.equal(DESKTOP_VERSION, '5.13.1')
+  assert.equal(CLI_VERSION, '2.185.0')
+  assert.equal(DESKTOP_CLI_VERSION, '2.185.0')
 
-  assert.equal(INTL_DESKTOP_VERSION, '5.11.7')
-  assert.equal(CLIENT_VERSION_INTL, '5.11.7')
-  assert.equal(DESKTOP_VERSION_GL, '5.11.7')
-  assert.equal(INTL_CLI_VERSION, '2.176.0')
+  assert.equal(INTL_DESKTOP_VERSION, '5.12.5')
+  assert.equal(CLIENT_VERSION_INTL, '5.12.5')
+  assert.equal(DESKTOP_VERSION_GL, '5.12.5')
+  assert.equal(INTL_CLI_VERSION, '2.181.0')
 
-  assert.equal(cliUserAgent(), 'WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0')
-  assert.equal(desktopUserAgent('cn'), 'WorkBuddy/5.11.3 WorkBuddy/5.11.3 CLI/2.176.0')
-  assert.equal(billingUserAgent('cn'), 'WorkBuddy/5.11.3')
+  assert.equal(cliUserAgent(), 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
+  assert.equal(desktopUserAgent('cn'), 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
+  assert.equal(billingUserAgent('cn'), 'WorkBuddy/5.13.1')
 
-  assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0')
-  assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0')
-  assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.11.7 workbuddy-ai/5.11.7 CLI/2.176.0')
-  assert.equal(billingUserAgent('global'), 'WorkBuddy/5.11.7')
+  assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
+  assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
+  assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
+  assert.equal(billingUserAgent('global'), 'WorkBuddy/5.12.5')
 
   // 国内/国际桌面主版本号不得互串
   for (const glUa of [INTL_DESKTOP_UA, cliUserAgentIntl(), desktopUserAgent('global')]) {
-    assert.ok(!glUa.includes('5.11.3'), `国际 UA 不得混入国内 5.11.3: ${glUa}`)
+    assert.ok(!glUa.includes('5.13.1'), `国际 UA 不得混入国内 5.13.1: ${glUa}`)
   }
   for (const cnUa of [cliUserAgent(), desktopUserAgent('cn')]) {
-    assert.ok(!cnUa.includes('5.11.7'), `国内 UA 不得混入国际 5.11.7: ${cnUa}`)
+    assert.ok(!cnUa.includes('5.12.5'), `国内 UA 不得混入国际 5.12.5: ${cnUa}`)
   }
 })
 
-test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.11.3，国际 workbuddy-ai/5.11.7', () => {
+test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.13.1，国际 workbuddy-ai/5.12.5', () => {
   assert.deepEqual(clientIdentityHeaders('cn'), {
-    'X-Client-Version': '5.11.3',
+    'X-Client-Version': '5.13.1',
     'X-Client-Platform': CLIENT_IDENTITY_PLATFORM,
     'X-Client-Product': CLIENT_IDENTITY_PRODUCT,
   })
@@ -79,7 +79,7 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.11.3，国际 
   assert.equal(CLIENT_IDENTITY_PRODUCT, 'WorkBuddy')
   assert.equal(CLIENT_IDENTITY_PRODUCT_INTL, 'workbuddy-ai')
   assert.deepEqual(clientIdentityHeaders('global'), {
-    'X-Client-Version': '5.11.7',
+    'X-Client-Version': '5.12.5',
     'X-Client-Platform': CLIENT_IDENTITY_PLATFORM,
     'X-Client-Product': CLIENT_IDENTITY_PRODUCT_INTL,
   })
@@ -97,12 +97,13 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.11.3，国际 
         variant: 'buddy',
       }),
     ],
+    ['referenceChatHeaders(cn)', referenceChatHeaders({ uid: 'u-cn', accessToken: 'at', variant: 'buddy' })],
     ['billingHeaders(cn)', billingHeaders({ uid: 'u-cn', accessToken: 'at' })],
     ['desktopHeaders(cn)', desktopHeaders({ uid: 'u-cn', accessToken: 'at' })],
   ]
 
   for (const [name, h] of cnBuilders) {
-    assert.equal(h['X-Client-Version'], '5.11.3', `${name} 缺或错 X-Client-Version`)
+    assert.equal(h['X-Client-Version'], '5.13.1', `${name} 缺或错 X-Client-Version`)
     assert.equal(h['X-Client-Platform'], 'windows', `${name} 缺或错 X-Client-Platform`)
     assert.equal(h['X-Client-Product'], 'WorkBuddy', `${name} 缺或错 X-Client-Product`)
   }
@@ -128,7 +129,7 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.11.3，国际 
   ]
 
   for (const [name, h] of glBuilders) {
-    assert.equal(h['X-Client-Version'], '5.11.7', `${name} 国际链路缺少或错配 X-Client-Version`)
+    assert.equal(h['X-Client-Version'], '5.12.5', `${name} 国际链路缺少或错配 X-Client-Version`)
     assert.equal(h['X-Client-Platform'], 'windows', `${name} 国际链路缺少或错配 X-Client-Platform`)
     assert.equal(h['X-Client-Product'], 'workbuddy-ai', `${name} 国际链路缺少或错配 X-Client-Product`)
   }
@@ -142,13 +143,13 @@ test('🔴 X-Client-* 三头按 realm 区分：国内 WorkBuddy/5.11.3，国际 
   assert.equal(mp['X-Client-Product'], 'workbuddy-mp')
 })
 
-test('🔴 桌面端 /v2/report 版本三元组按 realm 与 UA 同源对齐（2fa6876）', () => {
+test('🔴 桌面端 /v2/report 版本三元组按 realm 与 UA 同源对齐（5.13.1 / 5.12.5）', () => {
   const cn = desktopVersionTriple('cn')
   assert.deepEqual(cn, {
-    version: '5.11.3',
-    commit: 'ecace0f7028166695994300182295329b8b95449',
-    releaseDate: 1794502169764,
-    cliVersion: '2.176.0',
+    version: '5.13.1',
+    commit: '61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b',
+    releaseDate: 1796898248490,
+    cliVersion: '2.185.0',
   })
   assert.equal(cn.commit, DESKTOP_COMMIT_CN)
   assert.equal(cn.releaseDate, DESKTOP_RELEASE_DATE_CN)
@@ -157,10 +158,10 @@ test('🔴 桌面端 /v2/report 版本三元组按 realm 与 UA 同源对齐（2
 
   const gl = desktopVersionTriple('global')
   assert.deepEqual(gl, {
-    version: '5.11.7',
-    commit: 'fa0a0901906addaa1a4259f6df347388a5563ded',
-    releaseDate: 1793288804029,
-    cliVersion: '2.176.0',
+    version: '5.12.5',
+    commit: 'fa32a818e8923b79bf4e17240ef9391f9ed128cb',
+    releaseDate: 1797266420316,
+    cliVersion: '2.181.0',
   })
   assert.equal(gl.commit, DESKTOP_COMMIT_GL)
   assert.equal(gl.releaseDate, DESKTOP_RELEASE_DATE_GL)

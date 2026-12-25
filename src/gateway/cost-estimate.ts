@@ -158,3 +158,112 @@ export function summarizeCost(
     skipped,
   }
 }
+
+/** 单个模型的账本实测扣分速率样本。 */
+export interface MeasuredModelCostRate {
+  windows: number
+  requests: number
+  totalTokens: number
+  deltaCredits: number
+  creditsPer100M: number
+}
+
+/** 估算每消耗 1 亿 Token 的积分成本的输入参数。 */
+export interface CreditsPer100MInput {
+  provider: string
+  modelId: string
+  isFree?: boolean
+  priceFactor?: number
+  measuredByModel?: MeasuredModelCostRate
+  /** 同厂商基于实测样本反算出的 `x1.0` 倍率基准（每 1 亿 Token 积分）。 */
+  measuredProviderUnitRate?: number
+}
+
+/** 估算每消耗 1 亿 Token 的积分成本结果。 */
+export interface CreditsPer100MEstimate {
+  credits: number
+  source: 'free' | 'measured' | 'calibrated' | 'reference'
+  note: string
+  samples?: number
+}
+
+/** 厂商缺实测样本时的参考基准（每 1 亿 Token @ x1.0 倍率）。 */
+const REFERENCE_UNIT_RATE_BY_PROVIDER: Record<string, { rate: number; note: string }> = {
+  buddy: {
+    rate: 28_000,
+    note: '按冷请求参考基准推算（高缓存 Agent 场景通常低至约 1/10），跑出真实扣分样本后自动校准',
+  },
+  workbuddy: {
+    rate: 28_000,
+    note: '按冷请求参考基准推算（高缓存 Agent 场景通常低至约 1/10），跑出真实扣分样本后自动校准',
+  },
+  raccoon: {
+    rate: 10_000,
+    note: '按商汤参考基准推算，跑出真实扣分样本后自动校准',
+  },
+}
+
+const GENERIC_REFERENCE_UNIT_RATE = 10_000
+const MIN_MEASURED_TOKENS = 50_000
+
+/**
+ * 估算某模型消耗 1 亿（100M）Token 的预计积分（纯函数，无量纲仅作同厂商或实测参考）。
+ */
+export function estimateCreditsPer100MTokens(
+  input: CreditsPer100MInput,
+): CreditsPer100MEstimate | undefined {
+  const factor = finiteNonNegative(input.priceFactor)
+  if (input.isFree === true || factor === 0) {
+    return {
+      credits: 0,
+      source: 'free',
+      note: '免费模型，消耗 1 亿 Token 预计 0 积分',
+    }
+  }
+
+  const m = input.measuredByModel
+  if (
+    m !== undefined &&
+    Number.isFinite(m.totalTokens) &&
+    m.totalTokens >= MIN_MEASURED_TOKENS &&
+    Number.isFinite(m.deltaCredits) &&
+    m.deltaCredits > 0 &&
+    Number.isFinite(m.creditsPer100M)
+  ) {
+    return {
+      credits: m.creditsPer100M,
+      source: 'measured',
+      samples: m.windows,
+      note: `基于近 30 天 ${m.windows} 个单模型扣分窗口实测（累计 ${m.requests} 次请求 / ${Math.round(m.totalTokens).toLocaleString('zh-CN')} Token 扣 ${Math.round(m.deltaCredits * 100) / 100} 分）`,
+    }
+  }
+
+  if (factor !== undefined && factor > 0) {
+    const unitRate = finiteNonNegative(input.measuredProviderUnitRate)
+    if (unitRate !== undefined && unitRate > 0) {
+      return {
+        credits: unitRate * factor,
+        source: 'calibrated',
+        note: `按同厂商实测 x1.0 基准（约 ${Math.round(unitRate).toLocaleString('zh-CN')} 分/亿）× 倍率 ${factor} 推算`,
+      }
+    }
+
+    const providerKey = input.provider.trim().toLowerCase()
+    const ref = REFERENCE_UNIT_RATE_BY_PROVIDER[providerKey]
+    if (ref !== undefined) {
+      return {
+        credits: ref.rate * factor,
+        source: 'reference',
+        note: `${ref.note}（参考 x1.0=${ref.rate.toLocaleString('zh-CN')} × ${factor}）`,
+      }
+    }
+
+    return {
+      credits: GENERIC_REFERENCE_UNIT_RATE * factor,
+      source: 'reference',
+      note: `通用参考（各家积分单位不同，跑出扣分记录后自动校准；参考 x1.0=${GENERIC_REFERENCE_UNIT_RATE.toLocaleString('zh-CN')} × ${factor}）`,
+    }
+  }
+
+  return undefined
+}

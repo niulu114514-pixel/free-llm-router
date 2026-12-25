@@ -45,6 +45,8 @@ export interface StreakStatus {
   makeupCards: number
   /** 已补登过的日期（`YYYY-MM-DD`）—— 是历史，**不是**待办清单。 */
   makeupDates: string[]
+  /** 活动上线日（`YYYY-MM-DD`，可选）。 */
+  launchDate?: string
 }
 
 /** 用固定 +8 偏移算「今天」（`YYYY-MM-DD`）。 */
@@ -322,6 +324,7 @@ export async function streakStatus(
     }
   }
 
+  const launchDate = typeof d.launch_date === 'string' && d.launch_date !== '' ? d.launch_date : undefined
   return {
     days: typeof streak.days === 'number' ? streak.days : 0,
     monthTotalDays: typeof streak.month_total_days === 'number' ? streak.month_total_days : 0,
@@ -329,6 +332,7 @@ export async function streakStatus(
     lotteryChances: typeof d.lottery_chances === 'number' ? d.lottery_chances : 0,
     makeupCards,
     makeupDates,
+    ...(launchDate === undefined ? {} : { launchDate }),
   }
 }
 
@@ -537,7 +541,7 @@ export async function useMakeupCard(
     JSON.stringify({ target_date: day, date: day, client_token: clientToken() }),
   )
   if (r.ok) return { used: true, detail: `已补登 ${day}` }
-  if (/no.*card|card.*empty|没有|已用完|used/i.test(r.msg) || r.code === 10001) {
+  if (/no\s*card|card.*empty|没有.*补登卡|已用完/i.test(r.msg) || r.code === 10001) {
     return { used: false, detail: `补登 ${day} 未成功（无可用补登卡）` }
   }
   throw new UpstreamError({

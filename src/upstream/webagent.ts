@@ -44,6 +44,7 @@ export const DEFAULT_DAILY_CHAT_MODEL = 'deepseek-v4.1-flash'
  * 为什么需要回退链：国际版上游会不定期下架/限流单个免费模型或调整免费目录，
  * 钉死单一模型会导致全池每日活跃打卡连续失败；按序回退到其他免费模型可保证打卡成功率。
  */
+// 仅保留默认免费候选模型，避免把可能收费的 -sg 变体静默放进免费打卡回退链误扣积分
 export const DEFAULT_DAILY_CHAT_FALLBACK_MODELS: readonly string[] = [
   'deepseek-v4.1-flash',
   'hy4-preview-f',
@@ -424,13 +425,22 @@ export async function runWebDailyChat(
       sessionId = str(data.sessionId) || str(data.session_id) || conversation
       cwd = str(data.cwd) || '/workspace'
     } catch (error) {
-      if (attempt === 2) return finish(false, `沙箱查询失败：${error instanceof Error ? error.message : String(error)}`)
+      if (attempt === 2) {
+        await releaseConversation(conversation, undefined).catch(() => undefined)
+        return finish(false, `沙箱查询失败：${error instanceof Error ? error.message : String(error)}`)
+      }
     }
     if (link !== '' && token !== '') break
     if (attempt < 2) await sleep(2_000)
   }
-  if (link === '' || token === '') return finish(false, '沙箱未就绪（session 没有 link/token）')
-  if (!/^https?:\/\//i.test(link)) return finish(false, `沙箱地址不可用：${link.slice(0, 80)}`)
+  if (link === '' || token === '') {
+    await releaseConversation(conversation, undefined).catch(() => undefined)
+    return finish(false, '沙箱未就绪（session 没有 link/token）')
+  }
+  if (!/^https?:\/\//i.test(link)) {
+    await releaseConversation(conversation, undefined).catch(() => undefined)
+    return finish(false, `沙箱地址不可用：${link.slice(0, 80)}`)
+  }
 
   // 3. ACP：SSE 通道 + JSON-RPC
   const sseAbort = new AbortController()

@@ -929,6 +929,7 @@ export const opencodeProvider: Provider = {
      * Zen 侧的用量只在网页控制台里，没有对应的公开 API。
      */
     balance: false,
+    balanceBlockedReason: 'OpenCode Zen 没有积分/余额查询端点（免费通道按请求限流，不是可查询的积分账户）',
     /** ❌ 同上：Zen 没有每日签到/领取机制。 */
     checkin: false,
     /**

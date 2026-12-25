@@ -19,7 +19,7 @@
  */
 
 import { TaskRunnerDO, type RunContext, type TaskStep } from './taskrunner/TaskRunnerDO.js'
-import { classify } from './upstream/client.js'
+import { classify, UpstreamError } from './upstream/client.js'
 import { diagnoseAccount, extractPaidStatusFromSummary, healthy } from './pool/state.js'
 import { AccountPoolDO, type PersistedCorsConfig } from './pool/AccountPoolDO.js'
 import { shouldSkipScheduledRun } from './taskrunner/dedup.js'
@@ -82,13 +82,52 @@ const CLINE_DEVICE_MIN_INTERVAL_MS = 1_000
 const CLINE_LOGIN_SESSION_GRACE_MS = 60_000
 import type { AccountState } from './pool/state.js'
 import type { Provider, ProviderModel } from './providers/types.js'
-import { isRefreshRevokedError, type LoginCredential } from './upstream/auth.js'
+import {
+  isRefreshRevokedError,
+  type LoginCredential,
+} from './upstream/auth.js'
+import { shouldRefreshRaccoonCredential } from './providers/raccoon.js'
+
+/** 安全回写凭据 extras：优先走 patchCredentialExtras 合并到库内最新令牌，防慢请求覆写刚刷新的 refreshToken。 */
+async function syncCredentialExtras(
+  pool: DurableObjectStub<AccountPoolDO>,
+  uid: string,
+  cred: ProviderCredential,
+  now: number,
+): Promise<void> {
+  const maybePatch = (pool as { patchCredentialExtras?: (u: string, p: Record<string, string>, n: number) => Promise<boolean> }).patchCredentialExtras
+  if (typeof maybePatch === 'function') {
+    await maybePatch.call(pool, uid, cred.extras ?? {}, now).catch(() => undefined)
+    return
+  }
+  await pool.putCredential(uid, cred, now).catch(() => undefined)
+}
+
+/** 判定刷新失败是否属于终态需重登（覆盖 Buddy/WorkBuddy/Raccoon 的 refresh_revoked 与 CodeArts）。 */
+function shouldMarkNeedsReloginForRefresh(providerId: string, error: unknown): boolean {
+  if (isRefreshRevokedError(error)) return true
+  return providerId === 'codearts' && isCodeArtsNeedsReloginError(error)
+}
+
+/** 判断签到调用失败是否属于可自动续期重签的鉴权错误（同时兼容 UpstreamError 与 ProviderError 及 200003/200009）。 */
+function isCheckinAuthFailure(err: unknown): boolean {
+  if (err instanceof ProviderError) {
+    if (err.httpStatus === 401 || err.httpStatus === 403) return true
+    return /auth_error|unauthor|200003|200009|登录态已失效|凭证已失效|\b401\b/i.test(err.message)
+  }
+  if (err instanceof UpstreamError) {
+    if (err.httpStatus === 401 || err.httpStatus === 403 || err.kind === 'auth_error') return true
+    return /auth_error|unauthor|200003|200009|登录态已失效|凭证已失效|\b401\b/i.test(err.message)
+  }
+  return false
+}
 import { parseAuthDocument, parseAuthPayload } from './upstream/import.js'
 import { anthropicErrorJson, handleMessages, handleMessagesCountTokens } from './gateway/messages.js'
 import { handleResponses } from './gateway/responses.js'
 import {
   handleChatCompletions,
   isAutoContinuationEnabled,
+  loadAggregateOverview,
   readUnifiedModelsConfig,
   refineModelScoped,
   resetAutoContinuationCache,
@@ -155,60 +194,124 @@ import {
 } from './upstream/campaign.js'
 import { listTasks } from './upstream/tasks.js'
 import { listModels } from './gateway/models.js'
+/** 进程内供应商模型目录短 TTL 缓存（避免频刷 `/v1/models` 触发国际服 `/v3/config` 429）。 */
+const PROVIDER_CATALOG_TTL_MS = 60_000
+/** 上游瞬时 429/5xx 时允许兜底返回的最长旧快照窗口（避免整组模型突然从目录消失）。 */
+const PROVIDER_CATALOG_STALE_MAX_MS = 10 * 60_000
+
+interface CachedProviderCatalog {
+  models: ProviderModel[]
+  fetchedAt: number
+}
+
+const providerCatalogCache = new Map<string, CachedProviderCatalog>()
+const providerCatalogInflight = new Map<string, Promise<ProviderModel[]>>()
+
+/** 测试辅助：清空进程内模型目录缓存与并发去重表，避免跨用例串台。 */
+export function resetProviderCatalogCacheForTest(): void {
+  providerCatalogCache.clear()
+  providerCatalogInflight.clear()
+}
+
+interface CatalogCandidate {
+  pool: DurableObjectStub<AccountPoolDO>
+  uid: string
+  healthy: boolean
+  /** 账号所在分片（参与缓存 key，避免 cn/global 同 uid 串缓存）。 */
+  realm?: string
+}
+
 /**
- * 为 `/v1/models` 取聚合目录（跨 realm）。
- *
- * ⚠️ 与 `gateway/server.ts` 的 `loadAggregateCatalog` **同一个目的**，
- * 但那一份是私有的、且按单个 realm 取。这里为目录接口跨 realm 汇总。
- *
- * ⚠️ 逐家串行 + 单家兜错：一家凭据过期不该让聚合目录整个消失。
+ * 统一拉取某供应商的模型目录：
+ * - 按候选账号集合（+ `buddy` 的 `UPSTREAM_CHAT_BASE`）隔离短 TTL（60s）缓存，避免不同测试夹具串台；
+ * - 并发调用通过 singleflight 合并为 1 次上游请求；
+ * - 健康账号优先，失败自动顺延尝试下一个可用账号（避免第 1 个账号撞 429 拖垮整家目录）；
+ * - 全部失败且非 `forceRefresh` 时，若存在 10 分钟内旧快照则降级返回，防止整组模型突然消失。
  */
-async function loadAggregateCatalogForModels(
-  env: Env,
-  realms: readonly string[],
-  closedProviders: ReadonlySet<string>,
-  disabledModels: ReadonlyMap<string, ReadonlySet<string>>,
-): Promise<ReturnType<typeof buildVirtualModels>> {
-  const catalogs: ProviderCatalog[] = []
-  for (const providerId of providerIds()) {
-    if (providerId === AGGREGATE_PROVIDER_ID) continue
-    const provider = findProvider(providerId)
-    if (provider === undefined || !provider.capabilities.listModels) continue
-    // 用户关闭的家不出现在目录里（与主目录同一条纪律）
-    if (closedProviders.has(providerId)) continue
-    for (const realm of realms) {
+async function fetchProviderModelsWithFallback(input: {
+  env: Env
+  providerId: string
+  candidates: readonly CatalogCandidate[]
+  forceRefresh: boolean
+}): Promise<ProviderModel[]> {
+  const { env, providerId, candidates, forceRefresh } = input
+  if (candidates.length === 0) return []
+
+  const uidKey = candidates.map((c) => `${c.realm ?? ''}:${c.uid}`).sort().join(',')
+  const baseKey = providerId === DEFAULT_PROVIDER ? `${env.UPSTREAM_CHAT_BASE ?? ''}|` : ''
+  const cacheKey = `${providerId}|${baseKey}${uidKey}`
+  const now = Date.now()
+  const cached = providerCatalogCache.get(cacheKey)
+
+  if (!forceRefresh && cached !== undefined && now - cached.fetchedAt < PROVIDER_CATALOG_TTL_MS) {
+    return cached.models
+  }
+
+  if (!forceRefresh) {
+    const inflight = providerCatalogInflight.get(cacheKey)
+    if (inflight !== undefined) return inflight
+  }
+
+  const ordered = [
+    ...candidates.filter((c) => c.healthy),
+    ...candidates.filter((c) => !c.healthy),
+  ]
+  const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
+  if (bound === undefined) {
+    throw new Error(`未知供应商「${providerId}」`)
+  }
+
+  const run = (async (): Promise<ProviderModel[]> => {
+    let lastError: unknown
+    for (const cand of ordered) {
       try {
-        const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-        const accounts = await pool.listAccounts(realm, Date.now())
-        const account = accounts.find(
-          (a) => (a.provider ?? DEFAULT_PROVIDER) === providerId && !a.disabled && a.needsRelogin !== true,
-        )
-        if (account === undefined) continue
-        const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+        const credential = (await cand.pool.getCredential(cand.uid)) as ProviderCredential | undefined
         if (credential === undefined) continue
-        const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-        const models = await bound.listModels(credential, AbortSignal.timeout(20_000))
-        // ⚠️ **必须过滤用户停用的模型**（与主目录 `disabled.has(m.id)` 同一条纪律）。
-        //
-        // 实测缺陷：不过滤时聚合目录列出 **526** 条，而主目录只有 32 条 ——
-        // 差额全是用户**自己在面板里停用**的模型。把它们重新暴露出来，
-        // 等于让用户在聚合路径上又一次看到自己明确关掉的东西，
-        // 而且「停用」这件事在聚合路径上**失效**了。
-        const off = disabledModels.get(providerId)
-        const kept = off === undefined || off.size === 0
-          ? models
-          : models.filter((m) => !off.has(m.id))
-        if (kept.length > 0) catalogs.push({ provider: providerId, models: kept })
-        break // 该家已取到目录，不必再试别的 realm
-      } catch (error) {
-        console.warn(
-          `[aggregate] ${providerId}/${realm} 目录拉取失败：`,
-          error instanceof Error ? error.message : String(error),
+        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
+          bound.listModels(c, AbortSignal.timeout(20_000)),
         )
+        const models = got.value
+        // 防止较早发起的普通请求晚于 forceRefresh 完成、把更新的结果覆盖回旧值
+        const prev = providerCatalogCache.get(cacheKey)
+        const stamp = Date.now()
+        if (prev === undefined || stamp >= prev.fetchedAt) {
+          providerCatalogCache.set(cacheKey, { models, fetchedAt: stamp })
+          if (providerCatalogCache.size > 64) {
+            // 简单容量上限：淘汰最旧条目，避免长跑进程因账号增删无限增长
+            const oldest = providerCatalogCache.keys().next().value
+            if (oldest !== undefined) providerCatalogCache.delete(oldest)
+          }
+        }
+        return models
+      } catch (error) {
+        lastError = error
       }
     }
+
+    // 全部候选均失败：非强制刷新时，允许用 10 分钟内的有效旧快照兜底，避免整组模型闪断消失
+    if (!forceRefresh && cached !== undefined && Date.now() - cached.fetchedAt < PROVIDER_CATALOG_STALE_MAX_MS) {
+      console.warn(
+        `[catalog] ${providerId} 拉取失败，暂用 ${Math.round((Date.now() - cached.fetchedAt) / 1000)}s 前缓存兜底：`,
+        lastError instanceof Error ? lastError.message : String(lastError),
+      )
+      return cached.models
+    }
+
+    throw lastError instanceof Error
+      ? lastError
+      : new Error(String(lastError ?? '模型目录拉取失败'))
+  })()
+
+  if (!forceRefresh) {
+    providerCatalogInflight.set(cacheKey, run)
   }
-  return buildVirtualModels(catalogs)
+  try {
+    return await run
+  } finally {
+    if (providerCatalogInflight.get(cacheKey) === run) {
+      providerCatalogInflight.delete(cacheKey)
+    }
+  }
 }
 
 import {
@@ -233,7 +336,9 @@ import { snapshotCredentialExtras, splitModelName, ProviderError, type ProviderC
 import {
   AGGREGATE_AUTO,
   AGGREGATE_PROVIDER_ID,
+  applyCustomAggregateGroups,
   buildVirtualModels,
+  type CustomAggregateGroup,
   type ProviderCatalog,
 } from './gateway/aggregate.js'
 import { aggregateAliasForBareModel } from './providers/canonical-models.js'
@@ -409,7 +514,7 @@ async function withRefreshRetry<T>(
       return { credential, value: await call(credential) }
     } finally {
       if (snapshotCredentialExtras(credential) !== beforeExtras) {
-        await pool.putCredential(writeUid, credential, Date.now()).catch(() => undefined)
+        await syncCredentialExtras(pool, writeUid, credential, Date.now())
       }
     }
   } catch (error) {
@@ -429,28 +534,29 @@ async function withRefreshRetry<T>(
     const isAuth =
       providerId === 'codearts'
         ? isCodeArtsAuthFailure(0, message)
-        : providerId === 'croli'
-          ? !/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(message)
-            && /auth_error|unauthor|session_expired|invalid.?token|token.?expir|expired|\b401\b/i.test(message)
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|APIG\.0602|\b401\b|\b403\b/i.test(
+        : providerId === 'lobsterai' && /lobsterai_account_restricted|\[40302\]|账号受限/i.test(message)
+          ? false
+          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|\b401\b|\b403\b/i.test(
               message,
             )
     if (!isAuth) throw error
 
-    const provider = findProvider(providerId)
+    const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
     if (provider?.refresh === undefined) throw error
 
     let fresh: ProviderCredential
     try {
       fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
     } catch (refreshErr) {
-      if (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr)) {
+      if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
         const storageUid =
           credential.uid.startsWith(`${providerId}:`) ? credential.uid : `${providerId}:${credential.uid}`
         const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-        const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now()).catch(() => false)
+        const revoked = isRefreshRevokedError(refreshErr)
+        const opts = revoked ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true }
+        const marked = await pool.markNeedsRelogin(storageUid, reason, Date.now(), opts).catch(() => false)
         if (!marked && storageUid !== credential.uid) {
-          await pool.markNeedsRelogin(credential.uid, reason, Date.now()).catch(() => false)
+          await pool.markNeedsRelogin(credential.uid, reason, Date.now(), opts).catch(() => false)
         }
       }
       throw refreshErr
@@ -462,7 +568,7 @@ async function withRefreshRetry<T>(
       return { credential: fresh, value: await call(fresh) }
     } finally {
       if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
-        await pool.putCredential(writeUid, fresh, Date.now()).catch(() => undefined)
+        await syncCredentialExtras(pool, writeUid, fresh, Date.now())
       }
     }
   }
@@ -540,7 +646,40 @@ async function persistProviderCredential(
   )
   await pool.revive(storageUid, now)
   await pool.putCredential(storageUid, credential, now)
-  return { done: true, provider: providerId, uid: storageUid, nickname: credential.nickname, realm }
+
+  // 登录成功后立刻尝试拉一次余额（只读、有界超时，失败不影响登录结果），
+  // 避免用户刚登录看到「0 积分」误以为登录没成功或账号没额度。
+  let credits: number | undefined
+  let balanceError: string | undefined
+  try {
+    const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
+    if (
+      provider?.capabilities.balance
+      && provider.balance !== undefined
+      && credential.extras['authMode'] !== 'api_key'
+    ) {
+      const bal = await provider.balance(credential, AbortSignal.timeout(12_000))
+      credits = bal.total
+      await pool.updateBalance(storageUid, now, {
+        credits: bal.total,
+        expiring: bal.expiring,
+        earliestExpiry: bal.earliestExpiry,
+      }).catch(() => undefined)
+      await pool.clearHardIfRecovered(storageUid, bal.total, now).catch(() => undefined)
+    }
+  } catch (error) {
+    balanceError = (error instanceof Error ? error.message : String(error)).slice(0, 160)
+  }
+
+  return {
+    done: true,
+    provider: providerId,
+    uid: storageUid,
+    nickname: credential.nickname,
+    realm,
+    ...(credits !== undefined ? { credits } : {}),
+    ...(balanceError !== undefined ? { balanceError } : {}),
+  }
 }
 
 /**
@@ -1535,13 +1674,25 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return new Response('Not Found', { status: 404, headers: { ...securityHeaders(), 'x-robots-tag': 'noindex, nofollow', 'content-type': 'text/plain; charset=utf-8' } })
   }
 
-  // ── /favicon.ico：显式返回 204 ──
+  // ── /favicon.ico：返回站点图标（回落 204） ──
   //
   // ⚠️ 浏览器对**每个**页面都会自动请求 `/favicon.ico`（无需 `<link>`）。
   // 此前这个路径落进了下面的鉴权分支：未登录时返回 **401 JSON** ——
-  // 浏览器控制台凭空多一条错误，而这里本来就没有图标可给。
-  // 返回 204 No Content：合法、无内容、无副作用（不暴露任何信息）。
+  // 浏览器控制台凭空多一条错误。现在优先返回嵌入的 SVG 图标；
+  // 图标缺失时回落 204 No Content（合法、无内容、无副作用、不暴露信息）。
   if (path === '/favicon.ico') {
+    const icon = panelAsset('/panel/favicon.svg')
+    if (icon !== undefined) {
+      return new Response(icon.body, {
+        status: 200,
+        headers: {
+          ...securityHeaders(),
+          'content-type': icon.contentType,
+          'cache-control': 'no-cache',
+          'x-robots-tag': 'noindex, nofollow',
+        },
+      })
+    }
     return new Response(null, { status: 204, headers: securityHeaders() })
   }
 
@@ -1884,6 +2035,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const accounts = await pool.listAccounts(realm, now)
       for (const account of accounts) {
         if (singleUid && account.uid !== body.uid) continue
+        if (!singleUid && (account.disabled || account.needsRelogin === true || account.nonRenewable === true)) {
+          continue
+        }
         const providerId = account.provider ?? DEFAULT_PROVIDER
         // ⚠️ 同 cron：buddy 必须用绑定版（它的 balance 闭包依赖 env）。
         const template = findProvider(providerId)
@@ -1932,8 +2086,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           results.push({ uid: account.uid, provider: providerId, ok: true, credits: b.total })
         } catch (error) {
           const errMsg = error instanceof Error ? error.message : String(error)
-          if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
-            await pool.markNeedsRelogin(account.uid, errMsg, now).catch(() => false)
+          if (shouldMarkNeedsReloginForRefresh(providerId, error)) {
+            await pool
+              .markNeedsRelogin(
+                account.uid,
+                errMsg,
+                now,
+                isRefreshRevokedError(error) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+              )
+              .catch(() => false)
           }
           // ⚠️ 失败**不写 0**：查不到 ≠ 没钱了。
           results.push({
@@ -1986,9 +2147,25 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       mode?: string
     }
     const providerId = body.provider ?? ''
+    // ⚠️ 能力声明为 login:false 的家（codearts/trae/lobsterai/minimax 等）不得从 API
+    // 发起登录：面板已按 capabilities.login 隐藏入口，但直接调端点仍会走进历史遗留分支，
+    // 产生「声明不可行却看起来能发起」的不一致。
+    const declared = findProvider(providerId)
+    if (declared !== undefined && declared.capabilities.login === false) {
+      return json(
+        {
+          error: {
+            message: declared.capabilities.loginBlockedReason
+              ?? `供应商「${providerId}」不支持从本服务发起登录，请导入凭据`,
+            type: 'login_not_supported',
+          },
+        },
+        403,
+      )
+    }
     // ⚠️ 会话分片必须与**账号将要落入的分片**一致，否则轮询时找不到会话
     //（轮询按 realm 逐个分片查，见 `/admin/providers/login/poll`）。
-    const loginRealm = body.realm ?? (providerId === WORKBUDDY_INTL.id ? 'global' : 'cn')
+    const loginRealm = providerId === WORKBUDDY_INTL.id ? 'global' : (body.realm ?? 'cn')
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(loginRealm))
 
     // ── Qoder（国际版 / 中国版：协议同一份，仅产品配置不同）──
@@ -2017,8 +2194,16 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const { startZcodeLogin } = await import('./providers/zcode.js')
       const flow = await startZcodeLogin(AbortSignal.timeout(20_000))
       const state = crypto.randomUUID()
-      await pool.saveLoginSession(state, { provider: 'zcode', kind: 'zcode', flow }, Date.now() + 15 * 60 * 1000)
-      return json({ ok: true, provider: 'zcode', state, authUrl: flow.authorizeUrl })
+      const now = Date.now()
+      const expiresInMs = typeof flow.expiresAt === 'number' && flow.expiresAt > 0
+        ? Math.max(60_000, Math.min(15 * 60_000, flow.expiresAt * 1000 - now))
+        : 15 * 60_000
+      await pool.saveLoginSession(
+        state,
+        { provider: 'zcode', kind: 'zcode', flow },
+        now + expiresInMs + 30_000,
+      )
+      return json({ ok: true, provider: 'zcode', state, authUrl: flow.authorizeUrl, expiresInMs })
     }
     // ── codearts（华为云码道）：浏览器回跳式 ticket 流程 ──
     //
@@ -2475,40 +2660,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         )
       }
     }
-    // ── croli（鳄鱼头）：Clerk OAuth 2.0 + PKCE（支持未注册用户在授权页直接注册 + 粘贴回调 URL/code） ──
-    if (providerId === 'croli') {
-      const { startCroliOAuthLogin } = await import('./providers/croli.js')
-      try {
-        const started = await startCroliOAuthLogin()
-        const state = crypto.randomUUID()
-        const ttlMs = 10 * 60 * 1000
-        await pool.saveLoginSession(
-          state,
-          {
-            provider: 'croli',
-            kind: 'croli-oauth',
-            realm: loginRealm,
-            verifier: started.verifier,
-            redirectUri: started.redirectUri,
-            clientId: started.clientId,
-            expectedState: started.state,
-            createdAt: Date.now(),
-          },
-          Date.now() + ttlMs,
-        )
-        return json({
-          ok: true,
-          provider: 'croli',
-          state,
-          authUrl: started.url,
-          callbackMode: 'paste',
-          realm: loginRealm,
-          expiresInMs: ttlMs,
-        })
-      } catch (error) {
-        return jsonError(502, error instanceof Error ? error.message : String(error), 'login_start_failed')
-      }
-    }
     // ── doubaowork（字节豆包工作 / 小豆）：纯 HTTP 扫码登录 ──
     if (providerId === 'doubaowork') {
       const { startDoubaoWorkQrLogin } = await import('./providers/doubaowork.js')
@@ -2547,195 +2698,6 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       `供应商「${providerId}」不支持从本服务发起登录（${providerId === DEFAULT_PROVIDER ? '请用 /admin/login/start' : '请粘贴凭据导入'}）`,
       'login_unsupported',
     )
-  }
-
-  // ── croli Clerk OAuth 第 2 步：提交回调 URL 或授权码 code（自动 bootstrap 开户） ──
-  if (path === '/admin/providers/login/croli/complete' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
-      state?: string
-      callbackInput?: string
-      realm?: string
-    }
-    const state = typeof body.state === 'string' ? body.state.trim() : ''
-    const callbackInput = typeof body.callbackInput === 'string' ? body.callbackInput.trim() : ''
-    if (state === '' || callbackInput === '') {
-      return jsonError(400, '请提供登录会话 state 与回调链接（或授权码 code）', 'invalid_croli_callback')
-    }
-    const now = Date.now()
-    const saved = await findLoginSession(env, state)
-    if (saved === undefined || saved.payload['kind'] !== 'croli-oauth') {
-      return jsonError(404, '登录会话不存在或已过期，请重新发起 Croli 授权登录', 'session_not_found')
-    }
-    const verifier = sessionString(saved.payload, 'verifier')
-    const redirectUri = sessionString(saved.payload, 'redirectUri')
-    const clientId = sessionString(saved.payload, 'clientId')
-    const expectedState = sessionString(saved.payload, 'expectedState')
-    try {
-      const { completeCroliOAuthLogin, croliProvider, ensureCroliDeviceAndKey } = await import('./providers/croli.js')
-      const { getCroliEgressPool, pickLeastLoadedCroliEgress, resolveCroliEgress } = await import('./providers/egress.js')
-      // 若已配置多 VPS 出口池，按当前已有 Croli 账号分布挑选负载最轻的出口节点，
-      // 让新号从 OAuth 换票、设备注册到首次开户全程固定走同一台 VPS 出口。
-      let assignedEgress: { url: string; label: string } | null = null
-      if (getCroliEgressPool().length > 0) {
-        try {
-          const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
-          const existingAccounts = await cnPool.listAccounts('cn', now)
-          const usedUrls: string[] = []
-          for (const a of existingAccounts) {
-            if ((a.provider ?? DEFAULT_PROVIDER) !== 'croli') continue
-            const c = (await cnPool.getCredential(a.uid)) as ProviderCredential | undefined
-            if (c) usedUrls.push(resolveCroliEgress(c).url)
-          }
-          assignedEgress = pickLeastLoadedCroliEgress(usedUrls)
-        } catch {
-          // 负载统计失败时回落默认分配，不阻断登录
-        }
-      }
-      const credential = await completeCroliOAuthLogin(
-        {
-          callbackInput,
-          verifier,
-          ...(expectedState ? { state: expectedState } : {}),
-          ...(redirectUri ? { redirectUri } : {}),
-          ...(clientId ? { clientId } : {}),
-          ...(assignedEgress ? { egressProxy: assignedEgress.url, egressLabel: assignedEgress.label } : {}),
-        },
-        AbortSignal.timeout(20_000),
-      )
-      // 先完成原生设备注册 + relay/search 换取 csk_ 并把设备密钥一并持久化，避免重启后重复消耗 3 台设备名额
-      await ensureCroliDeviceAndKey(credential, AbortSignal.timeout(15_000)).catch(() => undefined)
-      // 再尝试查余额（新号自动触发 404 → /credits/v1/account/bootstrap 开户，失败不阻断登录）
-      const initialBalance = await croliProvider
-        .balance!(credential, AbortSignal.timeout(15_000))
-        .catch(() => undefined)
-      const persisted = await persistProviderCredential(env, credential, now)
-      await saved.pool.removeLoginSession(state)
-      if (initialBalance !== undefined && typeof persisted['uid'] === 'string') {
-        const targetRealm = typeof persisted['realm'] === 'string' ? persisted['realm'] : 'cn'
-        await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(targetRealm))
-          .updateBalance(persisted['uid'], now, {
-            credits: initialBalance.total,
-            expiring: initialBalance.expiring,
-            earliestExpiry: initialBalance.earliestExpiry,
-          })
-          .catch(() => {})
-      }
-      return json({
-        ...persisted,
-        ...(initialBalance !== undefined ? { credits: initialBalance.total } : {}),
-      })
-    } catch (error) {
-      return jsonError(
-        400,
-        error instanceof Error ? error.message : String(error),
-        'croli_oauth_complete_failed',
-      )
-    }
-  }
-
-  // ── Croli 我的设备管理（查看已绑设备与一键移除，无需开启桌面端） ──
-  if (path === '/admin/providers/croli/devices' && request.method === 'GET') {
-    const uid = (url.searchParams.get('uid') ?? '').trim()
-    const realm = url.searchParams.get('realm') === 'global' ? 'global' : 'cn'
-    if (!uid) return jsonError(400, 'uid 必填', 'missing_uid')
-    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
-    if (credential === undefined) {
-      return jsonError(404, '账号不存在或缺少凭据', 'account_not_found')
-    }
-    try {
-      const { listCroliDevices } = await import('./providers/croli.js')
-      const { getCroliEgressPool, maskEgressUrl, resolveCroliEgress } = await import('./providers/egress.js')
-      const { credential: activeCred, value } = await withRefreshRetry(env, pool, 'croli', credential, (c) =>
-        listCroliDevices(c, AbortSignal.timeout(20_000)),
-      )
-      const currentEgress = resolveCroliEgress(activeCred)
-      const egressPool = getCroliEgressPool().map((n) => ({ url: maskEgressUrl(n.url), rawKey: n.url, label: n.label }))
-      return json({
-        ...value,
-        egress: {
-          url: maskEgressUrl(currentEgress.url),
-          rawKey: currentEgress.url,
-          label: currentEgress.label,
-        },
-        egressPool,
-      })
-    } catch (error) {
-      const status = error instanceof ProviderError && error.httpStatus >= 400 ? error.httpStatus : 502
-      return jsonError(
-        status,
-        error instanceof Error ? error.message : String(error),
-        'croli_devices_list_failed',
-      )
-    }
-  }
-
-  // ── Croli 固定出口节点切换（多 VPS 一号一 IP 分流） ──
-  if (path === '/admin/providers/croli/egress' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
-      uid?: string
-      realm?: string
-      egressProxy?: string
-    }
-    const uid = typeof body.uid === 'string' ? body.uid.trim() : ''
-    const realm = body.realm === 'global' ? 'global' : 'cn'
-    const rawProxy = typeof body.egressProxy === 'string' ? body.egressProxy.trim() : ''
-    if (!uid || !rawProxy) {
-      return jsonError(400, '请提供账号 uid 与目标出口节点', 'missing_params')
-    }
-    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
-    if (credential === undefined) {
-      return jsonError(404, '账号不存在或缺少凭据', 'account_not_found')
-    }
-    const { getCroliEgressPool, maskEgressUrl, normalizeEgressUrl } = await import('./providers/egress.js')
-    const allowed = getCroliEgressPool()
-    const matched = allowed.find((n) => n.url === rawProxy || maskEgressUrl(n.url) === rawProxy)
-    const targetUrl = matched ? matched.url : normalizeEgressUrl(rawProxy)
-    if (!targetUrl || (allowed.length > 0 && !matched)) {
-      return jsonError(400, '所选出口节点不在当前已配置的出口池中', 'invalid_egress')
-    }
-    const label = matched?.label ?? (targetUrl === 'direct' ? '本机直连' : maskEgressUrl(targetUrl))
-    credential.extras['egressProxy'] = targetUrl
-    credential.extras['egressLabel'] = label
-    await pool.putCredential(uid, credential, Date.now())
-    return json({
-      ok: true,
-      egress: { url: maskEgressUrl(targetUrl), rawKey: targetUrl, label },
-    })
-  }
-
-  if (path === '/admin/providers/croli/devices/remove' && request.method === 'POST') {
-    const body = (await request.json().catch(() => ({}))) as {
-      uid?: string
-      realm?: string
-      deviceId?: string
-    }
-    const uid = typeof body.uid === 'string' ? body.uid.trim() : ''
-    const realm = body.realm === 'global' ? 'global' : 'cn'
-    const deviceId = typeof body.deviceId === 'string' ? body.deviceId.trim() : ''
-    if (!uid || !deviceId) {
-      return jsonError(400, '请提供账号 uid 与要移除的 deviceId', 'missing_params')
-    }
-    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
-    if (credential === undefined) {
-      return jsonError(404, '账号不存在或缺少凭据', 'account_not_found')
-    }
-    try {
-      const { removeCroliDevice } = await import('./providers/croli.js')
-      const { value } = await withRefreshRetry(env, pool, 'croli', credential, (c) =>
-        removeCroliDevice(c, deviceId, AbortSignal.timeout(20_000)),
-      )
-      return json(value)
-    } catch (error) {
-      const status = error instanceof ProviderError && error.httpStatus >= 400 ? error.httpStatus : 502
-      return jsonError(
-        status,
-        error instanceof Error ? error.message : String(error),
-        'croli_device_remove_failed',
-      )
-    }
   }
 
   // ── loomy 短信登录第 2 步：提交验证码 ──
@@ -2912,16 +2874,44 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         return json(result)
       }
       if (saved.payload['kind'] === 'qoder') {
-        const { pollQoderLogin } = await import('./providers/qoder.js')
-        const credential = await pollQoderLogin(saved.payload['session'] as never, AbortSignal.timeout(20_000))
-        if (credential === undefined) return json({ done: false, message: '等待授权中…' })
-        return json(await persistProviderCredential(env, credential, now))
+        const { pollQoderLogin, fetchQoderUserNickname } = await import('./providers/qoder.js')
+        try {
+          const credential = await pollQoderLogin(saved.payload['session'] as never, AbortSignal.timeout(20_000))
+          if (credential === undefined) return json({ done: false, message: '等待授权中…' })
+          // 补一次昵称（失败不阻断登录；设备码响应本身不含用户名）
+          if (credential.nickname === credential.uid) {
+            const variant = credential.provider === 'qodercn' ? 'qodercn' : 'qoder'
+            const nick = await fetchQoderUserNickname(variant, credential, AbortSignal.timeout(10_000))
+            if (nick !== undefined && nick !== '') credential.nickname = nick
+          }
+          const result = await persistProviderCredential(env, credential, now)
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json(result)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const retryable = error instanceof ProviderError && error.retryable === true
+          console.warn(`[login:qoder] 授权轮询失败（retryable=${retryable}）：${message}`)
+          if (retryable) return json({ done: false, message: '等待授权中…' })
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json({ done: false, status: 'failed', message: message || 'Qoder 登录失败，请重新发起' })
+        }
       }
       if (saved.payload['kind'] === 'zcode') {
         const { pollZcodeLogin } = await import('./providers/zcode.js')
-        const credential = await pollZcodeLogin(saved.payload['flow'] as never, AbortSignal.timeout(20_000))
-        if (credential === undefined) return json({ done: false, message: '等待授权中…' })
-        return json(await persistProviderCredential(env, credential, now))
+        try {
+          const credential = await pollZcodeLogin(saved.payload['flow'] as never, AbortSignal.timeout(20_000))
+          if (credential === undefined) return json({ done: false, message: '等待授权中…' })
+          const result = await persistProviderCredential(env, credential, now)
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json(result)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          const retryable = error instanceof ProviderError && error.retryable === true
+          console.warn(`[login:zcode] 授权轮询失败（retryable=${retryable}）：${message}`)
+          if (retryable) return json({ done: false, message: '等待授权中…' })
+          await saved.pool.removeLoginSession(state).catch(() => {})
+          return json({ done: false, status: 'failed', message: message || 'ZCode 登录失败，请重新发起' })
+        }
       }
       // ── loomy：微信扫码（二维码由本服务渲染；扫完可能还要绑手机号） ──
       //
@@ -2959,10 +2949,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         ).catch(() => {})
 
         if (polled.status === 'cancelled') {
+          await bound.removeLoginSession(state).catch(() => {})
           return json({ done: false, status: 'canceled', message: '用户已取消授权，请重新发起' })
         }
         if (polled.status === 'expired') {
-          return json({ done: false, status: 'expired', message: '二维码已失效，请重新发起' })
+          await bound.removeLoginSession(state).catch(() => {})
+          return json({ done: false, status: 'failed', message: '二维码已失效，请重新发起' })
         }
         if (polled.status === 'error') {
           // ⚠️ 网络抖动不当作失败：如实回 waiting，让面板继续轮询
@@ -3224,7 +3216,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           await saved.pool.removeLoginSession(state)
           return json({ done: false, status: 'failed', message: outcome.message })
         }
-        return json(await persistProviderCredential(env, outcome.credential, now))
+        const result = await persistProviderCredential(env, outcome.credential, now)
+        await saved.pool.removeLoginSession(state).catch(() => {})
+        return json(result)
       }
       // ── codearts：浏览器回跳 + ticket 换取凭据 ──
       // `{done:false, status}` 是**约定形状**：面板据此区分「等浏览器」
@@ -3239,7 +3233,12 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         return await pollTraeLogin(env, saved, state, now)
       }
     } catch (error) {
-      return json({ done: false, message: error instanceof Error ? error.message : String(error) })
+      const retryable = error instanceof ProviderError && error.retryable === true
+      return json({
+        done: false,
+        ...(retryable ? {} : { status: 'failed' }),
+        message: error instanceof Error ? error.message : String(error),
+      })
     }
     return json({ done: false, message: '未知的会话类型' })
   }
@@ -3470,6 +3469,10 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         results.push({ uid: account.uid, provider: providerId, ok: false, detail: '账号已禁用' })
         continue
       }
+      if (account.needsRelogin === true) {
+        results.push({ uid: account.uid, provider: providerId, ok: false, skipped: true, detail: '账号需重新登录，跳过签到' })
+        continue
+      }
       const provider = findProvider(providerId)
       if (provider === undefined) {
         results.push({ uid: account.uid, provider: providerId, ok: false, detail: '未知供应商' })
@@ -3478,26 +3481,69 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // 国际版：2026-12-16 起每日签到活动已开放（每日 25 积分 + 里程碑），
       // 先领签到，再保留网页端活跃打卡（每日活跃积分）入队。
       if (isIntlWorkbuddy(account)) {
-        const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+        let credential: ProviderCredential | undefined
+        try {
+          credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+        } catch (error) {
+          results.push({
+            uid: account.uid, provider: providerId, nickname: account.nickname, ok: false,
+            detail: `凭据读取失败：${error instanceof Error ? error.message : String(error)}`,
+          })
+          continue
+        }
         let checkinPart = '未签到'
         let checkinOk = false
+        let checkinManual = false
         let gained: number | undefined
         let alreadyDone = false
-        if (credential !== undefined && provider.capabilities.checkin && provider.checkin !== undefined) {
+        const boundIntl = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
+        if (credential !== undefined && provider.capabilities.checkin && boundIntl.checkin !== undefined) {
           try {
-            const r = await provider.checkin(credential, AbortSignal.timeout(30_000))
-            checkinOk = true
-            alreadyDone = r.alreadyDone
+            let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
+            try {
+              r = await boundIntl.checkin(credential, AbortSignal.timeout(30_000))
+            } catch (err) {
+              if (isCheckinAuthFailure(err) && boundIntl.refresh !== undefined && credential.refreshToken !== '') {
+                try {
+                  credential = await boundIntl.refresh(credential, AbortSignal.timeout(20_000))
+                  await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+                } catch (refreshErr) {
+                  if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                    const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+                    await pool.markNeedsRelogin(
+                      account.uid,
+                      msg,
+                      Date.now(),
+                      isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                    ).catch(() => false)
+                  }
+                  throw refreshErr
+                }
+                r = await boundIntl.checkin(credential, AbortSignal.timeout(30_000))
+              } else {
+                throw err
+              }
+            }
             gained = r.gained
-            checkinPart = r.alreadyDone ? '今日已签到' : `签到成功 +${r.gained} 积分`
-            await pool.noteCheckinDone(account.uid, Date.now()).catch(() => {})
+            alreadyDone = r.alreadyDone
+            if (r.requiresManual === true && !r.alreadyDone) {
+              checkinManual = true
+              checkinPart = `需手动处理：${r.detail}`
+              await pool.noteManualCheckinNotified(account.uid, Date.now()).catch(() => {})
+            } else {
+              checkinOk = true
+              checkinPart = r.alreadyDone ? '今日已签到' : `签到成功 +${r.gained} 积分`
+              const at = Date.now()
+              await pool.noteCheckinDone(account.uid, at).catch(() => {})
+              await pool.noteSuccess(account.uid, at).catch(() => {})
+            }
           } catch (error) {
             checkinPart = `签到失败：${error instanceof Error ? error.message : String(error)}`
           }
         }
         let webagentOk = false
         let webagentPart = ''
-        if (account.lastCheckinDay === cstDay(Date.now())) {
+        if (account.lastIntlChatDay === cstDay(Date.now())) {
           webagentOk = true
           webagentPart = '今日已完成网页端活跃打卡'
         } else {
@@ -3516,6 +3562,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           provider: providerId,
           nickname: account.nickname,
           ok: checkinOk || webagentOk,
+          ...(checkinManual ? { requiresManual: true, skipped: true } : {}),
           alreadyDone,
           ...(gained === undefined ? {} : { gained }),
           detail: `${checkinPart}；${webagentPart}`,
@@ -3533,7 +3580,16 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         })
         continue
       }
-      const credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+      let credential: ProviderCredential | undefined
+      try {
+        credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+      } catch (error) {
+        results.push({
+          uid: account.uid, provider: providerId, ok: false,
+          detail: `凭据读取失败：${error instanceof Error ? error.message : String(error)}`,
+        })
+        continue
+      }
       if (credential === undefined) {
         results.push({ uid: account.uid, provider: providerId, ok: false, detail: '账号缺少凭据' })
         continue
@@ -3541,13 +3597,39 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
       const beforeExtras = snapshotCredentialExtras(credential)
       try {
-        const r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+        let r: Awaited<ReturnType<NonNullable<Provider['checkin']>>>
+        try {
+          r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+        } catch (err) {
+          // 与 cron 同口径：凭据刚好过期时 401/403（含 UpstreamError 与 Raccoon 业务码）自动续期后重签一次
+          if (isCheckinAuthFailure(err) && bound.refresh !== undefined && credential.refreshToken !== '') {
+            try {
+              credential = await bound.refresh(credential, AbortSignal.timeout(20_000))
+              await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+            } catch (refreshErr) {
+              if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+                const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+                await pool.markNeedsRelogin(
+                  account.uid,
+                  msg,
+                  Date.now(),
+                  isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+                ).catch(() => false)
+              }
+              throw refreshErr
+            }
+            r = await bound.checkin!(credential, AbortSignal.timeout(30_000))
+          } else {
+            throw err
+          }
+        }
         // ⚠️ requiresManual（豆包工作只读查询 / 商汤需官网滑块）：没有代签成功，
         // 绝不能写 lastCheckinDay 或 noteSuccess —— 否则面板谎报已签到。
         if (r.requiresManual === true && !r.alreadyDone) {
           results.push({
             uid: account.uid, provider: providerId, nickname: account.nickname,
-            ok: true, skipped: true, requiresManual: true, alreadyDone: false, gained: 0, detail: r.detail,
+            ok: true, skipped: true, requiresManual: true, alreadyDone: false,
+            gained: r.gained, detail: r.detail,
           })
           continue
         }
@@ -3566,7 +3648,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           const at = Date.now()
           await pool.noteCheckinDone(account.uid, at).catch(() => {})
           await pool.noteSuccess(account.uid, at).catch(() => {})
-          // 领到新积分（如商汤 +3000 桌面奖励 / Croli +300）后立刻刷新余额快照，免用户再手动点刷新
+          // 领到新积分后立刻刷新余额快照，免用户再手动点刷新
           if (r.gained > 0 && bound.capabilities.balance && bound.balance !== undefined) {
             try {
               const bal = await bound.balance(credential, AbortSignal.timeout(15_000))
@@ -3588,7 +3670,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         })
       } finally {
         if (snapshotCredentialExtras(credential) !== beforeExtras) {
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, credential, Date.now())
         }
       }
     }
@@ -3622,15 +3704,14 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
 
     for (const account of accounts) {
       if ((account.provider ?? DEFAULT_PROVIDER) !== DEFAULT_PROVIDER) continue
-      if (account.disabled) continue
-      const credential = (await pool.getCredential(account.uid)) as LoginCredential | undefined
-      if (credential === undefined) continue
+      if (account.disabled || account.needsRelogin === true) continue
       try {
         const result = await startRun(env, {
           uid: account.uid,
           nickname: account.nickname,
           realm: account.realm,
-          accessToken: credential.accessToken,
+          // 不在 TaskRunnerDO 持久化明文 accessToken：执行时由 DO 惰性读取最新凭据
+          accessToken: '',
           plan: 'growth',
           // ⚠️ 关键：带上真实对话任务（它们才给积分）。
           // 漏了这个参数，用户点了按钮却拿不到那几个任务的积分。
@@ -3998,6 +4079,51 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     })
   }
 
+  // ── 聚合路由候选总览与自定义排序预览 ──
+  if (path === '/admin/models/aggregate' && request.method === 'GET') {
+    const overview = await loadAggregateOverview(env, 'cn', request.signal)
+    return json({ ok: true, ...overview })
+  }
+
+  // ── 每模型近 30 天单模型扣分窗口实测烧分速率（合并 cn + global 分片） ──
+  if (path === '/admin/models/cost-estimates' && request.method === 'GET') {
+    const now = Date.now()
+    const windowDays = 30
+    const merged = new Map<
+      string,
+      { windows: number; requests: number; totalTokens: number; deltaCredits: number }
+    >()
+    for (const r of ['cn', 'global']) {
+      try {
+        const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(r))
+        const stats = await pool.getModelCostRates(r, now, windowDays)
+        for (const s of stats) {
+          const k = `${s.provider}|${s.model}`
+          const cur = merged.get(k) ?? { windows: 0, requests: 0, totalTokens: 0, deltaCredits: 0 }
+          cur.windows += s.windows
+          cur.requests += s.requests
+          cur.totalTokens += s.totalTokens
+          cur.deltaCredits += s.deltaCredits
+          merged.set(k, cur)
+        }
+      } catch {
+        // 单分片异常不拖垮整体查询
+      }
+    }
+    const models: Record<
+      string,
+      { windows: number; requests: number; totalTokens: number; deltaCredits: number; creditsPer100M: number }
+    > = {}
+    for (const [k, v] of merged.entries()) {
+      models[k] = {
+        ...v,
+        deltaCredits: Math.round(v.deltaCredits * 100) / 100,
+        creditsPer100M: v.totalTokens > 0 ? Math.round(((v.deltaCredits / v.totalTokens) * 100_000_000) * 100) / 100 : 0,
+      }
+    }
+    return json({ ok: true, windowDays, models })
+  }
+
   // ── 路由与调度策略配置 ──
   if (path === '/admin/config/routing' && request.method === 'GET') {
     const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
@@ -4196,76 +4322,33 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 账号按凭据里的 realm 分片存（如 WorkBuddy 国际版的凭据 realm 就是 global），
     // 只查 cn 会让国际版账号「看起来不存在」—— 实测踩到：
     // 面板显示「没有该供应商的账号」，而账号其实好好地存在 global 里。
-    let pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
-    // ⚠️ **逐个账号尝试，而不是取第一个**（实测缺陷，用户报「商汤账号又不行了」）。
-    //
-    // 原实现是 `accounts.find(...)` —— 拿**第一个**该供应商的账号就去拉目录。
-    // 但池里可能有多个账号（实测商汤有 2 个），**第一个恰好是坏号**
-    //（refresh_token 已失效）时，整个目录请求就失败了 —— 而另一个好号
-    // 明明能正常拉取、也正是 `chat`（走 `pick()`，会自动跳过坏号）在用的那个。
-    //
-    // 表现极具误导性：**同一个账号 chat 完全正常，模型列表却报
-    // 「登录态已过期」** —— 用户会以为整个账号废了，实际只是选号策略不一致。
-    //
-    // ⇒ 与 chat 对齐：**健康的账号优先，坏的跳过**。
-    // 只有全部账号都失败时，才回报（并带上最后一个错误供排查）。
-    const candidates: Array<{ pool: DurableObjectStub<AccountPoolDO>; uid: string }> = []
+    const candidates: CatalogCandidate[] = []
+    const now = Date.now()
     for (const realm of ['cn', 'global']) {
       const candidatePool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
-      const accounts = await candidatePool.listAccounts(realm, Date.now())
+      const accounts = await candidatePool.listAccounts(realm, now)
       for (const a of accounts) {
         if ((a.provider ?? DEFAULT_PROVIDER) !== providerId) continue
-        // ⚠️ 跳过明确不可用的账号：它们大概率还是失败，白打上游一次
-        //（也避免在 refresh_token 已失效时反复尝试续期 —— 那是**终态**，
-        // 重试只会浪费一次请求）。判据与 `pick()` 的健康检查保持一致。
-        if (a.disabled === true) continue
-        /**
-         * 🔴 判据必须与 `pick()` **完全一致**（2026-10-21 审查补，M5 指出）。
-         *
-         * 原注释自称「与 `pick()` 的健康检查保持一致」，但只查了三个字段，
-         * **漏了 `restrictedUntil`（上游封号）与 `degradeUntil`（连续业务失败降权）**。
-         * ⇒ 这两种号会被排到队列前面去白打上游，第一步就失败，
-         * 用户看到「模型列表又报登录态过期」，而池里明明有好号。
-         *
-         * 这正是本段注释上一段在描述的那个缺陷（「选号策略不一致」）的**另一半**：
-         * 换了「逐个尝试」解决了「第一个是坏号」，但坏号的**定义**仍然不同。
-         */
-        // ⚠️ 直接复用 `healthy()`，不再手抄一份判据（2026-10-21 审查补，重复实现专项）。
-        // 手抄的代价已经付过一次（漏了 `restrictedUntil`/`degradeUntil`）；
-        // 下次 `healthy()` 加第 6 个维度时，这里会自动跟上，不用靠人记得。
-        if (!healthy(a, Date.now())) continue
-        candidates.push({ pool: candidatePool, uid: a.uid })
+        if (a.disabled === true || a.needsRelogin === true) continue
+        candidates.push({ pool: candidatePool, uid: a.uid, healthy: healthy(a, now), realm })
       }
     }
     if (candidates.length === 0) {
       return json({ provider: providerId, models: [], note: '没有该供应商的可用账号，无法拉取模型目录' })
     }
-    // ⚠️ 只有国内版（buddy）需要绑定 env —— 它允许用 env 覆盖域名便于调试；
-    // 国际版恒用官方域名。
-    const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-    let models: ProviderModel[] | undefined
-    let lastError: unknown
-    for (const cand of candidates) {
-      const credential = (await cand.pool.getCredential(cand.uid)) as ProviderCredential | undefined
-      if (credential === undefined) continue
-      try {
-        // ⚠️ 走续期重试：过期令牌不该让用户看到「凭据坏了」
-        const got = await withRefreshRetry(env, cand.pool, providerId, credential, (c) =>
-          bound.listModels(c, AbortSignal.timeout(20_000)),
-        )
-        models = got.value
-        pool = cand.pool
-        break
-      } catch (error) {
-        // ⚠️ **单个账号失败不终止**：换下一个继续试。
-        // 全部失败时把**最后一个**错误如实回报（不静默、不编造）。
-        lastError = error
-      }
-    }
-    if (models === undefined) {
+    const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+    let models: ProviderModel[]
+    try {
+      models = await fetchProviderModelsWithFallback({
+        env,
+        providerId,
+        candidates,
+        forceRefresh,
+      })
+    } catch (error) {
       return jsonError(
         502,
-        lastError instanceof Error ? lastError.message : String(lastError ?? '模型目录拉取失败'),
+        error instanceof Error ? error.message : String(error ?? '模型目录拉取失败'),
         'list_models_failed',
       )
     }
@@ -4412,7 +4495,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
           b = await balanceFn(providerCred, AbortSignal.timeout(30_000))
         } finally {
           if (snapshotCredentialExtras(providerCred) !== beforeExtras) {
-            await pool.putCredential(a.uid, providerCred, Date.now()).catch(() => undefined)
+            await syncCredentialExtras(pool, a.uid, providerCred, Date.now())
           }
         }
         out.push({
@@ -4513,7 +4596,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     let skippedIneligible = 0
 
     for (const a of accounts) {
-      if (onlyUid !== '' ? a.uid !== onlyUid : a.disabled) continue
+      if (onlyUid !== '' ? a.uid !== onlyUid : (a.disabled || a.needsRelogin === true)) continue
       const credential = (await pool.getCredential(a.uid)) as ProviderCredential | undefined
       const enterpriseId = credential?.extras?.enterpriseId || credential?.extras?.enterprise_id
       const eligible =
@@ -5347,6 +5430,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         coolKind: a.coolKind,
         until: a.until,
         lastCheckinDay: a.lastCheckinDay,
+        lastIntlChatDay: a.lastIntlChatDay,
         // ⚠️ 这几个字段是**验证记账是否发生**的唯一观测口。
         // 不暴露它们就无法确认「网关成功/失败后有没有真的更新池状态」——
         // 而记账失效是静默的（冷却/熔断形同虚设，但表面一切正常）。
@@ -5542,38 +5626,53 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       // 读不到设置就按「都没关」处理 —— 目录功能不该因为偏好读取失败而整体失败
     }
 
+    const forceRefresh = url.searchParams.get('refresh') === '1' || url.searchParams.get('refresh') === 'true'
+    const nowMs = Date.now()
+    const fetchedCatalogs: ProviderCatalog[] = []
+    const disabledModels = new Map<string, Set<string>>()
+
     for (const [providerId, list] of byProvider) {
       // ⚠️ 用户关闭的家直接跳过（不入 errors：那不是**故障**，是用户的**选择**）
       if (userDisabledProviders.has(providerId)) continue
       const provider = findProvider(providerId)
       if (provider === undefined || !provider.capabilities.listModels) continue
-      const picked = list.find((x) => !x.account.disabled && x.account.needsRelogin !== true)
-      if (picked === undefined) continue
-      // ⚠️ 用**该账号自己分片**的 stub 取凭据与停用列表
-      const pool = pools.get(picked.realm)
-      if (pool === undefined) continue
-      const credential = (await pool.getCredential(picked.account.uid)) as ProviderCredential | undefined
-      if (credential === undefined) continue
+
+      const candidates: CatalogCandidate[] = []
+      for (const x of list) {
+        if (x.account.disabled || x.account.needsRelogin === true) continue
+        const p = pools.get(x.realm)
+        if (p === undefined) continue
+        candidates.push({ pool: p, uid: x.account.uid, healthy: healthy(x.account, nowMs), realm: x.realm })
+      }
+      if (candidates.length === 0) continue
 
       // ⚠️ 停用列表是**按供应商**存的，但存在各自 realm 的分片里。
       // 合并两边，否则「国际版关掉的模型」在国内分片里查不到、会重新冒出来。
       const disabled = new Set<string>()
       for (const p of pools.values()) {
-        for (const id of await p.getDisabledModels(providerId)) disabled.add(id)
+        try {
+          for (const id of await p.getDisabledModels(providerId)) disabled.add(id)
+        } catch {
+          // ignore
+        }
       }
+      if (disabled.size > 0) disabledModels.set(providerId, disabled)
       disabledTotal += disabled.size
 
       try {
-        const bound = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : provider
-        // ⚠️ 走**续期重试**：过期的令牌不该让整家从目录里消失。
-        // 实测踩到：raccoon 的 access token 过期后，/v1/models 直接把它
-        // 归到 errors 里，客户端看到的是「这家没有模型」——
-        // 而它其实只需要续期一次就恢复。
-        const { value: models } = await withRefreshRetry(env, pool, providerId, credential, (c) =>
-          bound.listModels(c, AbortSignal.timeout(20_000)),
-        )
-        for (const m of models) {
-          if (disabled.has(m.id)) continue
+        // 走短 TTL 缓存 + singleflight + 健康优先逐号回退 + 失败旧快照兜底；
+        // 并直接复用本次结果构建下面的 aggregate/* 虚拟模型（消除双倍上游请求）。
+        const models = await fetchProviderModelsWithFallback({
+          env,
+          providerId,
+          candidates,
+          forceRefresh,
+        })
+        const kept = disabled.size === 0 ? models : models.filter((m) => !disabled.has(m.id))
+        if (kept.length > 0 && providerId !== AGGREGATE_PROVIDER_ID) {
+          fetchedCatalogs.push({ provider: providerId, models: kept })
+        }
+        for (const m of kept) {
           const base = m as unknown as Record<string, unknown>
           // ⚠️ **目录里一律带 `provider/` 前缀**（用户要求「加上前缀，方便区分」）。
           //
@@ -5601,31 +5700,28 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       }
     }
 
-    // ── 聚合 provider 的虚拟模型（用户要求「同步聚合模型功能」）──
+    // ── 聚合 provider 的虚拟模型（直接复用上面主循环已拉取的 fetchedCatalogs，零重复请求） ──
     //
     // ⚠️ 它**不是注册表里的 Provider**（见 `gateway/aggregate.ts` 文件头），
     // 故不会被上面那个 `byProvider` 循环列出来 —— 必须在这里显式追加，
     // 否则用户看不到 `aggregate/auto` 与各规范名。
-    //
-    // ⚠️ 单家失败只跳过它（`loadAggregateCatalogForModels` 内部逐家兜错）：
-    // 聚合目录缺席不该让**整个** `/v1/models` 失败。
-    // ⚠️ 读齐**每家的停用模型**（与主目录同源：都存在各自 realm 的分片里；供聚合目录与统一模型共用）。
-    const disabledModels = new Map<string, Set<string>>()
-    for (const providerId of providerIds()) {
-      const set = new Set<string>()
-      for (const p of pools.values()) {
+    try {
+      let customGroups: CustomAggregateGroup[] = []
+      let hiddenGroups: string[] = []
+      if (env.ACCOUNT_POOL !== undefined) {
         try {
-          for (const id of await p.getDisabledModels(providerId)) set.add(id)
+          const cnPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn'))
+          const cfg = await cnPool.getRoutingConfig()
+          customGroups = cfg.aggregateCustomGroups ?? []
+          hiddenGroups = cfg.aggregateHiddenGroups ?? []
         } catch {
-          // ignore
+          // 瞬时失败仅回落内置分组
         }
       }
-      if (set.size > 0) disabledModels.set(providerId, set)
-    }
-
-    try {
-      const virtuals = await loadAggregateCatalogForModels(
-        env, realms, userDisabledProviders, disabledModels,
+      const virtuals = applyCustomAggregateGroups(
+        buildVirtualModels(fetchedCatalogs),
+        fetchedCatalogs,
+        { customGroups, hiddenGroups },
       )
       // `auto` 放最前（它是「不指定模型」的入口）
       // ⚠️ `name` **必须给**：面板「模型」页有「名称」列，
@@ -5772,79 +5868,17 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     if (denied !== undefined) return denied
 
     // 模型 `6004 / 14003` 逐级降级链（默认关闭，关闭时 0 额外开销）
-    let fallbackCfg: { enabled: boolean; map: Record<string, string[]> } | undefined
-    try {
-      const rc = await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).getRoutingConfig()
-      if (rc.modelFallbackEnabled === true && rc.modelFallbackMap !== undefined && Object.keys(rc.modelFallbackMap).length > 0) {
-        fallbackCfg = { enabled: true, map: rc.modelFallbackMap }
-      }
-    } catch {}
-
-    if (fallbackCfg === undefined) {
-      const result = await handleChatCompletions(request, env, realm, ctx)
-      // ⚠️ 流式响应必须**原样返回** —— 不要在这里包装或缓冲，
-      // 那会破坏逐字输出并可能超出 CPU 预算。
-      return result.response
-    }
-
-    const rawBodyText = await request.clone().text().catch(() => '')
-    let parsedBody: Record<string, unknown> | undefined
-    try {
-      const obj = JSON.parse(rawBodyText) as unknown
-      if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
-        parsedBody = obj as Record<string, unknown>
-      }
-    } catch {}
-
-    const origModel = typeof parsedBody?.model === 'string' ? parsedBody.model.trim() : ''
-    let currentModel = origModel
-    let currentReq = request
-    const visited = new Set<string>()
-    if (origModel !== '') {
-      visited.add(origModel.toLowerCase())
-      visited.add(splitModelPrefix(origModel).bare.toLowerCase())
-    }
-
-    let hops = 0
-    let lastRes = (await handleChatCompletions(currentReq, env, realm, ctx)).response
-    while (!lastRes.ok && (lastRes.status === 429 || lastRes.status === 503) && parsedBody !== undefined && currentModel !== '') {
-      const errPreview = await lastRes.clone().text().catch(() => '')
-      // 仅对模型限流（6004 / 14003 / rate_limit / 整池冷却）触发降级，绝不对参数错/鉴权错/余额不足降级
-      const isRateOrCool = /6004|14003|rate_limit|cooling|cooldown|no_available_account|全部不可用|限流|冷却/i.test(errPreview)
-      if (!isRateOrCool) break
-
-      const nextModel = resolveNextFallbackModel({
-        currentModel,
-        fallbackMap: fallbackCfg.map,
-        visited,
-        hops,
-        ...(subkeyRecord?.limits.models !== undefined ? { allowedModels: subkeyRecord.limits.models } : {}),
-      })
-      if (nextModel === undefined) break
-
-      hops += 1
-
-      visited.add(nextModel.toLowerCase())
-      visited.add(splitModelPrefix(nextModel).bare.toLowerCase())
-      console.log(`[model-fallback] 模型 ${currentModel} 撞限流/冷却，自动降级至 ${nextModel}`)
-      currentModel = nextModel
-      const nextBody = JSON.stringify({ ...parsedBody, model: nextModel })
-      currentReq = new Request(request.url, {
-        method: request.method,
-        headers: request.headers,
-        body: nextBody,
-        signal: request.signal,
-      })
-      lastRes = (await handleChatCompletions(currentReq, env, realm, ctx)).response
-    }
-
-    if (lastRes.ok && currentModel !== '' && currentModel !== origModel) {
-      const headers = new Headers(lastRes.headers)
-      headers.set('X-FLR-Fallback-From', origModel)
-      headers.set('X-FLR-Served-Model', currentModel)
-      return new Response(lastRes.body, { status: lastRes.status, statusText: lastRes.statusText, headers })
-    }
-    return lastRes
+    // ⚠️ 三条 OpenAI/Anthropic 协议路由共用同一份包装（/v1/chat/completions、
+    // /v1/responses、/v1/messages），否则 Codex/Claude Code 走 fallback 会失效。
+    const allowedModels = subkeyRecord?.limits.models
+    return runWithModelFallback({
+      request,
+      env,
+      realm,
+      ...(ctx !== undefined ? { ctx } : {}),
+      ...(allowedModels !== undefined ? { allowedModels } : {}),
+      call: (req) => handleChatCompletions(req, env, realm, ctx),
+    })
   }
 
   // ── OpenAI **Responses API**（新一代客户端：Codex CLI 等） ──
@@ -5859,9 +5893,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     // 同 Chat 路径：子密钥的模型白名单在这条协议上也要判（否则换个协议就绕过）。
     const denied = await subkeyModelDenied(request, env, subkeyRecord)
     if (denied !== undefined) return denied
-    const result = await handleResponses(request, env, realm, ctx)
-    // 同 Chat 路径：流式响应**原样返回**，不在这里包装或缓冲。
-    return result.response
+    const allowedModels = subkeyRecord?.limits.models
+    return runWithModelFallback({
+      request,
+      env,
+      realm,
+      ...(ctx !== undefined ? { ctx } : {}),
+      ...(allowedModels !== undefined ? { allowedModels } : {}),
+      call: (req) => handleResponses(req, env, realm, ctx),
+    })
   }
 
   // ── Anthropic **Messages API**（Claude Code / Anthropic SDK 原生协议） ──
@@ -5881,8 +5921,15 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const realm = url.searchParams.get('realm') ?? 'cn'
     const denied = await subkeyModelDenied(request, env, subkeyRecord, { anthropic: true })
     if (denied !== undefined) return denied
-    const result = await handleMessages(request, env, realm, ctx)
-    return result.response
+    const allowedModels = subkeyRecord?.limits.models
+    return runWithModelFallback({
+      request,
+      env,
+      realm,
+      ...(ctx !== undefined ? { ctx } : {}),
+      ...(allowedModels !== undefined ? { allowedModels } : {}),
+      call: (req) => handleMessages(req, env, realm, ctx),
+    })
   }
 
   // ── 媒体、视频、混元 3D、联网检索与网页抓取（统一委托 media-router 智能选号、续期容灾与幂等记账） ──
@@ -6018,6 +6065,7 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       if (cl !== null) headers.set('content-length', cl)
       // 让浏览器把它当附件下载（前端仍可用 download 属性覆盖文件名）
       headers.set('content-disposition', 'attachment')
+      headers.set('x-content-type-options', 'nosniff')
       headers.set('cache-control', 'private, max-age=300')
       return new Response(upstream.body, { status: 200, headers })
     } catch (error) {
@@ -6445,6 +6493,93 @@ async function peekOptionalModel(request: Request): Promise<string> {
   }
 }
 
+
+/**
+ * 模型 `6004 / 14003` 逐级降级链的统一包装。
+ *
+ * 默认关闭（`modelFallbackEnabled !== true`）时零额外开销：直接调一次 `call`。
+ * 开启时仅在**首次响应失败且状态码/文案命中限流或整池冷却**才换下一个模型重试；
+ * 重建 Request 时删除旧的 `content-length`（新 body 长度不同，否则上游会截断/400）。
+ */
+async function runWithModelFallback(input: {
+  request: Request
+  env: Env
+  realm: string
+  ctx?: ExecutionContext
+  allowedModels?: string[]
+  call: (req: Request) => Promise<{ response: Response }>
+}): Promise<Response> {
+  const { request, env, realm, allowedModels, call } = input
+  let fallbackCfg: { enabled: boolean; map: Record<string, string[]> } | undefined
+  try {
+    const rc = await env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('cn')).getRoutingConfig()
+    if (rc.modelFallbackEnabled === true && rc.modelFallbackMap !== undefined && Object.keys(rc.modelFallbackMap).length > 0) {
+      fallbackCfg = { enabled: true, map: rc.modelFallbackMap }
+    }
+  } catch {}
+  if (fallbackCfg === undefined) return (await call(request)).response
+
+  const rawBodyText = await request.clone().text().catch(() => '')
+  let parsedBody: Record<string, unknown> | undefined
+  try {
+    const obj = JSON.parse(rawBodyText) as unknown
+    if (obj !== null && typeof obj === 'object' && !Array.isArray(obj)) {
+      parsedBody = obj as Record<string, unknown>
+    }
+  } catch {}
+
+  const origModel = typeof parsedBody?.model === 'string' ? parsedBody.model.trim() : ''
+  let currentModel = origModel
+  let currentReq = request
+  const visited = new Set<string>()
+  if (origModel !== '') {
+    visited.add(origModel.toLowerCase())
+    visited.add(splitModelPrefix(origModel).bare.toLowerCase())
+  }
+
+  let hops = 0
+  let lastRes = (await call(currentReq)).response
+  while (!lastRes.ok && [429, 502, 503].includes(lastRes.status) && parsedBody !== undefined && currentModel !== '') {
+    const errPreview = await lastRes.clone().text().catch(() => '')
+    // 仅对模型限流（6004 / 14003 / rate_limit / 整池冷却）触发降级，绝不对参数错/鉴权错/余额不足降级
+    const isRateOrCool = /6004|14003|rate_limit|cooling|cooldown|no_available_account|全部不可用|限流|冷却/i.test(errPreview)
+    if (!isRateOrCool) break
+
+    const nextModel = resolveNextFallbackModel({
+      currentModel,
+      fallbackMap: fallbackCfg.map,
+      visited,
+      hops,
+      ...(allowedModels !== undefined ? { allowedModels } : {}),
+    })
+    if (nextModel === undefined) break
+
+    hops += 1
+    visited.add(nextModel.toLowerCase())
+    visited.add(splitModelPrefix(nextModel).bare.toLowerCase())
+    console.log(`[model-fallback] 模型 ${currentModel} 撞限流/冷却，自动降级至 ${nextModel}`)
+    currentModel = nextModel
+    const nextBody = JSON.stringify({ ...parsedBody, model: nextModel })
+    const headers = new Headers(request.headers)
+    headers.delete('content-length')
+    currentReq = new Request(request.url, {
+      method: request.method,
+      headers,
+      body: nextBody,
+      signal: request.signal,
+    })
+    lastRes = (await call(currentReq)).response
+  }
+
+  if (lastRes.ok && currentModel !== '' && currentModel !== origModel) {
+    const headers = new Headers(lastRes.headers)
+    headers.set('X-FLR-Fallback-From', origModel)
+    headers.set('X-FLR-Served-Model', currentModel)
+    return new Response(lastRes.body, { status: lastRes.status, statusText: lastRes.statusText, headers })
+  }
+  return lastRes
+}
+
 async function subkeyModelDenied(
   request: Request,
   env: Env,
@@ -6525,11 +6660,14 @@ async function startRun(
   const steps: TaskStep[] = planByName(input.plan, {
     ...(input.includeRealChat === undefined ? {} : { includeRealChat: input.includeRealChat }),
   })
+  // ⚠️ 不把明文 accessToken 持久化到 DO 存储（凭据只允许加密落库，见 AGENTS §7.1）。
+  // TaskRunnerDO 每步在 `context.accessToken === ''` 时会通过 AccountPoolDO.getCredential
+  // 惰性取凭据（顺带总能拿到续期后的最新令牌）。
   const context: RunContext = {
     uid: input.uid,
     nickname: input.nickname,
     realm: input.realm,
-    accessToken: input.accessToken,
+    accessToken: '',
   }
   const stub = env.TASK_RUNNER.get(env.TASK_RUNNER.idFromName(input.uid))
   await stub.start(input.uid, steps, context, input.scheduledAt ?? Date.now(), input.plan)
@@ -6669,7 +6807,7 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
       if (account.disabled) continue
       if (account.needsRelogin === true || account.nonRenewable === true) continue
       const providerId = account.provider ?? DEFAULT_PROVIDER
-      const provider = findProvider(providerId)
+      const provider = providerId === DEFAULT_PROVIDER ? bindBuddy(env) : findProvider(providerId)
       // ⚠️ 没有 `refresh` 的家直接跳过（见函数注释的说明）。
       if (provider?.refresh === undefined) continue
 
@@ -6709,7 +6847,12 @@ async function refreshExpiringCredentials(env: Env, now: number): Promise<void> 
       const expiryKnown = Number.isFinite(expiresAt) && expiresAt > 0
       let due = false
       let reason = ''
-      if (expiryKnown) {
+      if (providerId === 'raccoon') {
+        // Raccoon 按自身 20% 生命周期提前续期，并在 session_capped === 'true' 时停止无效刷新风暴
+        if (credential.extras?.['session_capped'] === 'true') continue
+        due = shouldRefreshRaccoonCredential(credential, now)
+        reason = expiryKnown ? `raccoon 生命周期临近（距过期 ${Math.round((expiresAt - now) / 60_000)} 分钟）` : 'raccoon 到期时间未知'
+      } else if (expiryKnown) {
         // 还没到「提前量」窗口 ⇒ 不动它（避免每个整点都白打一次上游）。
         due = expiresAt - now <= REFRESH_LEAD_MS
         reason = `距过期 ${Math.round((expiresAt - now) / 60_000)} 分钟`
@@ -6899,7 +7042,7 @@ export async function executeAccountBalanceRefresh(
         b = await provider.balance(credential, makeSignal(20_000))
       } finally {
         if (snapshotCredentialExtras(credential) !== beforeBalExtras) {
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, credential, Date.now())
         }
       }
     } catch (error) {
@@ -6908,12 +7051,9 @@ export async function executeAccountBalanceRefresh(
       const isAuth =
         providerId === 'codearts'
           ? isCodeArtsAuthFailure(0, message)
-          : providerId === 'croli'
-            ? !/account_device_limit|device_account_limit|x-croli-device-auth|设备签名|设备上限|已绑定过多|封禁|\bbanned\b/i.test(message)
-              && /auth_error|unauthor|session_expired|invalid.?token|token.?expir|expired|\b401\b/i.test(message)
-            : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
-                message,
-              )
+          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
+              message,
+            )
       if (!isAuth || provider.refresh === undefined) throw error
       console.warn(`[${tag}] ${providerId} ${account.uid} 余额刷新撞鉴权错误，尝试续期：${message}`)
       const fresh =
@@ -6928,7 +7068,7 @@ export async function executeAccountBalanceRefresh(
         b = await provider.balance(fresh, makeSignal(20_000))
       } finally {
         if (snapshotCredentialExtras(fresh) !== beforeFreshExtras) {
-          await pool.putCredential(account.uid, fresh, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, fresh, Date.now())
         }
       }
     }
@@ -6967,7 +7107,7 @@ export async function executeAccountBalanceRefresh(
       const isAuth =
         providerId === 'codearts'
           ? isCodeArtsAuthFailure(0, message)
-          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
+          : /auth_error|unauthor|forbidden|invalid.?token|token.?expir|expired|200003|200009|登录态已失效|凭证已失效|APIG\.0602|APIG\.0301|\b401\b|\b403\b/i.test(
               message,
             )
       if (isAuth && provider.refresh !== undefined) {
@@ -7111,7 +7251,7 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
     for (const account of accounts) {
       if (account.disabled || account.needsRelogin === true) continue
       const isBuddy = (account.provider ?? DEFAULT_PROVIDER) === DEFAULT_PROVIDER
-      // 非 Buddy 账号（商汤 / Croli / Qoder / CodeArts / Loomy / Meoo 等）改由下方
+      // 非 Buddy 账号（商汤 / Qoder / CodeArts / Loomy / Meoo 等）改由下方
       // `runScheduledProviderCheckins` 调用各自原生的 `provider.checkin()`，
       // 绝不误送进只认 WorkBuddy 腾讯接口的 TaskRunnerDO。
       if (!isBuddy) continue
@@ -7161,7 +7301,7 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
       }
     }
 
-    // 所有支持签到的非 Buddy 渠道（商汤 Raccoon +300、Croli +300、Qoder、CodeArts、Loomy、Meoo 等）
+    // 所有支持签到的非 Buddy 渠道（商汤 Raccoon、Qoder、CodeArts、Loomy、Meoo 等）
     // 默认每日自动签到（按 UTC+8 同日去重，401 自动续期重签，签后顺手回写余额快照）。
     try {
       await runScheduledProviderCheckins(env, now, accounts, stub)
@@ -7190,7 +7330,7 @@ async function scheduled(event: ScheduledController, env: Env): Promise<void> {
 
 /**
  * 为所有声明支持签到（`capabilities.checkin === true`）的非 Buddy 供应商执行默认每日自动签到
- *（包括商汤 Raccoon、Croli、Qoder、CodeArts、Loomy、Meoo、DoubaoWork 等）。
+ *（包括商汤 Raccoon、Qoder、CodeArts、Loomy、Meoo、DoubaoWork 等）。
  *
  * - 按北京时间自然日 `cstDay(now)` 去重：当日已成功签到过直接跳过；
  * - 遇到 401 且供应商支持 `refresh` 且凭据含 `refreshToken` 时，自动续期写回后再重签一次；
@@ -7203,10 +7343,6 @@ export async function runScheduledProviderCheckins(
   pool: DurableObjectStub<AccountPoolDO>,
 ): Promise<{ checked: number; skipped: number; failed: number }> {
   const today = cstDay(now)
-  const cstHour = new Date(now + 8 * 3_600_000).getUTCHours()
-  const activeCroliCount = accounts.filter(
-    (a) => !a.disabled && a.needsRelogin !== true && (a.provider ?? DEFAULT_PROVIDER) === 'croli',
-  ).length
   let checked = 0
   let skipped = 0
   let failed = 0
@@ -7220,40 +7356,24 @@ export async function runScheduledProviderCheckins(
     if (provider === undefined || !provider.capabilities.checkin || provider.checkin === undefined) {
       continue
     }
-    if (account.lastCheckinDay === today) {
+    if (account.lastCheckinDay === today || account.lastManualCheckinDay === today) {
       skipped += 1
       continue
     }
 
-    // 多号 Croli 防齐步走风控：当存在多个 Croli 账号且处于上午 08:00~10:59 签到窗口时，
-    // 按 (uid + 今日日期) 确定性错峰分散到 8/9/10 不同小时槽位；11:00 后兜底全签防遗漏。
-    if (providerId === 'croli' && activeCroliCount > 1 && cstHour >= 8 && cstHour <= 10) {
-      let h = 2166136261
-      const seed = `${account.uid}:${today}`
-      for (let i = 0; i < seed.length; i += 1) {
-        h ^= seed.charCodeAt(i)
-        h = Math.imul(h, 16777619)
-      }
-      const targetHour = 8 + ((h >>> 0) % 3)
-      if (cstHour < targetHour) {
-        skipped += 1
-        continue
-      }
+    let credential: ProviderCredential | undefined
+    try {
+      credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
+    } catch (error) {
+      // 单个坏凭据（换密钥/密文损坏）不能中断整批签到
+      failed += 1
+      console.warn(
+        `[cron:checkin:${providerId}] ${account.uid} 读取凭据失败：`,
+        error instanceof Error ? error.message : String(error),
+      )
+      continue
     }
-
-    let credential = (await pool.getCredential(account.uid)) as ProviderCredential | undefined
     if (credential === undefined) continue
-
-    // Croli 纯 csk_ 网关 Key 无 Clerk JWT 无法调积分中心，静默跳过避免每轮刷无效报错
-    if (
-      providerId === 'croli'
-      && !credential.extras['croliAccessToken']
-      && !credential.extras['clerkJwt']
-      && !credential.accessToken.startsWith('eyJ')
-    ) {
-      skipped += 1
-      continue
-    }
 
     try {
       const beforeCheckinExtras = snapshotCredentialExtras(credential)
@@ -7261,22 +7381,50 @@ export async function runScheduledProviderCheckins(
       try {
         result = await provider.checkin(credential, AbortSignal.timeout(30_000))
       } catch (err) {
-        const isAuthFail = err instanceof ProviderError && (err.httpStatus === 401 || err.httpStatus === 403)
-        if (isAuthFail && provider.refresh !== undefined && credential.refreshToken !== '') {
-          credential = await provider.refresh(credential, AbortSignal.timeout(20_000))
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+        if (isCheckinAuthFailure(err) && provider.refresh !== undefined && credential.refreshToken !== '') {
+          try {
+            credential = await provider.refresh(credential, AbortSignal.timeout(20_000))
+            await pool.putCredential(account.uid, credential, Date.now()).catch(() => {})
+          } catch (refreshErr) {
+            if (shouldMarkNeedsReloginForRefresh(providerId, refreshErr)) {
+              const msg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
+              await pool.markNeedsRelogin(
+                account.uid,
+                msg,
+                Date.now(),
+                isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
+              ).catch(() => false)
+            }
+            throw refreshErr
+          }
           result = await provider.checkin(credential, AbortSignal.timeout(30_000))
         } else {
           throw err
         }
       } finally {
         if (snapshotCredentialExtras(credential) !== beforeCheckinExtras) {
-          await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+          await syncCredentialExtras(pool, account.uid, credential, Date.now())
         }
       }
 
       if (result.requiresManual === true && !result.alreadyDone) {
-        // 只读状态查询 / 需人工处理：未实际领取，不记签到日（否则当天 cron 与面板都谎报已签）
+        // 只读状态查询 / 需人工处理：未实际领取，不记签到日（否则当天 cron 与面板都谎报已签），
+        // 但单独记录 lastManualCheckinDay，避免当日每个定时窗口重复探测上游与刷屏日志。
+        await pool.noteManualCheckinNotified?.(account.uid, now)?.catch(() => {})
+        // 若本次同时领到其他奖励（如商汤一次性 +3000 登录奖励），仍回写余额快照
+        if (result.gained > 0 && provider.capabilities.balance && provider.balance !== undefined) {
+          try {
+            const bal = await provider.balance(credential, AbortSignal.timeout(15_000))
+            await pool.updateBalance(account.uid, Date.now(), {
+              credits: bal.total,
+              expiring: bal.expiring,
+              earliestExpiry: bal.earliestExpiry,
+            })
+            await pool.clearHardIfRecovered(account.uid, bal.total, Date.now()).catch(() => {})
+          } catch {
+            // 余额刷新失败不影响已完成的手动签到提示
+          }
+        }
         skipped += 1
         console.log(
           `[cron:checkin:${providerId}] ${account.uid} 需人工处理（未记签到日）：`
@@ -7309,7 +7457,7 @@ export async function runScheduledProviderCheckins(
             // 余额刷新失败不回滚已完成的签到记录
           } finally {
             if (snapshotCredentialExtras(credential) !== beforeExtras) {
-              await pool.putCredential(account.uid, credential, Date.now()).catch(() => undefined)
+              await syncCredentialExtras(pool, account.uid, credential, Date.now())
             }
           }
         }
@@ -7333,8 +7481,8 @@ async function fanOutIntlDailyChat(env: Env, now: number): Promise<number> {
   const today = cstDay(now)
   let queued = 0
   for (const account of accounts) {
-    if (account.disabled || !isIntlWorkbuddy(account)) continue
-    if (account.lastCheckinDay === today) continue
+    if (account.disabled || account.needsRelogin === true || !isIntlWorkbuddy(account)) continue
+    if (account.lastIntlChatDay === today) continue
     try {
       await startRun(env, {
         uid: account.uid, nickname: account.nickname, realm: account.realm, accessToken: '', plan: 'intlDaily',

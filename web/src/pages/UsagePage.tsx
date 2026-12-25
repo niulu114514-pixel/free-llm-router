@@ -1,8 +1,8 @@
 import { Activity, ArrowDownToLine, ArrowUpFromLine, CircleAlert, Clock, Coins } from 'lucide-react'
 import { useState } from 'react'
-import { Area, AreaChart, Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { StatCard } from '@/components/StatCard'
+import { UsageAreaChart, UsageBarChart } from '@/components/UsageCharts'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Empty, Progress, Segmented, Skeleton } from '@/components/ui/misc'
 import { Table, TD, TH, THead, TR } from '@/components/ui/table'
@@ -132,21 +132,12 @@ export function UsagePage() {
             ) : series.length === 0 ? (
               <Empty title="这个时间段还没有请求" />
             ) : (
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={series} margin={{ top: 8, right: 12, left: -12, bottom: 0 }} barCategoryGap="28%" maxBarSize={44}>
-                  <CartesianGrid vertical={false} stroke="var(--border)" />
-                  <XAxis dataKey="label" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted-foreground)', fontSize: 11 }} />
-                  <YAxis tickLine={false} axisLine={false} allowDecimals={false} tick={{ fill: 'var(--muted-foreground)', fontSize: 11 }} />
-                  <Tooltip cursor={{ fill: 'var(--muted)' }} content={<ChartTip />} />
-                  <Bar dataKey="ok" name="成功" stackId="a" fill="var(--chart-1)" />
-                  <Bar dataKey="failed" name="失败" stackId="a" fill="var(--danger)" radius={[4, 4, 0, 0]} />
-                </BarChart>
-              </ResponsiveContainer>
+              <UsageBarChart data={series} />
             )}
           </div>
         </Card>
 
-        <Card>
+        <Card className="min-w-0">
           <CardHeader>
             <div>
               <CardTitle>Token 消耗</CardTitle>
@@ -155,21 +146,7 @@ export function UsagePage() {
             <div className="tabular text-right text-lg font-semibold">{fmtCompact((u?.inputTokens ?? 0) + (u?.outputTokens ?? 0))}</div>
           </CardHeader>
           <div className="h-40 px-2">
-            {u && series.length > 0 && (
-              <ResponsiveContainer width="100%" height="100%">
-                <AreaChart data={series} margin={{ top: 8, right: 12, left: 12, bottom: 0 }}>
-                  <defs>
-                    <linearGradient id="tk" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="var(--chart-2)" stopOpacity={0.35} />
-                      <stop offset="100%" stopColor="var(--chart-2)" stopOpacity={0} />
-                    </linearGradient>
-                  </defs>
-                  <XAxis dataKey="label" hide />
-                  <Tooltip content={<ChartTip tokens />} cursor={{ stroke: 'var(--border)' }} />
-                  <Area type="monotone" dataKey="tokens" name="Token" stroke="var(--chart-2)" strokeWidth={2} fill="url(#tk)" />
-                </AreaChart>
-              </ResponsiveContainer>
-            )}
+            {u && series.length > 0 && <UsageAreaChart data={series} />}
           </div>
           <div className="grid grid-cols-2 gap-3 px-5 pt-2 pb-5">
             <Split label="输入" value={u?.inputTokens ?? 0} total={(u?.inputTokens ?? 0) + (u?.outputTokens ?? 0)} />
@@ -212,32 +189,6 @@ function Split({ label, value, total }: { label: string; value: number; total: n
       <div className="tabular mt-0.5 font-semibold">
         {fmtCompact(value)} <span className="text-muted-foreground text-xs font-normal">{pct(value, total).toFixed(0)}%</span>
       </div>
-    </div>
-  )
-}
-
-function ChartTip({
-  active,
-  payload,
-  label,
-  tokens,
-}: {
-  active?: boolean
-  payload?: { name: string; value: number; color: string }[]
-  label?: string
-  tokens?: boolean
-}) {
-  if (!active || !payload?.length) return null
-  return (
-    <div className="bg-popover rounded-lg border px-3 py-2 text-xs shadow-lg">
-      <div className="mb-1 font-medium">{label}</div>
-      {payload.map((p) => (
-        <div key={p.name} className="text-muted-foreground flex items-center gap-2">
-          <span className="size-2 rounded-sm" style={{ background: p.color }} />
-          {p.name}
-          <span className="tabular text-foreground ml-auto pl-4 font-medium">{tokens ? fmtInt(p.value) : p.value}</span>
-        </div>
-      ))}
     </div>
   )
 }

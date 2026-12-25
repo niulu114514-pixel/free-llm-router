@@ -557,7 +557,7 @@ test('统一模型映射：配置持久化/双池镜像、/v1/models 按在线�
     const rawBody = typeof init?.body === 'string' ? (JSON.parse(init.body) as { model?: string }) : {}
     const model = rawBody.model ?? ''
     upstreamHits.push({ url, model })
-    if (url.includes('copilot.tencent.com') && buddyShouldFail) {
+    if ((url.includes('workbuddy.cn') || url.includes('copilot.tencent.com')) && buddyShouldFail) {
       return new Response(JSON.stringify({ code: 14003, msg: 'Model busy. Please switch models' }), {
         status: 429,
         headers: { 'content-type': 'application/json' },

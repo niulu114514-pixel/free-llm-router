@@ -14,7 +14,7 @@ free-llm-router 用同一份代码支持两种部署形态。先按下表选一�
 | | VPS / Node | Cloudflare Workers |
 |---|---|---|
 | 运维 | 自己维护服务器、HTTPS 和备份 | 基本不用运维，Free 计划即可 |
-| 运行方式 | 单文件 `dist/server.mjs`（约 2.3 MB），Docker / systemd / 前台 | `wrangler deploy` 上传 |
+| 运行方式 | 单文件 `dist/server.mjs`（约 3.3 MB），Docker / systemd / 前台 | `wrangler deploy` 上传 |
 | 数据存储 | 本地 SQLite 文件 `data/router.db` | Durable Objects（SQLite 后端） |
 | 定时任务 | 进程内定时器，重启后恢复未完成的任务 | Cron Trigger + DO alarm |
 | 出口 IP | 你的服务器 IP | Cloudflare 共享出口，个别上游可能拦截（可用[探针](#出口-ip-探针)验证） |

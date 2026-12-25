@@ -116,8 +116,8 @@ export const ZCODE_OAUTH_CLI_INIT_URL = `${ZCODE_ORIGIN}/api/v1/oauth/cli/init`
 export const zcodeOauthCliPollUrl = (flowId: string): string =>
   `${ZCODE_ORIGIN}/api/v1/oauth/cli/poll/${encodeURIComponent(flowId)}`
 
-/** 客户端版本兜底值（升级至 4.1.2，严格三段 semver，绝不发四段 PE 版本）。 */
-export const ZCODE_APP_VERSION_FALLBACK = '4.1.2'
+/** 客户端版本兜底值（升级至 4.2.0，严格三段 semver，绝不发四段 PE 版本）。 */
+export const ZCODE_APP_VERSION_FALLBACK = '4.2.0'
 
 /** 学习自上游的错误码。 */
 export const ZCODE_CONCURRENCY_CODE = '3009'
@@ -127,7 +127,7 @@ export const ZCODE_SUSPENDED_CODE = '3012'
 /**
  * 规范化 ZCode 客户端版本号为严格三段 semver（`major.minor.patch`）。
  *
- * ⚠️ Windows 客户端 PE 文件版本号为四段（如 `4.1.2.1234`），若原样下发给上游
+ * ⚠️ Windows 客户端 PE 文件版本号为四段（如 `4.2.0.1234`），若原样下发给上游
  * 会触发跨代版本校验异常 ⇒ 强制裁为前 3 段，非法输入回退 {@link ZCODE_APP_VERSION_FALLBACK}。
  */
 export function normalizeZcodeSemver(raw?: string): string {
@@ -435,6 +435,30 @@ function readString(source: Record<string, unknown>, keys: readonly string[]): s
 }
 
 /**
+ * 取第一个有效标识字段（**同时接受字符串与数字**）。
+ *
+ * ⚠️ 上游 bigmodel / z.ai 的 `user_id` 在某些账号形态下是**数字**
+ * （如 `user_id: 1234567890`），JWT payload 里的 `user_id` / `sub`
+ * 也可能是数字。只认字符串会把「已拿到合法账号标识」误判成
+ * 「没有 user_id」，导致 ready 后登录失败。
+ *
+ * 数字转成十进制字符串；`NaN` / `Infinity` / 空串一律忽略。
+ */
+function readIdString(source: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = source[key]
+    if (typeof value === 'string' && value.trim().length > 0) return value.trim()
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  }
+  return undefined
+}
+
+/** 是否是普通对象（排除 null / 数组）。 */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+/**
  * 从 JWT 的 payload 段里取字段（**不验签**）。
  *
  * ⚠️ **只用于取账号标识与展示名，绝不作为安全判据。**
@@ -513,8 +537,10 @@ export function parseCredential(input: unknown): ProviderCredential {
   }
 
   const payload = decodeZcodeJwtPayload(jwt)
-  const uid = readString(source, ['user_id', 'userId', 'uid'])
-    ?? (payload === undefined ? undefined : readString(payload, ['user_id', 'userId', 'sub', 'uid']))
+  // ⚠️ `user_id` 可能是数字（bigmodel / z.ai 两种形态都有实测），
+  // 故这里必须用 readIdString，不能用只认字符串的 readString。
+  const uid = readIdString(source, ['user_id', 'userId', 'uid'])
+    ?? (payload === undefined ? undefined : readIdString(payload, ['user_id', 'userId', 'sub', 'uid']))
   if (uid === undefined) {
     throw new ProviderError({
       provider: 'zcode',
@@ -560,6 +586,11 @@ export function parseCredential(input: unknown): ProviderCredential {
 /** 凭据 extras 的键名。 */
 const EXTRA_DEVICE_MID = 'deviceMid'
 const EXTRA_APP_VERSION = 'appVersion'
+/** 登录 ready 响应里的第三方 token（**可选**，仅记录，不参与推理主流程）。 */
+const EXTRA_BIGMODEL_ACCESS_TOKEN = 'bigmodelAccessToken'
+const EXTRA_ZAI_ACCESS_TOKEN = 'zaiAccessToken'
+const EXTRA_BIGMODEL_REFRESH_TOKEN = 'bigmodelRefreshToken'
+const EXTRA_ZAI_REFRESH_TOKEN = 'zaiRefreshToken'
 
 // ── 🔴 本供应商**刻意不实现** `refresh()` ──────────────────────────
 //
@@ -617,10 +648,11 @@ export function buildZcodeHeaders(
     'X-Client-Timezone': 'Asia/Shanghai',
     // ⚠️ **必需**：缺它回 `400 {"code":3001,"msg":"parameter error"}`。
     'X-Device-Mid': credential.extras[EXTRA_DEVICE_MID] ?? credential.uid,
-    // ⚠️ 参考实现硬编码 `win32` / `windows`（官方客户端只在 Windows 上有这条
-    // 通道）。Workers 上没有真实平台可报，**照抄 win32** 而不是报 `linux` ——
-    // 上游可能按平台分池，改成 linux 是没有依据的改动。
-    'X-Platform': 'win32',
+    // ⚠️ 参考实现硬编码 `win32-x64` / `windows`（官方客户端只在 Windows 上
+    // 有这条通道，且 2026-10-25 逐字抓包确认 `X-Platform` 是 `win32-x64`，
+    // 不是旧版写的 `win32`）。Workers 上没有真实平台可报，**照抄 win32-x64**
+    // 而不是报 `linux` —— 上游可能按平台分池，改成 linux 是没有依据的改动。
+    'X-Platform': 'win32-x64',
     'X-Os-Category': 'windows',
     'anthropic-version': '2023-06-01',
   }
@@ -1489,6 +1521,20 @@ export const zcodeProvider: Provider = {
 
 // ─────────────────────────── 设备码登录 ───────────────────────────
 
+/**
+ * ZCode 登录请求的 `X-Platform` 值。
+ *
+ * ⚠️ 上游最新参考实现（`zcode-login.ts:181` / `zcode-upstream.ts` 2026-10-25
+ * 抓包审计）是 **`win32-x64`**，旧版写的 `win32` 与官方客户端不一致。
+ */
+export const ZCODE_LOGIN_PLATFORM = 'win32-x64'
+
+/** 登录流程的可注入选项（测试用；生产调用不传，走全局 fetch 与默认版本）。 */
+export interface ZcodeLoginOptions {
+  fetcher?: typeof fetch
+  appVersion?: string
+}
+
 /** 一次登录流程的状态。 */
 export interface ZcodeLoginFlow {
   flowId: string
@@ -1497,6 +1543,19 @@ export interface ZcodeLoginFlow {
   /** 发起流程用的 CLI 会话密钥（作为 ③ 的 Bearer）。 */
   flowSecret: string
   pollIntervalSec: number
+  /** 轮询令牌（仅诊断；③ 不要求带上它，见上游参考实现注释）。 */
+  pollToken?: string
+  /** 流程过期时刻（Unix 秒；0 表示上游未给）。 */
+  expiresAt?: number
+  /**
+   * 本次登录固定下来的设备标识。
+   *
+   * ⚠️ 在 `startZcodeLogin` 生成并随 flow 持久化：面板每 3 秒独立轮询，
+   * 若每次 poll 现生成 UUID，重试/重复轮询会让同一账号落到不同 `X-Device-Mid`。
+   */
+  deviceMid?: string
+  /** 本次登录使用的客户端版本（init 与 poll 必须一致）。 */
+  appVersion?: string
 }
 
 /** 生成 CLI 会话密钥（官方 `randomBytes(32).toString('hex')`）。 */
@@ -1518,22 +1577,37 @@ export function generateFlowSecret(): string {
  * ⚠️ `Authorization` 里的 Bearer 是**我们自己生成的会话密钥**，
  * 不是用户凭据 —— 官方就是这么做的（`src/zcode-login.ts:155-161`）。
  */
-export async function startZcodeLogin(signal: AbortSignal): Promise<ZcodeLoginFlow> {
+export async function startZcodeLogin(
+  signal: AbortSignal,
+  options: ZcodeLoginOptions = {},
+): Promise<ZcodeLoginFlow> {
+  const fetchImpl = options.fetcher ?? fetch
   const flowSecret = generateFlowSecret()
-  const appVersion = ZCODE_APP_VERSION_FALLBACK
-  const res = await fetch(ZCODE_OAUTH_CLI_INIT_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${flowSecret}`,
-      'Content-Type': 'application/json',
-      'User-Agent': `ZCode/${appVersion}`,
-      'HTTP-Referer': ZCODE_ORIGIN,
-      'X-ZCode-App-Version': appVersion,
-      'X-Platform': 'win32',
-    },
-    body: JSON.stringify({ provider: 'bigmodel' }),
-    signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
-  })
+  const appVersion = normalizeZcodeSemver(options.appVersion ?? ZCODE_APP_VERSION_FALLBACK)
+  const deviceMid = crypto.randomUUID()
+  let res: Response
+  try {
+    res = await fetchImpl(ZCODE_OAUTH_CLI_INIT_URL, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${flowSecret}`,
+        'Content-Type': 'application/json',
+        'User-Agent': `ZCode/${appVersion}`,
+        'HTTP-Referer': ZCODE_ORIGIN,
+        'X-ZCode-App-Version': appVersion,
+        // ⚠️ 官方最新是 win32-x64（不是旧版的 win32）。
+        'X-Platform': ZCODE_LOGIN_PLATFORM,
+      },
+      body: JSON.stringify({ provider: 'bigmodel' }),
+      signal: signal.aborted ? signal : AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+    })
+  } catch (error) {
+    throw new ProviderError({
+      provider: 'zcode',
+      retryable: true,
+      message: `无法连接 ZCode 授权服务：${error instanceof Error ? error.message : String(error)}`,
+    })
+  }
   const text = await res.text().catch(() => '')
   if (!res.ok) {
     throw new ProviderError({
@@ -1543,35 +1617,63 @@ export async function startZcodeLogin(signal: AbortSignal): Promise<ZcodeLoginFl
       message: `ZCode 授权初始化失败（HTTP ${res.status}）：${text.slice(0, 200)}`,
     })
   }
-  let parsed: {
-    data?: { flow_id?: unknown; authorize_url?: unknown; poll_interval_sec?: unknown }
-  }
+  let parsed: unknown
   try {
-    parsed = JSON.parse(text) as typeof parsed
+    parsed = JSON.parse(text)
   } catch {
     throw new ProviderError({
       provider: 'zcode',
       message: `ZCode 授权初始化响应不是 JSON：${text.slice(0, 200)}`,
     })
   }
-  const flowId = parsed.data?.flow_id
-  const authorizeUrl = parsed.data?.authorize_url
-  if (typeof flowId !== 'string' || flowId.length === 0) {
-    throw new ProviderError({ provider: 'zcode', message: 'ZCode 授权初始化响应缺 flow_id' })
+  const envelope = isRecord(parsed) ? parsed : {}
+  const data = isRecord(envelope['data']) ? envelope['data'] : {}
+  const flowId = readIdString(data, ['flow_id'])
+  const authorizeUrl = readString(data, ['authorize_url'])
+  if (flowId === undefined) {
+    const upstreamMsg = readString(envelope, ['msg', 'message'])
+    const code = envelope['code']
+    const detail = upstreamMsg
+      ?? (code === undefined ? undefined : `code=${String(code)}`)
+      ?? text.slice(0, 160)
+    throw new ProviderError({
+      provider: 'zcode',
+      message: `ZCode 授权初始化响应缺 flow_id：${detail}`,
+    })
   }
-  if (typeof authorizeUrl !== 'string' || !authorizeUrl.startsWith('https://')) {
-    throw new ProviderError({ provider: 'zcode', message: 'ZCode 授权初始化响应缺合法的 authorize_url' })
+  if (authorizeUrl === undefined || !authorizeUrl.startsWith('https://')) {
+    throw new ProviderError({
+      provider: 'zcode',
+      message: 'ZCode 授权初始化响应缺合法的 authorize_url',
+    })
   }
-  const rawInterval = parsed.data?.poll_interval_sec
-  const pollIntervalSec = typeof rawInterval === 'number' && rawInterval >= 1 ? rawInterval : 2
-  return { flowId, authorizeUrl, flowSecret, pollIntervalSec }
+  const rawInterval = data['poll_interval_sec']
+  const pollIntervalSec = typeof rawInterval === 'number'
+    && Number.isFinite(rawInterval) && rawInterval >= 1
+    ? rawInterval
+    : 2
+  const rawExpires = data['expires_at']
+  const expiresAt = typeof rawExpires === 'number' && Number.isFinite(rawExpires)
+    ? rawExpires
+    : 0
+  const pollToken = readString(data, ['poll_token'])
+  return {
+    flowId,
+    authorizeUrl,
+    flowSecret,
+    pollIntervalSec,
+    ...(pollToken === undefined ? {} : { pollToken }),
+    expiresAt,
+    deviceMid,
+    appVersion,
+  }
 }
 
 /**
  * 第二步：轮询一次。
  *
  * ⚠️ **HTTP 4xx（除 408/429）才是终态失败；5xx 与网络错误继续重试。**
- * 官方原实现：`status >= 400 && status < 400+... && status !== 408 && status !== 429`
+ * 官方原实现：`status >= 400 && status < 500 && status !== 408 && status !== 429`
  * （`src/zcode-login.ts:266-276`）。
  *
  * @returns `undefined` 表示「继续等」（pending）；否则是解析好的凭据。
@@ -1579,11 +1681,15 @@ export async function startZcodeLogin(signal: AbortSignal): Promise<ZcodeLoginFl
 export async function pollZcodeLogin(
   flow: ZcodeLoginFlow,
   signal: AbortSignal,
+  options: ZcodeLoginOptions = {},
 ): Promise<ProviderCredential | undefined> {
-  const appVersion = ZCODE_APP_VERSION_FALLBACK
+  const fetchImpl = options.fetcher ?? fetch
+  const appVersion = normalizeZcodeSemver(
+    options.appVersion ?? flow.appVersion ?? ZCODE_APP_VERSION_FALLBACK,
+  )
   let res: Response
   try {
-    res = await fetch(zcodeOauthCliPollUrl(flow.flowId), {
+    res = await fetchImpl(zcodeOauthCliPollUrl(flow.flowId), {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${flow.flowSecret}`,
@@ -1609,26 +1715,38 @@ export async function pollZcodeLogin(
   }
   if (!res.ok) return undefined
 
-  let parsed: {
-    code?: unknown
-    data?: {
-      status?: unknown
-      token?: unknown
-      user?: { user_id?: unknown; id?: unknown; name?: unknown; email?: unknown }
-      bigmodel?: { access_token?: unknown }
-    }
-  }
+  let parsed: unknown
   try {
-    parsed = await res.json() as typeof parsed
+    parsed = await res.json()
   } catch {
     return undefined
   }
-  const data = parsed.data
-  if (parsed.code !== 0 || data === undefined || data === null) return undefined
-  const status = typeof data.status === 'string' ? data.status : undefined
+  if (!isRecord(parsed)) return undefined
+  const data = isRecord(parsed['data']) ? parsed['data'] : undefined
+  // ⚠️ 上游业务码：非 0 或没有 data 时继续轮询（与参考实现一致）。
+  if (parsed['code'] !== 0 || data === undefined) return undefined
+  const status = typeof data['status'] === 'string' ? data['status'] : undefined
   if (status === 'pending') return undefined
   if (status === 'failed') {
-    throw new ProviderError({ provider: 'zcode', message: '用户拒绝了授权或授权失败' })
+    const detail = readString(parsed, ['msg', 'message'])
+    throw new ProviderError({
+      provider: 'zcode',
+      message: detail === undefined
+        ? '用户拒绝了授权或授权失败'
+        : `用户拒绝了授权或授权失败：${detail}`,
+    })
+  }
+  if (status === 'expired') {
+    throw new ProviderError({
+      provider: 'zcode',
+      message: 'ZCode 授权流程已过期，请重新发起登录',
+    })
+  }
+  if (status === 'cancelled' || status === 'canceled' || status === 'denied') {
+    throw new ProviderError({
+      provider: 'zcode',
+      message: '用户取消了 ZCode 授权，请重新发起登录',
+    })
   }
   if (status !== 'ready') {
     throw new ProviderError({
@@ -1636,30 +1754,66 @@ export async function pollZcodeLogin(
       message: `ZCode 轮询响应状态无法识别：${String(status)}`,
     })
   }
-  const jwt = typeof data.token === 'string' ? data.token : undefined
-  if (jwt === undefined || jwt.length === 0) {
-    throw new ProviderError({ provider: 'zcode', message: 'ZCode 轮询响应 ready 但缺 token' })
+
+  const jwt = readString(data, ['token'])
+  if (jwt === undefined) {
+    throw new ProviderError({
+      provider: 'zcode',
+      message: 'ZCode 轮询响应 ready 但缺 token（zcode JWT）',
+    })
   }
-  const user = data.user
+  const user = isRecord(data['user']) ? data['user'] : undefined
+  // ⚠️ user_id 可能是数字（bigmodel / z.ai 两种形态都可能），必须用 readIdString。
   const userId = user === undefined
     ? undefined
-    : (typeof user.user_id === 'string' && user.user_id.length > 0
-        ? user.user_id
-        : typeof user.id === 'string' && user.id.length > 0 ? user.id : undefined)
-  const fallbackUid = (() => {
-    const payload = decodeZcodeJwtPayload(jwt)
-    return payload === undefined ? undefined : readString(payload, ['user_id', 'sub'])
-  })()
+    : readIdString(user, ['user_id', 'userId', 'id', 'uid'])
+  const jwtPayload = decodeZcodeJwtPayload(jwt)
+  const fallbackUid = jwtPayload === undefined
+    ? undefined
+    : readIdString(jwtPayload, ['user_id', 'userId', 'sub', 'uid'])
   const uid = userId ?? fallbackUid
   if (uid === undefined) {
     throw new ProviderError({
       provider: 'zcode',
-      message: 'ZCode 登录响应里没有 user_id，且 JWT 里也解不出 —— 无法确定账号标识',
+      message: 'ZCode 登录响应缺少账号标识：user.user_id / user.id 与 JWT payload 的 '
+        + 'user_id / sub 均缺失或无效（数字形态也会被接受）',
     })
   }
-  const displayName = user === undefined
+
+  // 第三方 access token（bigmodel / zai）**可选**：推理只用 zcode JWT，
+  // 这两个 token 仅作备用身份记录进 extras；缺失时不能拒绝整轮登录。
+  const bigmodel = isRecord(data['bigmodel']) ? data['bigmodel'] : undefined
+  const zai = isRecord(data['zai']) ? data['zai'] : undefined
+  const bigmodelAccessToken = bigmodel === undefined
     ? undefined
-    : readString(user as Record<string, unknown>, ['name', 'email'])
+    : readString(bigmodel, ['access_token', 'accessToken'])
+  const zaiAccessToken = zai === undefined
+    ? undefined
+    : readString(zai, ['access_token', 'accessToken'])
+  const bigmodelRefreshToken = bigmodel === undefined
+    ? undefined
+    : readString(bigmodel, ['refresh_token', 'refreshToken'])
+  const zaiRefreshToken = zai === undefined
+    ? undefined
+    : readString(zai, ['refresh_token', 'refreshToken'])
+
+  const displayName = (user === undefined ? undefined : readString(user, ['name', 'email', 'nickname']))
+    ?? (jwtPayload === undefined ? undefined : readString(jwtPayload, ['name', 'displayName']))
+  const persistedDeviceMid = typeof flow.deviceMid === 'string' && flow.deviceMid.trim().length > 0
+    ? flow.deviceMid.trim()
+    : crypto.randomUUID()
+  const extras: Record<string, string> = {
+    // ⚠️ **必须持久化**：`X-Device-Mid` 是每次请求都要带的头，缺它回 400。
+    // 且它是**我们自己随机生成**的（实测其值不被服务端绑定校验），
+    // 故不能在每次请求里现生成 —— 那会让设备身份每次请求都变。
+    [EXTRA_DEVICE_MID]: persistedDeviceMid,
+    [EXTRA_APP_VERSION]: appVersion,
+  }
+  if (bigmodelAccessToken !== undefined) extras[EXTRA_BIGMODEL_ACCESS_TOKEN] = bigmodelAccessToken
+  if (zaiAccessToken !== undefined) extras[EXTRA_ZAI_ACCESS_TOKEN] = zaiAccessToken
+  if (bigmodelRefreshToken !== undefined) extras[EXTRA_BIGMODEL_REFRESH_TOKEN] = bigmodelRefreshToken
+  if (zaiRefreshToken !== undefined) extras[EXTRA_ZAI_REFRESH_TOKEN] = zaiRefreshToken
+
   return {
     provider: 'zcode',
     uid,
@@ -1667,12 +1821,6 @@ export async function pollZcodeLogin(
     refreshToken: '',
     expiresAt: 0,
     nickname: displayName ?? uid,
-    extras: {
-      // ⚠️ **必须持久化**：`X-Device-Mid` 是每次请求都要带的头，缺它回 400。
-      // 且它是**我们自己随机生成**的（实测其值不被服务端绑定校验），
-      // 故不能在每次请求里现生成 —— 那会让设备身份每次请求都变。
-      [EXTRA_DEVICE_MID]: crypto.randomUUID(),
-      [EXTRA_APP_VERSION]: ZCODE_APP_VERSION_FALLBACK,
-    },
+    extras,
   }
 }

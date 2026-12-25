@@ -670,7 +670,9 @@ export async function checkin(
     return {
       alreadyDone: false,
       gained: 0,
-      detail: '纯 API Key 凭据仅支持只读查询 points 中的 DAILY_LOGIN 状态（今日尚未入账）；如需主动触发签到请补充网页 cookie',
+      requiresManual: true,
+      detail: '纯 API Key 凭据仅支持只读查询 points 中的 DAILY_LOGIN 状态（今日尚未入账）；'
+        + '无法代签，请补充网页 cookie 或到 Meoo 网页/客户端手动签到',
     }
   }
 
@@ -725,11 +727,30 @@ export async function checkin(
     }
   }
 
-  // dailyLoginGranted === false 或已领过，幂等成功返回
+  // dailyLoginGranted === false：不要直接当成「已领过」（可能是未发放/失败）。
+  // 补一次只读 points 查询核对今日 DAILY_LOGIN 是否真的入账；核对不到则标 requiresManual，
+  // 绝不谎报已签到（调用方会据此写 lastCheckinDay）。
+  try {
+    const pointsRes = await fetch(MEOO_POINTS_URL, { method: 'GET', headers: baseHeaders, signal })
+    if (pointsRes.ok) {
+      const pointsJson = (await pointsRes.json().catch(() => ({}))) as Record<string, unknown>
+      const status = inspectMeooDailyLoginFromPoints(pointsJson)
+      if (status.grantedToday) {
+        return {
+          alreadyDone: true,
+          gained: 0,
+          detail: `今日 DAILY_LOGIN（+${status.amount} 积分）已到账（points 只读核对）`,
+        }
+      }
+    }
+  } catch {
+    // 只读核对失败不掩盖：下面如实返回需人工处理
+  }
   return {
-    alreadyDone: true,
+    alreadyDone: false,
     gained: 0,
-    detail: '今日已完成每日登录签到（幂等命中，未重复发放）',
+    requiresManual: true,
+    detail: 'Meoo 签到接口未确认今日入账（dailyLoginGranted=false 且 points 未查到今日 DAILY_LOGIN）；请到 Meoo 网页/客户端确认或稍后重试',
   }
 }
 
