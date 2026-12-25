@@ -366,6 +366,13 @@ import {
   TRAE_LOGIN_STATE_TTL_MS,
 } from './providers/trae.js'
 import { panelAsset, securityHeaders } from './panel/index.js'
+import {
+  ZCODE_CAPTCHA_JS_PATH,
+  ZCODE_CAPTCHA_PATH,
+  renderZcodeCaptchaHtml,
+  renderZcodeCaptchaJs,
+  zcodeCaptchaHeaders,
+} from './panel/zcode-captcha.js'
 
 // DO 类必须从入口导出，否则 wrangler 找不到绑定目标。
 export { AccountPoolDO, TaskRunnerDO }
@@ -1701,6 +1708,20 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     return new Response(null, { status: 302, headers: { 'x-robots-tag': 'noindex, nofollow', location: '/panel/' } })
   }
 
+  // ── ZCode 阿里云验证码独立承载页（免鉴权，独立隔离 CSP） ──
+  if (path === ZCODE_CAPTCHA_PATH && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : renderZcodeCaptchaHtml(), {
+      status: 200,
+      headers: zcodeCaptchaHeaders('text/html; charset=utf-8'),
+    })
+  }
+  if (path === ZCODE_CAPTCHA_JS_PATH && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : renderZcodeCaptchaJs(), {
+      status: 200,
+      headers: zcodeCaptchaHeaders('application/javascript; charset=utf-8'),
+    })
+  }
+
   // ── CodeArts 浏览器登录回调（**免鉴权**，见 handleCodeArtsCallback 的说明） ──
   //
   // ⚠️ 必须放在下面的鉴权检查**之前**：浏览器是被华为重定向过来的，
@@ -2145,6 +2166,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
        * 一条「微信不可行」的错误判断）。
        */
       mode?: string
+      /** ZCode 登录 OAuth 渠道：`bigmodel` / `zai` / `zai_cn`（缺省 `bigmodel`）。 */
+      authProvider?: string
+      channel?: string
     }
     const providerId = body.provider ?? ''
     // ⚠️ 能力声明为 login:false 的家（codearts/trae/lobsterai/minimax 等）不得从 API
@@ -2191,8 +2215,9 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
       return json({ ok: true, provider: variant, state, authUrl: session.loginUrl })
     }
     if (providerId === 'zcode') {
-      const { startZcodeLogin } = await import('./providers/zcode.js')
-      const flow = await startZcodeLogin(AbortSignal.timeout(20_000))
+      const { startZcodeLogin, normalizeZcodeAuthProvider } = await import('./providers/zcode.js')
+      const authProvider = normalizeZcodeAuthProvider(body.authProvider ?? body.channel ?? body.mode)
+      const flow = await startZcodeLogin(AbortSignal.timeout(20_000), { authProvider })
       const state = crypto.randomUUID()
       const now = Date.now()
       const expiresInMs = typeof flow.expiresAt === 'number' && flow.expiresAt > 0
@@ -2200,10 +2225,18 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         : 15 * 60_000
       await pool.saveLoginSession(
         state,
-        { provider: 'zcode', kind: 'zcode', flow },
+        { provider: 'zcode', kind: 'zcode', requestedProvider: authProvider, step: 'login', flow },
         now + expiresInMs + 30_000,
       )
-      return json({ ok: true, provider: 'zcode', state, authUrl: flow.authorizeUrl, expiresInMs })
+      return json({
+        ok: true,
+        provider: 'zcode',
+        state,
+        authUrl: flow.authorizeUrl,
+        expiresInMs,
+        authProvider: flow.authProvider ?? authProvider,
+        step: 'login',
+      })
     }
     // ── codearts（华为云码道）：浏览器回跳式 ticket 流程 ──
     //
@@ -2897,14 +2930,96 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
         }
       }
       if (saved.payload['kind'] === 'zcode') {
-        const { pollZcodeLogin } = await import('./providers/zcode.js')
+        const { pollZcodeLogin, startZcodeLogin } = await import('./providers/zcode.js')
+        const flow = saved.payload['flow'] as never
+        const step = typeof saved.payload['step'] === 'string' ? saved.payload['step'] : 'login'
+        const requestedProvider = typeof saved.payload['requestedProvider'] === 'string'
+          ? saved.payload['requestedProvider']
+          : ((saved.payload['flow'] as { authProvider?: string } | undefined)?.authProvider ?? 'bigmodel')
+        const linkSubjectUid = typeof saved.payload['linkSubjectUid'] === 'string'
+          ? saved.payload['linkSubjectUid']
+          : undefined
         try {
-          const credential = await pollZcodeLogin(saved.payload['flow'] as never, AbortSignal.timeout(20_000))
+          const credential = await pollZcodeLogin(flow, AbortSignal.timeout(20_000))
           if (credential === undefined) return json({ done: false, message: '等待授权中…' })
+          if (step === 'link_cn') {
+            // 第 1 步（Z.ai 国内）拿到身份后**不落盘**：立刻发起第 2 步 BigModel 授权，
+            // 让用户用同一账号重新授权，最终只保存 BigModel 的凭据。
+            const nextFlow = await startZcodeLogin(AbortSignal.timeout(20_000), { authProvider: 'bigmodel' })
+            const at = Date.now()
+            const expiresInMs = typeof nextFlow.expiresAt === 'number' && nextFlow.expiresAt > 0
+              ? Math.max(60_000, Math.min(15 * 60_000, nextFlow.expiresAt * 1000 - at))
+              : 15 * 60_000
+            await saved.pool.saveLoginSession(
+              state,
+              {
+                provider: 'zcode',
+                kind: 'zcode',
+                requestedProvider: 'bigmodel',
+                step: 'retry_bigmodel',
+                linkSubjectUid: credential.uid,
+                flow: nextFlow,
+              },
+              now + expiresInMs + 30_000,
+            )
+            return json({
+              done: false,
+              status: 'step_changed',
+              step: 'retry_bigmodel',
+              authProvider: 'bigmodel',
+              authUrl: nextFlow.authorizeUrl,
+              expiresInMs,
+              message: '第 2/2 步：Z.ai 国内身份关联完成！请打开下方新授权页，用同一账号重新授权 BigModel。',
+            })
+          }
+          if (step === 'retry_bigmodel' && linkSubjectUid && credential.uid !== linkSubjectUid) {
+            await saved.pool.removeLoginSession(state).catch(() => {})
+            return json({
+              done: false,
+              status: 'failed',
+              message: 'BigModel 与 Z.ai 国内授权返回的账号身份不一致，未保存；请确保两步使用同一手机号。',
+            })
+          }
           const result = await persistProviderCredential(env, credential, now)
           await saved.pool.removeLoginSession(state).catch(() => {})
           return json(result)
         } catch (error) {
+          if (error instanceof ProviderError && error.kind === 'zcode_invalid_flow') {
+            if (requestedProvider === 'bigmodel' && step === 'login') {
+              // 旧版 BigModel 授权触发 3004：自动切到 Z.ai 国内完成身份关联，再回到 BigModel。
+              const nextFlow = await startZcodeLogin(AbortSignal.timeout(20_000), { authProvider: 'zai_cn' })
+              const at = Date.now()
+              const expiresInMs = typeof nextFlow.expiresAt === 'number' && nextFlow.expiresAt > 0
+                ? Math.max(60_000, Math.min(15 * 60_000, nextFlow.expiresAt * 1000 - at))
+                : 15 * 60_000
+              await saved.pool.saveLoginSession(
+                state,
+                {
+                  provider: 'zcode',
+                  kind: 'zcode',
+                  requestedProvider: 'bigmodel',
+                  step: 'link_cn',
+                  flow: nextFlow,
+                },
+                now + expiresInMs + 30_000,
+              )
+              return json({
+                done: false,
+                status: 'step_changed',
+                step: 'link_cn',
+                authProvider: 'zai_cn',
+                authUrl: nextFlow.authorizeUrl,
+                expiresInMs,
+                message: '第 1/2 步：旧版 BigModel 授权触发 3004（需先关联 Z.ai 国内账号）。请用同一手机号打开下方新授权页完成登录。',
+              })
+            }
+            await saved.pool.removeLoginSession(state).catch(() => {})
+            return json({
+              done: false,
+              status: 'failed',
+              message: '授权流程已失效（3004），请优先使用「Z.ai 国内」登录，或在 https://zcode.z.ai/cn 完成登录后重试。',
+            })
+          }
           const message = error instanceof Error ? error.message : String(error)
           const retryable = error instanceof ProviderError && error.retryable === true
           console.warn(`[login:zcode] 授权轮询失败（retryable=${retryable}）：${message}`)
@@ -4308,6 +4423,89 @@ async function handleInner(request: Request, env: Env, ctx: ExecutionContext): P
     const okReset = await pool.resetApiKeyUsage(id)
     if (!okReset) return jsonError(404, `找不到 id 为「${id}」的 API Key`, 'not_found')
     return json({ ok: true })
+  }
+
+  // ── ZCode 一亿 Token 活动：可领套餐查询 ──
+  if (path === '/admin/providers/zcode/plans' && request.method === 'GET') {
+    const uid = (url.searchParams.get('uid') ?? '').trim()
+    if (uid === '') return jsonError(400, '缺少 uid', 'bad_request')
+    const realm = url.searchParams.get('realm') ?? 'cn'
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const account = await pool.getAccount(uid)
+    if (account === undefined) return jsonError(404, `找不到账号「${uid}」`, 'not_found')
+    if ((account.provider ?? DEFAULT_PROVIDER) !== 'zcode') {
+      return jsonError(400, '该账号不是 ZCode 账号', 'bad_request')
+    }
+    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
+    if (credential === undefined) return jsonError(404, '账号缺少凭据', 'not_found')
+    if (credential.provider !== 'zcode') return jsonError(400, '该账号不是 ZCode 账号', 'bad_request')
+    const { collectZcodeClaimablePlans } = await import('./providers/zcode.js')
+    try {
+      const result = await collectZcodeClaimablePlans(credential, AbortSignal.timeout(25_000))
+      return json({ ok: true, uid, ...result })
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return jsonError(502, message, 'zcode_plans_failed')
+    }
+  }
+
+  // ── ZCode 一亿 Token 活动：正式领卡（需验证码参数） ──
+  if (path === '/admin/providers/zcode/claim' && request.method === 'POST') {
+    const rawBody = await request.json().catch(() => undefined)
+    const body = typeof rawBody === 'object' && rawBody !== null && !Array.isArray(rawBody)
+      ? rawBody as Record<string, unknown>
+      : undefined
+    if (body === undefined) return jsonError(400, '请求体必须是合法 JSON 对象', 'bad_request')
+    const uid = typeof body['uid'] === 'string' ? body['uid'].trim() : ''
+    const planId = typeof body['planId'] === 'string' ? body['planId'].trim() : ''
+    const captchaVerifyParam = typeof body['captchaVerifyParam'] === 'string' ? body['captchaVerifyParam'].trim() : ''
+    if (uid === '' || planId === '' || captchaVerifyParam === '') {
+      return jsonError(400, '缺少 uid / planId / captchaVerifyParam', 'bad_request')
+    }
+    const realm = typeof body['realm'] === 'string' && body['realm'].trim() !== '' ? body['realm'].trim() : 'cn'
+    const captchaRegion = typeof body['captchaRegion'] === 'string' ? body['captchaRegion'].trim() : undefined
+    const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
+    const account = await pool.getAccount(uid)
+    if (account === undefined) return jsonError(404, `找不到账号「${uid}」`, 'not_found')
+    if ((account.provider ?? DEFAULT_PROVIDER) !== 'zcode') {
+      return jsonError(400, '该账号不是 ZCode 账号', 'bad_request')
+    }
+    const credential = (await pool.getCredential(uid)) as ProviderCredential | undefined
+    if (credential === undefined) return jsonError(404, '账号缺少凭据', 'not_found')
+    if (credential.provider !== 'zcode') return jsonError(400, '该账号不是 ZCode 账号', 'bad_request')
+    const { submitZcodePlanClaim, zcodeProvider } = await import('./providers/zcode.js')
+    let result
+    try {
+      result = await submitZcodePlanClaim(
+        credential,
+        {
+          planId,
+          captchaVerifyParam,
+          ...(captchaRegion === undefined || captchaRegion === '' ? {} : { captchaRegion }),
+        },
+        AbortSignal.timeout(25_000),
+      )
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return jsonError(502, message, 'zcode_claim_failed')
+    }
+    let balanceUpdated = false
+    if (result.ok === true && zcodeProvider.balance !== undefined) {
+      try {
+        const bal = await zcodeProvider.balance(credential, AbortSignal.timeout(15_000))
+        const at = Date.now()
+        await pool.updateBalance(uid, at, {
+          credits: bal.total,
+          expiring: bal.expiring,
+          earliestExpiry: bal.earliestExpiry,
+        })
+        await pool.clearHardIfRecovered(uid, bal.total, at)
+        balanceUpdated = true
+      } catch {
+        balanceUpdated = false
+      }
+    }
+    return json({ ...result, balanceUpdated })
   }
 
   // ── 按供应商列模特（面板用） ──

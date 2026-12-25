@@ -134,7 +134,12 @@ export async function checkinStatus(
     method: 'POST',
     // ⚠️ 必须是 checkin-activity-status，不是 checkin-status
     url: `${bases.billing}/v2/billing/meter/checkin-activity-status`,
-    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: ctx.realm }),
+    headers: billingHeaders({
+      uid: ctx.uid,
+      accessToken: ctx.accessToken,
+      realm: ctx.realm,
+      path: '/v2/billing/meter/checkin-activity-status',
+    }),
     body: '{}',
   })
   if (!res.ok) return false
@@ -157,7 +162,12 @@ export async function checkinActivity(
   const res = await callUpstream<Record<string, unknown>>({
     method: 'POST',
     url: `${bases.billing}/v2/billing/meter/checkin-activity-status`,
-    headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: ctx.realm }),
+    headers: billingHeaders({
+      uid: ctx.uid,
+      accessToken: ctx.accessToken,
+      realm: ctx.realm,
+      path: '/v2/billing/meter/checkin-activity-status',
+    }),
     body: '{}',
   })
   const data = res.envelope?.data
@@ -236,7 +246,12 @@ export async function dailyCheckin(
       res = await callUpstream<{ credit?: unknown }>({
         method: 'POST',
         url: `${bases.billing}/v2/billing/meter/daily-checkin`,
-        headers: billingHeaders({ uid: ctx.uid, accessToken: ctx.accessToken, realm: ctx.realm }),
+        headers: billingHeaders({
+          uid: ctx.uid,
+          accessToken: ctx.accessToken,
+          realm: ctx.realm,
+          path: '/v2/billing/meter/daily-checkin',
+        }),
         body: '{}',
       })
     } catch (error) {
@@ -345,6 +360,7 @@ export async function fetchBalance(
     headers: billingHeaders({
       uid: ctx.uid,
       accessToken: ctx.accessToken,
+      path: '/v2/billing/meter/get-user-resource',
       ...(effectiveRealm !== undefined ? { realm: effectiveRealm } : {}),
     }),
     body: '{}',

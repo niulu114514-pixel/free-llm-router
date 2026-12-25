@@ -1462,7 +1462,7 @@ test('🔴 国内版与国际版的 chat 头必须是各自对应的桌面端 5.
   assert.ok(!('X-Product-Code' in dom), '国内桌面端 chat 不再发 X-Product-Code')
   assert.ok(!('X-Product-Code' in intl), '国际服不再发 X-Product-Code')
 
-  assert.equal(dom['Accept'], 'text/event-stream', 'Accept 必须精确（不能带 json 偏好）')
+  assert.equal(dom['Accept'], 'application/json', '国内版 5.13.1 chat Accept 必须对齐真机 application/json')
   assert.ok(!('Origin' in dom), '不得发 Origin')
   assert.ok(!('X-Machine-ID' in dom), '未传 machineId 时不得臆造 X-Machine-ID')
   assert.ok(!('X-B3-TraceId' in dom), '国内版绝不得发 b3 头')

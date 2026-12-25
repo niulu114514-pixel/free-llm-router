@@ -98,15 +98,10 @@ export async function throttleUpstream(
    * 限速与抖动来自封号复盘 P2「限速与抖动」—— 它的目的是**伪装**：
    * 让「机器连发」看起来像「真人操作有停顿」。**伪装只对需要伪装的上游有意义。**
    *
-   * `workbuddy`（国际版）是我们冒充桌面客户端去打的上游，风控判据在那儿。
-   * 而 `qodercn` / `qoder` / `cline` 等用的是**它们自己的官方凭据/协议**，
-   * 本来就没有「像不像官方客户端」的问题 —— 给它们加人为延迟只是白等，
-   * 还会把用户的并发能力压下去（而 `qodercn` 已实测 20 并发零损伤，
-   * 见文件头那张压测表）。
-   *
-   * ⚠️ 传 `undefined` 时**不放行也不拦**：按「非 workbuddy」处理（不加延迟）。
-   * 这是有意的失败方向 —— 漏加延迟只是少一层伪装，误加延迟会实打实拖慢
-   * 一条本来正常的链路。
+   * `workbuddy`（国际版）与 `buddy`（国内版）都是模拟桌面客户端协议去打腾讯上游，
+   * 风控判据同源，均需受单账号限速与抖动保护。
+   * 而 `qodercn` / `qoder` / `loomy` / `raccoon` / `minimax` 等走自有官方凭据/协议，
+   * 不在这里加人为延迟，以免拖慢正常链路。
    */
   providerId?: string,
   /**
@@ -124,7 +119,7 @@ export async function throttleUpstream(
    */
   params?: { qps: number; jitterMs: number },
 ): Promise<void> {
-  if (providerId !== 'workbuddy') return
+  if (providerId !== 'workbuddy' && providerId !== 'buddy') return
   const effQps = params === undefined ? qps : params.qps
   const effJitter = params === undefined ? jitterMs : params.jitterMs
   if (effQps <= 0 && effJitter <= 0) return

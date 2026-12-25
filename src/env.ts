@@ -112,10 +112,10 @@ export interface Env {
   THREE_D_STS_TOKEN?: string
 }
 
-/** CN 域默认上游（主对话与登录走官方 WorkBuddy 桌面端入口 `www.workbuddy.cn`）。 */
+/** CN 域默认上游（主对话、计费、Web 与登录统一走官方 WorkBuddy 桌面端主入口 `www.workbuddy.cn`）。 */
 export const DEFAULT_UPSTREAM = {
   chat: 'https://www.workbuddy.cn',
-  billing: 'https://www.codebuddy.cn',
+  billing: 'https://www.workbuddy.cn',
   web: 'https://www.workbuddy.cn',
 } as const
 

@@ -88,7 +88,7 @@ test('headers：国际版升级为 5.12.5 / CLI 2.181.0，国内版升级为 5.1
   assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
   assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
   assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
-  assert.equal(billingUserAgent('global'), 'WorkBuddy/5.12.5')
+  assert.equal(billingUserAgent('global'), 'axios/1.16.1')
 
   assert.equal(CLIENT_VERSION, '5.13.1')
   assert.equal(CLI_VERSION, '2.185.0')

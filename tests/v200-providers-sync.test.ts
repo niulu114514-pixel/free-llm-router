@@ -39,11 +39,13 @@ import {
 } from '../src/providers/raccoon.ts'
 
 import {
+  OFFICIAL_CLI_PREFIX,
   OFFICIAL_STABLE_SECTIONS,
   ZCODE_APP_VERSION_FALLBACK,
   ZCODE_FALLBACK_MODELS,
   buildZcodeHeaders,
   buildZcodeInferPayload,
+  buildZcodeSystemBlocks,
   classifyZcodeError,
   isAllowedZcodeCdnUrl,
   isZcodeSuspended,
@@ -553,14 +555,25 @@ test('raccoon：请求体归一化、X-RACCOON-Title 编码、max_tokens 夹紧�
 
 // ─────────────────── 2. ZCode 升级验证 ───────────────────
 
-test('zcode：默认版本 4.2.0 严格三段 semver、4.0 身份块含 Interactive views、GLM-5.4 映射与 SSRF 防护', async () => {
-  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.2.0')
-  assert.equal(normalizeZcodeSemver('4.2.0.9876'), '4.2.0', '四段 PE 版本必须截断为三段 semver')
-  assert.equal(resolveZcodeAppVersion('3.14.3'), '4.2.0', '旧版凭据必须升至 max(凭据版本, 4.2.0)')
+test('zcode：默认版本 4.2.1 严格三段 semver、4.2.1 身份块（35 字符前缀 + 2 块结构）、GLM-5.4 映射与 SSRF 防护', async () => {
+  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.2.1')
+  assert.equal(normalizeZcodeSemver('4.2.1.9876'), '4.2.1', '四段 PE 版本必须截断为三段 semver')
+  assert.equal(resolveZcodeAppVersion('3.14.3'), '4.2.1', '旧版凭据必须升至 max(凭据版本, 4.2.1)')
   assert.equal(resolveZcodeAppVersion('4.3.0.12'), '4.3.0')
 
-  // Desktop Context 含 Interactive views
-  assert.ok(OFFICIAL_STABLE_SECTIONS.some((s) => s.includes('### Interactive views')))
+  // 4.2.1 身份块：35 字符 CLI 前缀 + 精确 1 段 stable + 严格 2 块
+  assert.equal(OFFICIAL_CLI_PREFIX.length, 35)
+  assert.equal(OFFICIAL_CLI_PREFIX, 'You are ZCode, an interactive agent')
+  assert.equal(OFFICIAL_STABLE_SECTIONS.length, 1)
+  const stableText = OFFICIAL_STABLE_SECTIONS[0]!
+  assert.ok(stableText.startsWith('\nYou are an agent working with the user'))
+  assert.ok(stableText.includes('# Harness'))
+  const systemBlocks = buildZcodeSystemBlocks('caller prompt', { cwd: '/workspace' })
+  assert.equal(systemBlocks.length, 2)
+  assert.equal(systemBlocks[0]!.text, OFFICIAL_CLI_PREFIX)
+  assert.ok(systemBlocks[1]!.text.includes(stableText))
+  assert.ok(systemBlocks[1]!.text.includes('caller prompt'))
+  assert.deepEqual(systemBlocks[1]!.cache_control, { type: 'ephemeral' })
 
   // 兜底目录含 GLM-5.4（512K / 128K / 视觉 / low|high|max）
   const glm54 = ZCODE_FALLBACK_MODELS.find((m) => m.id === 'GLM-5.4')
@@ -579,7 +592,7 @@ test('zcode：默认版本 4.2.0 严格三段 semver、4.0 身份块含 Interact
   const cred = zcodeProvider.parseCredential({ zcode_jwt: jwt, app_version: '3.17.1.99', device_mid: 'mid-1' })
   assert.equal(cred.extras['appVersion'], '3.17.1')
   const hdrs = buildZcodeHeaders(cred)
-  assert.equal(hdrs['X-ZCode-App-Version'], '4.2.0')
+  assert.equal(hdrs['X-ZCode-App-Version'], '4.2.1')
 
   const infer = buildZcodeInferPayload(cred, 'GLM-5.3', {
     messages: [{ role: 'user', content: 'hi' }],
@@ -624,7 +637,7 @@ test('zcode：默认版本 4.2.0 严格三段 semver、4.0 身份块含 Interact
     })
   }) as unknown as typeof fetch, async () => {
     const models = await zcodeProvider.listModels(cred, new AbortController().signal)
-    assert.ok(fetchedUrls[0]?.includes('app_version=4.2.0'))
+    assert.ok(fetchedUrls[0]?.includes('app_version=4.2.1'))
     assert.ok(fetchedUrls.includes('https://cdn.z.ai/v4/builtin.json'))
     assert.equal(models[0]?.id, 'GLM-5.4')
     assert.equal(models[0]?.contextWindow, 512_000)

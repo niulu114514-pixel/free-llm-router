@@ -397,9 +397,17 @@ export function desktopUserAgent(realm: UpstreamRealm = 'cn'): string {
   return `${brand}/${version} ${brand}/${version} CLI/${cliVersion}`
 }
 
-/** billing 域的单段 UA（`headers.go:88`）。 */
-export function billingUserAgent(realm: UpstreamRealm = 'cn'): string {
-  return `WorkBuddy/${realm === 'global' ? INTL_DESKTOP_VERSION : CLIENT_VERSION}`
+/** billing 域的默认 axios UA（5.13.1/5.12.5 真机实测 RestOperations 均走 axios/1.16.1）。 */
+export function billingUserAgent(_realm: UpstreamRealm = 'cn'): string {
+  return 'axios/1.16.1'
+}
+
+/** 签到族（daily-checkin / checkin-activity-status）专用 Electron UA（≥5.12.0 真机口径）。 */
+export function checkinUserAgent(realm: UpstreamRealm = 'cn'): string {
+  if (realm === 'global') {
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/${INTL_DESKTOP_VERSION} workbuddy-ai/${INTL_DESKTOP_VERSION} Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36`
+  }
+  return `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/${CLIENT_VERSION} Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36`
 }
 
 /** Web 域的 Chrome UA（Go 侧 web 事件用）。 */
@@ -544,17 +552,27 @@ export function referenceChatHeaders(input: {
 }): HeaderMap {
   if (input.variant === 'workbuddy') return intlReferenceChatHeaders(input)
 
-  // 国内版（buddy）升级为官方 WorkBuddy CN 5.13.1 桌面端对话头，
-  // 彻底替换已被腾讯风控在 1 轮后吊销会话的旧 CodeBuddyIDE/1.106.1 指纹。
-  // 注意：国内分支严禁调用 sessionTraceHeaders 或发送 X-B3-*（避免 CN 11-128 回归）。
+  // 国内版（buddy）对齐官方 WorkBuddy CN 5.13.1 桌面端对话头真机报文：
+  // - Accept 精确发 `application/json`（上游照常返回 SSE 流）；
+  // - 补齐 OpenAI SDK 的 `X-Stainless-*` 与账号稳定派生的 `acp-connection-id`；
+  // - 严禁发送自造的 `X-Machine-ID` / `X-Session-ID`（官方 5.13.1 HTTP 头从未携带）；
+  // - 严禁调用 sessionTraceHeaders 或发送任何 `X-B3-*` / `b3` / `traceparent`（避免 CN 11-128 回归）。
   const conv = intlConversationHeaders({
     ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }),
     ...(input.turnRequestId === undefined ? {} : { turnRequestId: input.turnRequestId }),
   })
+  const bareUid = input.uid.replace(/^workbuddy:/, '')
   const headers: HeaderMap = {
-    Accept: 'text/event-stream',
+    Accept: 'application/json',
     'Content-Type': 'application/json',
     'X-Requested-With': 'XMLHttpRequest',
+    'X-Stainless-Lang': 'js',
+    'X-Stainless-Package-Version': '6.25.0',
+    'X-Stainless-OS': 'Windows',
+    'X-Stainless-Arch': 'x64',
+    'X-Stainless-Runtime': 'node',
+    'X-Stainless-Runtime-Version': 'v22.21.1',
+    'X-Stainless-Retry-Count': '0',
     'User-Agent': cliUserAgent(),
     'X-Domain': 'www.workbuddy.cn',
     'X-Product': 'SaaS',
@@ -567,19 +585,14 @@ export function referenceChatHeaders(input: {
     'X-Agent-Runtime': 'local-agent',
     'X-Private-Data': 'false',
     'X-CodeBuddy-Request': '1',
+    'acp-connection-id': deriveUuidLike(`acp:${bareUid}`),
     ...clientIdentityHeaders('cn'),
     ...conv,
     baggage: `buddyId=,buddyName=,codebuddy.session_id=${conv['X-Conversation-ID']},codebuddy.conversation_request_id=${conv['X-Conversation-Request-ID']}`,
   }
-  /**
-   * 保留调用方传入的设备标识头（与 `/v3/config` 同源），不传时不臆造。
-   */
-  if (input.machineId !== undefined && input.machineId !== '') headers['X-Machine-ID'] = input.machineId
-  if (input.sessionId !== undefined && input.sessionId !== '') headers['X-Session-ID'] = input.sessionId
   if (input.accessToken !== '') {
     headers.Authorization = `Bearer ${input.accessToken}`
-    const uid = input.uid.replace(/^workbuddy:/, '')
-    if (uid !== '') headers['X-User-Id'] = uid
+    if (bareUid !== '') headers['X-User-Id'] = bareUid
   }
   return headers
 }
@@ -734,28 +747,35 @@ export function cliChatHeaders(input: {
 }
 
 /**
- * billing 域头（`headers.go:375-400`）—— 签到/余额/CLI 活跃上报用。
+ * billing 域头（对齐官方 5.13.1/5.12.5 真机抓包）—— 签到 / 余额 / 套餐查询用。
  *
- * ⚠️ 与 chat 头的差异：**没有 `X-IDE-*` 归因头**，UA 是单段式。
- * 按 realm 注入 `X-Client-*` 身份三头（国内 `WorkBuddy/5.11.3`，国际 `workbuddy-ai/5.11.7`）。
+ * - 域名统一为 `www.workbuddy.cn`（国际 `www.workbuddy.ai`）；
+ * - 签到族路径（`daily-checkin` / `checkin-activity-status`）使用 Electron UA，其余使用 `axios/1.16.1`；
+ * - 仅 `get-user-resource*` 携带 `Accept-Language`（CN `zh` / GL `en`）；
+ * - 去除伪浏览器头（`Origin` / `Referer` / `X-Requested-With` / `X-CodeBuddy-Request` / `X-Product`），补齐 `X-Request-ID`。
  */
-export function billingHeaders(input: { uid: string; accessToken: string; realm?: UpstreamRealm }): HeaderMap {
+export function billingHeaders(input: {
+  uid: string
+  accessToken: string
+  realm?: UpstreamRealm
+  path?: string
+}): HeaderMap {
   const realm: UpstreamRealm =
     input.realm ?? (input.uid.startsWith('workbuddy:') ? 'global' : 'cn')
   const isGlobal = realm === 'global'
-  const origin = isGlobal ? 'https://www.workbuddy.ai' : 'https://www.codebuddy.cn'
-  const domain = isGlobal ? 'www.workbuddy.ai' : 'www.codebuddy.cn'
+  const domain = isGlobal ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
+  const path = input.path ?? ''
+  const isCheckin =
+    /\/billing\/meter\/daily-checkin$/.test(path) ||
+    /\/billing\/meter\/checkin-activity-status$/.test(path)
+  const isResource = path.includes('/billing/meter/get-user-resource')
   const headers: HeaderMap = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
-    'X-Requested-With': 'XMLHttpRequest',
-    Origin: origin,
-    Referer: `${origin}/`,
-    'User-Agent': billingUserAgent(realm),
-    'X-CodeBuddy-Request': '1',
-    'Accept-Language': 'zh-CN',
+    'User-Agent': isCheckin ? checkinUserAgent(realm) : billingUserAgent(realm),
+    'X-Request-ID': randomHex32(),
     'X-Domain': domain,
-    'X-Product': 'SaaS',
+    ...(isResource ? { 'Accept-Language': isGlobal ? 'en' : 'zh' } : {}),
     ...clientIdentityHeaders(realm),
   }
   if (input.accessToken !== '') {
@@ -767,33 +787,68 @@ export function billingHeaders(input: { uid: string; accessToken: string; realm?
 }
 
 /**
- * 桌面指纹头（`desktop.go`，用于 `RichMeow_Chat` / 模板 / 画布 / 专家类任务 / `/v2/report`）。
+ * 桌面 RPC/上报头（用于任务列表 / 活动 / `/v2/report`）。
  *
- * ⚠️ 关键差异：`X-Product: SaaS`（**不是** WorkBuddy）。桌面端上报认这个值。
- * 按 realm 注入对应的 `X-Client-*` 三头（国内 `WorkBuddy/5.11.3`，国际 `workbuddy-ai/5.11.7`）。
+ * 对齐官方 5.13.1/5.12.5 桌面端 RPC 形态：
+ * - `X-Domain` 统一为 `www.workbuddy.cn`（国际 `www.workbuddy.ai`），消除与请求主机名的矛盾；
+ * - 去除 `Origin` / `Referer` / `X-Requested-With` / `X-CodeBuddy-Request` / `X-No-Enterprise-Id`，补齐 `X-Request-ID`。
  */
 export function desktopHeaders(input: { uid: string; accessToken: string; realm?: UpstreamRealm }): HeaderMap {
   const realm: UpstreamRealm =
     input.realm ?? (input.uid.startsWith('workbuddy:') ? 'global' : 'cn')
   const isGlobal = realm === 'global'
-  const origin = isGlobal ? 'https://www.workbuddy.ai' : 'https://copilot.tencent.com'
-  const domain = isGlobal ? 'www.workbuddy.ai' : 'copilot.tencent.com'
+  const domain = isGlobal ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
   const uid = isGlobal ? input.uid.replace(/^workbuddy:/, '') : input.uid
-  return {
+  const headers: HeaderMap = {
     'Content-Type': 'application/json',
-    Accept: 'application/json',
-    'X-Requested-With': 'XMLHttpRequest',
-    Origin: origin,
-    Referer: `${origin}/`,
+    Accept: 'application/json, text/plain, */*',
     'User-Agent': desktopUserAgent(realm),
-    'X-CodeBuddy-Request': '1',
-    'X-Domain': domain,
     'X-Product': 'SaaS',
-    'X-User-Id': uid,
-    'X-No-Enterprise-Id': '1',
+    'X-Domain': domain,
+    'X-Request-ID': randomHex32(),
     ...clientIdentityHeaders(realm),
-    ...(input.accessToken === '' ? {} : { Authorization: `Bearer ${input.accessToken}` }),
   }
+  if (uid !== '') headers['X-User-Id'] = uid
+  if (input.accessToken !== '') headers.Authorization = `Bearer ${input.accessToken}`
+  return headers
+}
+
+/**
+ * 模型目录（`/v3/config`）桌面 RPC 头：
+ * 不带 `Origin` / `Referer` / `X-Machine-ID` / `X-Session-ID` / `X-CodeBuddy-Request` / `X-No-Enterprise-Id`；
+ * 企业账号仅在同时存在 `uid` 与 `enterpriseId` 时成套发送 `X-Enterprise-Id` 与 `X-Tenant-Id`。
+ */
+export function catalogHeaders(input: {
+  uid: string
+  accessToken: string
+  realm?: UpstreamRealm
+  enterpriseId?: string
+}): HeaderMap {
+  const realm: UpstreamRealm =
+    input.realm ?? (input.uid.startsWith('workbuddy:') ? 'global' : 'cn')
+  const isGlobal = realm === 'global'
+  const domain = isGlobal ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
+  const bareUid = input.uid.replace(/^workbuddy:/, '').trim()
+  const eid = (input.enterpriseId ?? '').trim()
+  const headers: HeaderMap = {
+    Accept: 'application/json, text/plain, */*',
+    'User-Agent': desktopUserAgent(realm),
+    'X-Product': 'SaaS',
+    'X-Domain': domain,
+    'X-Request-ID': randomHex32(),
+    ...clientIdentityHeaders(realm),
+  }
+  if (input.accessToken !== '') {
+    headers.Authorization = `Bearer ${input.accessToken}`
+    if (bareUid !== '') {
+      headers['X-User-Id'] = bareUid
+      if (eid !== '') {
+        headers['X-Enterprise-Id'] = eid
+        headers['X-Tenant-Id'] = eid
+      }
+    }
+  }
+  return headers
 }
 
 /**

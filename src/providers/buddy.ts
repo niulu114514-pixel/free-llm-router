@@ -31,7 +31,7 @@
  */
 
 import { type Env, parseString } from '../env.js'
-import { cliChatHeaders, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
+import { catalogHeaders, cliChatHeaders, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { extractModels, type OpenAiModel } from '../gateway/models.js'
 import { prepareChatBody, sanitizeChatBody } from '../gateway/payload.js'
 import { parseAuthDocument, parseAuthPayload } from '../upstream/import.js'
@@ -203,7 +203,7 @@ export const BUDDY_CN: VariantConfig = {
   id: 'buddy',
   name: 'Buddy（国内版）',
   chatBase: 'https://www.workbuddy.cn',
-  billingBase: 'https://www.codebuddy.cn',
+  billingBase: 'https://www.workbuddy.cn',
   webBase: 'https://www.workbuddy.cn',
   checkin: true,
 }
@@ -425,12 +425,18 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
       : { chat: config.chatBase, billing: config.billingBase, web: config.webBase }
 
   async function listModels(credential: ProviderCredential): Promise<ProviderModel[]> {
-    const machineId = await deriveDeviceId(credential.uid, 'machine')
-    const sessionId = await deriveDeviceId(credential.uid, 'session')
-
-    const res = await fetch(`${bases.chat}/v3/config`, {
-      method: 'GET',
-      headers: cliChatHeaders({
+    let headers: Record<string, string>
+    if (config.id === BUDDY_CN.id) {
+      headers = catalogHeaders({
+        uid: credential.uid,
+        accessToken: credential.accessToken,
+        realm: 'cn',
+        enterpriseId: credential.extras['enterpriseId'] ?? '',
+      })
+    } else {
+      const machineId = await deriveDeviceId(credential.uid, 'machine')
+      const sessionId = await deriveDeviceId(credential.uid, 'session')
+      headers = cliChatHeaders({
         uid: credential.uid,
         machineId,
         sessionId,
@@ -439,7 +445,12 @@ export function buildBuddyProvider(config: VariantConfig, env?: Env): Provider {
         // ⚠️ **必须传变体**：国际版与国内版要求不同的渠道指纹，
         // 用错会回 `11128 unapproved channel`（伪装成「安全策略拦截」）。
         variant: config.id,
-      }),
+      })
+    }
+
+    const res = await fetch(`${bases.chat}/v3/config`, {
+      method: 'GET',
+      headers,
       signal: AbortSignal.timeout(20_000),
     })
     if (!res.ok) {

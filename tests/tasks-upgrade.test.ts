@@ -120,7 +120,8 @@ test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请�
     const tasks = await listTasks({ uid: 'u-gl', accessToken: 'tok', realm: 'global' }, {} as Env)
     assert.equal(tasks.length, 1)
     assert.equal(m.calls.length, 1, '国际版只允许打 1 次默认任务列表，严禁再打 mp 支路')
-    assert.equal(m.calls[0]?.headers['origin'], 'https://www.workbuddy.ai', '裸 uid 国际版必须带国际 Origin')
+    assert.equal(m.calls[0]?.headers['origin'], undefined, 'desktopHeaders 不再发送伪浏览器 Origin')
+    assert.equal(m.calls[0]?.headers['x-domain'], 'www.workbuddy.ai', '裸 uid 国际版必须带国际 X-Domain')
     assert.equal(m.calls[0]?.headers['x-client-version'], '5.12.5', '国际版应发送 5.12.5（不得泄漏国内 5.13.1）')
     assert.equal(m.calls[0]?.headers['x-client-platform'], 'windows', '国际版应发送 windows（绝不能出现 miniprogram）')
     assert.equal(m.calls[0]?.headers['x-client-product'], 'workbuddy-ai', '国际版应发送 workbuddy-ai（不得泄漏国内 WorkBuddy）')
@@ -129,7 +130,8 @@ test('🔴 国际版（global / workbuddy）绝不发送任何小程序 mp 请�
     const { acceptTasks } = await import('../src/upstream/tasks.ts')
     await acceptTasks({ uid: 'u-gl', accessToken: 'tok', realm: 'global' }, {} as Env, ['chat_5'])
     assert.equal(m.calls.length, 2)
-    assert.equal(m.calls[1]?.headers['origin'], 'https://www.workbuddy.ai')
+    assert.equal(m.calls[1]?.headers['origin'], undefined)
+    assert.equal(m.calls[1]?.headers['x-domain'], 'www.workbuddy.ai')
     assert.equal(m.calls[1]?.headers['x-client-version'], '5.12.5')
     assert.equal(m.calls[1]?.headers['x-client-platform'], 'windows')
     assert.equal(m.calls[1]?.headers['x-client-product'], 'workbuddy-ai')
@@ -315,7 +317,7 @@ test('小程序 Sequential_Tasks_1 上报 mp 域，Sequential_Tasks_2 未解锁�
       {} as Env,
     )
     assert.equal(r1.ok, true)
-    assert.ok(m.calls.some((c) => c.url === 'https://www.codebuddy.cn/v2/report'), '应向 mp billing 域上报')
+    assert.ok(m.calls.some((c) => c.url === 'https://www.workbuddy.cn/v2/report'), '应向 unified billing 域 www.workbuddy.cn 上报')
 
     const r2 = await executeAction(
       { code: 'Sequential_Tasks_2', action: 'sequentialTask2', delayMs: 0 },

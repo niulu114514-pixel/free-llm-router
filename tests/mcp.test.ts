@@ -190,7 +190,8 @@ test('MCP：generate_video -> get_video_task 与 generate_3d -> get_3d_task 多�
     if (url.endsWith('/v2/videos/generations')) {
       assert.equal(h.get('x-client-version'), '5.12.5', '国际媒体请求应发送国际 5.12.5 版本而非国内 5.13.1')
       assert.equal(h.get('x-client-product'), 'workbuddy-ai', '国际媒体请求绝不能泄漏国内 WorkBuddy 产品标识')
-      assert.equal(h.get('origin'), 'https://www.workbuddy.ai', '国际媒体请求 Origin 必须为 www.workbuddy.ai')
+      assert.equal(h.get('x-domain'), 'www.workbuddy.ai', '国际媒体请求 X-Domain 必须为 www.workbuddy.ai')
+      assert.equal(h.get('origin'), null, 'desktopHeaders 不再发送伪浏览器 Origin')
       lastVideoBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
       if (lastVideoBody.prompt === '带参考素材延时') {
         assert.deepEqual(lastVideoBody.reference_images, [{ image_url: 'https://cdn.example.com/ref.png' }])

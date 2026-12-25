@@ -20,11 +20,11 @@ import { cliChatHeaders, deriveDeviceId, referenceChatHeaders } from '../src/ups
 
 const UID = 'e3f1c2a4-5b6d-4e8f-9a0b-1c2d3e4f5a6b'
 
-test('🔴 两个端点的 X-Machine-ID 必须逐字相同（同一账号 = 同一台设备）', async () => {
+test('🔴 国内版 5.13.1 chat 不得发送自造的 X-Machine-ID / X-Session-ID，国际版仍保持透传一致', async () => {
   const machineId = await deriveDeviceId(UID, 'machine')
   const sessionId = await deriveDeviceId(UID, 'session')
 
-  // `/v3/config` 那条路径
+  // `/v3/config` 旧 CLI 路径仍保留派生设备头（国际版探测使用）
   const configHeaders = cliChatHeaders({
     uid: UID,
     machineId,
@@ -32,7 +32,7 @@ test('🔴 两个端点的 X-Machine-ID 必须逐字相同（同一账号 = 同�
     accessToken: 'tok',
     conversationRequestId: 'rid',
   })
-  // `chat` 那条路径（国内版）
+  // `chat` 那条路径（国内版 5.13.1 真机抓包证实从不在 HTTP 头携带这两个字段）
   const chatHeaders = referenceChatHeaders({
     uid: UID,
     accessToken: 'tok',
@@ -42,12 +42,8 @@ test('🔴 两个端点的 X-Machine-ID 必须逐字相同（同一账号 = 同�
   })
 
   assert.equal(configHeaders['X-Machine-ID'], machineId)
-  assert.equal(
-    chatHeaders['X-Machine-ID'],
-    machineId,
-    '⚠️ chat 没发 X-Machine-ID（或缺它会让上游按设备维度 429 14003）',
-  )
-  assert.equal(chatHeaders['X-Session-ID'], sessionId, '⚠️ chat 没发 X-Session-ID')
+  assert.equal(chatHeaders['X-Machine-ID'], undefined, '国内版 5.13.1 chat 不得发 X-Machine-ID')
+  assert.equal(chatHeaders['X-Session-ID'], undefined, '国内版 5.13.1 chat 不得发 X-Session-ID')
 })
 
 test('🔴 国际版 chat 也必须用同一个值（不得再走 deriveUuidLike 的另一套形态）', async () => {

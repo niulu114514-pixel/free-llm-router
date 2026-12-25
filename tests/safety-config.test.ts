@@ -421,24 +421,12 @@ test('11128(channel_blocked) 仍不换号：渠道指纹与账号无关', () => 
   assert.equal(shouldRotate('channel_blocked'), false)
 })
 
-test('🔴 防封节奏只对 workbuddy 生效：其它供应商必须零延迟', async () => {
-  // ## 为什么（2026-10-22，用户实测反证）
-  //
-  // 限速/抖动来自封号复盘 P2，目的是**伪装**：让「机器连发」看起来像「真人操作」。
-  // **伪装只对需要伪装的上游有意义。**
-  //
-  // `workbuddy`（国际版）是我们冒充桌面客户端去打的上游，风控判据在那儿；
-  // 而 `qodercn` / `qoder` / `cline` 等用的是**它们自己的官方凭据**，
-  // 本来就没有「像不像官方客户端」的问题 —— 给它们加人为延迟只是白等，
-  // 还会把用户的并发能力压下去。
-  //
-  // 实测依据（`src/gateway/throttle.ts` 文件头那张表）：
-  // qodercn 20 并发（流式/非流式两轮）**全部成功、账号零损伤**。
+test('🔴 防封节奏只对 buddy / workbuddy 生效：其它供应商必须零延迟', async () => {
   configureThrottle({ qps: 5, jitterMs: 300 })
   try {
-    for (const pid of ['qodercn', 'qoder', 'cline', 'buddy', undefined]) {
+    for (const pid of ['qodercn', 'qoder', 'cline', 'loomy', 'raccoon', undefined]) {
       const sleeps: number[] = []
-      // 连发两次：若是 workbuddy，第二次必然要排队
+      // 连发两次：非腾讯模拟协议供应商必须零等待
       await throttleUpstream('warm', async (ms) => { sleeps.push(ms) }, undefined, pid)
       await throttleUpstream('warm', async (ms) => { sleeps.push(ms) }, undefined, pid)
       assert.deepEqual(
@@ -447,11 +435,13 @@ test('🔴 防封节奏只对 workbuddy 生效：其它供应商必须零延迟'
         `⚠️ ${pid ?? '(未指定)'} 被加了防封延迟 —— 它不需要伪装，加了只是白等`,
       )
     }
-    // 对照：workbuddy 必须真的排队（否则「防封开关」是空的）
-    const wb: number[] = []
-    await throttleUpstream('wb-acct', async (ms) => { wb.push(ms) }, undefined, 'workbuddy')
-    await throttleUpstream('wb-acct', async (ms) => { wb.push(ms) }, undefined, 'workbuddy')
-    assert.ok(wb.length > 0, '⚠️ workbuddy 没被限速 —— 防封开关失效')
+    // 对照：buddy 与 workbuddy 必须真的排队（否则「防封开关」是空的）
+    for (const pid of ['buddy', 'workbuddy']) {
+      const sleeps: number[] = []
+      await throttleUpstream(`${pid}-acct`, async (ms) => { sleeps.push(ms) }, undefined, pid)
+      await throttleUpstream(`${pid}-acct`, async (ms) => { sleeps.push(ms) }, undefined, pid)
+      assert.ok(sleeps.length > 0, `⚠️ ${pid} 没被限速 —— 防封开关失效`)
+    }
   } finally {
     configureThrottle({ qps: 0, jitterMs: 0 })
   }

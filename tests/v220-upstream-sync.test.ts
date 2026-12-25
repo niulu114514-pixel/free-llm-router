@@ -256,15 +256,15 @@ test('CodeArts v2.8.1 对齐：CloudWAF / 参数错码不换号不冷却，top_p
   assert.equal(ok.top_p, 0.9)
 })
 
-test('Loomy 1214 迁移、ZCode 4.2.0、TRAE 4011 与 LobsterAI 40302 + 续期 singleflight', async () => {
+test('Loomy 1214 迁移、ZCode 4.2.1、TRAE 4011 与 LobsterAI 40302 + 续期 singleflight', async () => {
   // Loomy 1017 下线并迁至 1214
   assert.ok(LOOMY_RETIRED_MODEL_IDS.has('deepseek-v4.1-flash-1017'))
   assert.equal(isLoomyChatModel({ id: 'deepseek-v4.1-flash-1017', type: 'chat' }), false)
   assert.equal(resolveLoomyWireModel('deepseek-v4.1-flash'), 'deepseek-v4.1-flash-1214')
   assert.equal(canonicalKeyFor('loomy', 'deepseek-v4.1-flash-1214', 'DeepSeek V4.1 Flash')?.key, 'deepseek-v4-1-flash')
 
-  // ZCode 4.2.0
-  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.2.0')
+  // ZCode 4.2.1
+  assert.equal(ZCODE_APP_VERSION_FALLBACK, '4.2.1')
 
   // TRAE 4011
   assert.ok(traeStreamErrorMessage(4011, 'rate limit', 'test-model').includes('4011'))

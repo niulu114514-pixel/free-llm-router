@@ -21,7 +21,9 @@ import { DEFAULT_UPSTREAM } from '../src/env.ts'
 test('v2.3.8 loginEndpoints 与 默认 CN chatBase 全面升级至桌面端口径', () => {
   assert.equal(LOGIN_UA, 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
   assert.equal(BUDDY_CN.chatBase, 'https://www.workbuddy.cn')
+  assert.equal(BUDDY_CN.billingBase, 'https://www.workbuddy.cn')
   assert.equal(DEFAULT_UPSTREAM.chat, 'https://www.workbuddy.cn')
+  assert.equal(DEFAULT_UPSTREAM.billing, 'https://www.workbuddy.cn')
 
   const cn = loginEndpoints(BUDDY_CN.chatBase, 'cn')
   assert.equal(cn.state, 'https://www.workbuddy.cn/v2/plugin/auth/state?platform=workbuddy')
@@ -144,7 +146,7 @@ test('v2.3.8 startLogin / pollLogin / refreshCredential 发出桌面 RPC 头族�
     assert.equal(refreshCall.headers.get('content-type'), 'application/json')
     assert.equal(refreshCall.headers.get('x-domain'), 'www.workbuddy.cn')
     assert.equal(refreshCall.headers.get('x-refresh-token'), 'rt-1')
-    assert.equal(refreshCall.headers.get('x-auth-refresh-source'), 'ide-main')
+    assert.equal(refreshCall.headers.get('x-auth-refresh-source'), 'plugin')
     assert.equal(refreshCall.headers.get('x-user-id'), 'uid-cn-1')
   } finally {
     globalThis.fetch = origFetch
@@ -161,6 +163,17 @@ test('v2.3.8 referenceChatHeaders CN 分支发出完整 WorkBuddy 5.13.1 桌面�
   })
   assert.equal(h['User-Agent'], 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
   assert.ok(!h['User-Agent'].includes('CodeBuddyIDE'))
+  assert.equal(h['Accept'], 'application/json')
+  assert.equal(h['X-Stainless-Lang'], 'js')
+  assert.equal(h['X-Stainless-Package-Version'], '6.25.0')
+  assert.equal(h['X-Stainless-OS'], 'Windows')
+  assert.equal(h['X-Stainless-Arch'], 'x64')
+  assert.equal(h['X-Stainless-Runtime'], 'node')
+  assert.equal(h['X-Stainless-Runtime-Version'], 'v22.21.1')
+  assert.equal(h['X-Stainless-Retry-Count'], '0')
+  assert.match(h['acp-connection-id'] ?? '', /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  assert.equal(h['X-Machine-ID'], undefined)
+  assert.equal(h['X-Session-ID'], undefined)
   assert.equal(h['X-Domain'], 'www.workbuddy.cn')
   assert.equal(h['X-Product'], 'SaaS')
   assert.equal(h['X-IDE-Name'], 'WorkBuddy')

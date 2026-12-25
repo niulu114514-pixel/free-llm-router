@@ -7,7 +7,7 @@
 import { resolveUpstream, type Env } from '../env.js'
 import { isActive, type AccountState } from '../pool/state.js'
 import { DEFAULT_PROVIDER } from '../providers/index.js'
-import { cliChatHeaders, deriveDeviceId } from '../upstream/headers.js'
+import { catalogHeaders } from '../upstream/headers.js'
 
 /** 模型目录单条（OpenAI 兼容形状）。 */
 export interface OpenAiModel {
@@ -192,25 +192,18 @@ export async function listModels(
   env: Env,
 ): Promise<OpenAiModel[]> {
   const bases = resolveUpstream(env)
-  const machineId = await deriveDeviceId(ctx.uid, 'machine')
-  const sessionId = await deriveDeviceId(ctx.uid, 'session')
-  const headers = cliChatHeaders({
+  const eid = (
+    ctx.enterpriseId ??
+    ctx.extras?.enterpriseId ??
+    ctx.extras?.enterprise_id ??
+    ''
+  ).trim()
+  const headers = catalogHeaders({
     uid: ctx.uid,
-    machineId,
-    sessionId,
     accessToken: ctx.accessToken,
-    conversationRequestId: crypto.randomUUID().replaceAll('-', ''),
+    realm: bases.chat.includes('workbuddy.ai') ? 'global' : 'cn',
+    ...(eid !== '' ? { enterpriseId: eid } : {}),
   })
-  // 个人账号不发企业头与 X-No-Enterprise-Id；企业账号在有 X-User-Id 时成套附带 X-Enterprise-Id + X-Tenant-Id
-  delete headers['X-No-Enterprise-Id']
-  if (ctx.accessToken !== '') {
-    const identity = catalogIdentityHeaders(ctx)
-    if (identity['X-User-Id'] !== undefined) {
-      Object.assign(headers, identity)
-    } else {
-      delete headers['X-User-Id']
-    }
-  }
 
   const res = await fetch(`${bases.chat}/v3/config`, {
     method: 'GET',

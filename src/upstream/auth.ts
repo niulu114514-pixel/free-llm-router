@@ -355,7 +355,7 @@ export async function refreshCredential(input: {
     Authorization: `Bearer ${input.accessToken}`,
     // ⚠️ 安全红线：X-Refresh-Token 只能出现在续期请求里（Go 侧 headers.go:214 明确记录）
     'X-Refresh-Token': input.refreshToken,
-    'X-Auth-Refresh-Source': 'ide-main',
+    'X-Auth-Refresh-Source': 'plugin',
     'X-User-Id': input.uid.replace(/^workbuddy:/, ''),
   }
   if (input.enterpriseId !== '') headers['X-Enterprise-Id'] = input.enterpriseId

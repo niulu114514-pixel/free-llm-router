@@ -11,6 +11,7 @@ import { test } from 'node:test'
 import {
   billingHeaders,
   billingUserAgent,
+  checkinUserAgent,
   CLI_VERSION,
   CLIENT_IDENTITY_PLATFORM,
   CLIENT_IDENTITY_PRODUCT,
@@ -53,12 +54,20 @@ test('🔴 国内 5.13.1 / CLI 2.185.0 与国际 5.12.5 / CLI 2.181.0 版本段�
 
   assert.equal(cliUserAgent(), 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
   assert.equal(desktopUserAgent('cn'), 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0')
-  assert.equal(billingUserAgent('cn'), 'WorkBuddy/5.13.1')
+  assert.equal(billingUserAgent('cn'), 'axios/1.16.1')
+  assert.equal(
+    checkinUserAgent('cn'),
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36',
+  )
 
   assert.equal(INTL_DESKTOP_UA, 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
   assert.equal(cliUserAgentIntl(), 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
   assert.equal(desktopUserAgent('global'), 'workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0')
-  assert.equal(billingUserAgent('global'), 'WorkBuddy/5.12.5')
+  assert.equal(billingUserAgent('global'), 'axios/1.16.1')
+  assert.equal(
+    checkinUserAgent('global'),
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36',
+  )
 
   // 国内/国际桌面主版本号不得互串
   for (const glUa of [INTL_DESKTOP_UA, cliUserAgentIntl(), desktopUserAgent('global')]) {
