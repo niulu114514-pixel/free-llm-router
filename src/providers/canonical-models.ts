@@ -223,6 +223,34 @@ export const CANONICAL_OVERRIDES: Readonly<Record<string, Readonly<Record<string
     'doubao-seed-2.0-code': 'doubao-seed-2-0-code',
   },
 
+  // AStudio（讯飞星辰）私有 slug 与厂商前缀归并到规范键
+  astudio: {
+    'xdeepseek-flash-in': 'deepseek-v4-1-flash',
+    'xopdeepseekv4pro0813': 'deepseek-v4-pro',
+    'xopdsv4flash0731in': 'deepseek-v4-flash',
+    'xopglm52': 'glm-5-2',
+    'zhipu/glm-5.4': 'glm-5-4',
+    'zhipu/glm-5.3': 'glm-5-3',
+    'zhipu/glm-5.3-flash': 'glm-5-3-flash',
+    'moonshot/kimi-k2.8-preview': 'kimi-k2-8-preview',
+  },
+
+  // 妙手 CatPaw（美团）跨渠道规范键归并
+  catpaw: {
+    'deepseek-v4-flash': 'deepseek-v4-flash',
+    'deepseek-v4-pro': 'deepseek-v4-pro',
+    'glm-5.3': 'glm-5-3',
+    'glm-5.3-flash': 'glm-5-3-flash',
+    'glm-5.3-flashx': 'glm-5-3-flashx',
+    'minimax-m3': 'minimax-m3',
+    'kimi-k3': 'kimi-k3',
+  },
+
+  // QwenWork（千问办公）跨渠道规范键归并
+  qwenwork: {
+    'qwen3.8-max-preview': 'qwen3-8-max',
+  },
+
 }
 
 /**
@@ -250,6 +278,7 @@ export const CANONICAL_NAMES: Readonly<Record<string, string>> = {
   'kimi-k3': 'Kimi K3',
   'kimi-k3-1': 'Kimi K3.1',
   'kimi-k3-1-pro': 'Kimi K3.1 Pro',
+  'kimi-k3-2-flash': 'Kimi K3.2 Flash',
   'kimi-k2-8-preview': 'Kimi K2.8 Preview',
   'kimi-k2-7': 'Kimi K2.7',
   'kimi-k2-7-code': 'Kimi K2.7 Code',

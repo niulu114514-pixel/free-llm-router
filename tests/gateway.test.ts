@@ -660,11 +660,13 @@ test('⚠️ pick 的 preferred 必须只「排到最前」，不可绕过健康
   // 它压根不在 candidates 里 ⇒ 自然回落到其余候选。
   // ⚠️ 绝不能因为「粘性的那个挂了」就报「没有可用账号」。
   const src = readFileSync('src/pool/AccountPoolDO.ts', 'utf8')
-  const i = src.indexOf('const preferred = request.preferred')
+  const i = src.indexOf('if (request.preferred)')
   assert.ok(i > 0, 'pick 应读取 request.preferred')
-  const block = src.slice(i, i + 400)
-  // 必须是在 candidates 里 find —— 而不是在原始账号表里直接取
-  assert.ok(block.includes('candidates.find'), '必须从**候选集**里找（保证健康检查已通过）')
+  const block = stripComments(src.slice(i, src.indexOf('\n    }', i) + 6))
+  // 必须同时校验 provider 归属、excluded 列表与 block(state)（保证健康/冷却/锁检查已通过）
+  assert.ok(block.includes('state.provider === provider'), '必须校验 provider 归属')
+  assert.ok(block.includes('!excluded?.has(state.uid)'), '必须尊重 exclude 列表')
+  assert.ok(block.includes('!block(state)'), '必须经过健康/冷却/永久锁/严格临期检查')
 })
 
 test('🔴 会话粘性 key 只能来自**客户端显式标识**，绝不从内容推断', () => {
@@ -1096,12 +1098,14 @@ test('🔴 同号并发必须摊开（否则上游踢掉先前的流）', () => 
   const src = readFileSync('src/pool/AccountPoolDO.ts', 'utf8')
   const i = src.indexOf('async pick(request: PickRequest)')
   // 窗口取到 pick() 末尾（函数体随「指定账号」等逻辑增长，固定字数会截断）
-  const block = stripComments(src.slice(i, src.indexOf('\n  }\n', src.indexOf('浮点误差兜底', i))))
+  const block = stripComments(src.slice(i, src.indexOf('\n  }\n', i)))
   assert.ok(/SPREAD_WINDOW_MS/.test(block), '必须按时间窗摊开刚被选中的账号')
-  assert.ok(/notePickedAt\(/.test(block), '必须记录/查询最近选中的时刻')
+  assert.ok(/this\.recentlyPicked\.get\(/.test(block) && /this\.picked\(/.test(block), '必须查询并经 picked() 记录最近选中的时刻')
+  const pickedStart = src.indexOf('private picked(')
+  assert.ok(pickedStart > 0 && /this\.recentlyPicked\.set\(/.test(src.slice(pickedStart, pickedStart + 260)), 'private picked() 必须记录 recentlyPicked')
   assert.ok(
-    /fresh\.length > 0 \? fresh : candidates/.test(block),
-    '⚠️ 摊开失败时必须**回落到全部候选** —— 绝不因此报「无可用账号」',
+    /now - lastPicked < SPREAD_WINDOW_MS \? 1 : 0/.test(block),
+    '⚠️ 摊开必须只降档不丢弃候选 —— 全在摊开窗口内时仍须回落派发',
   )
 })
 
@@ -1111,8 +1115,8 @@ test('⚠️ 摊开必须让位于显式会话粘性（有 user 字段时优先 
   const src = readFileSync('src/pool/AccountPoolDO.ts', 'utf8')
   const i = src.indexOf('async pick(request: PickRequest)')
   // 窗口取到 pick() 末尾（函数体随「指定账号」等逻辑增长，固定字数会截断）
-  const block = stripComments(src.slice(i, src.indexOf('\n  }\n', src.indexOf('浮点误差兜底', i))))
-  const prefIdx = block.indexOf('preferred !== ')
+  const block = stripComments(src.slice(i, src.indexOf('\n  }\n', i)))
+  const prefIdx = block.indexOf('if (request.preferred)')
   const spreadIdx = block.indexOf('SPREAD_WINDOW_MS')
   assert.ok(prefIdx > 0 && spreadIdx > 0, '两段逻辑都应存在')
   assert.ok(prefIdx < spreadIdx, '⚠️ 粘性判断必须在摊开**之前**')
@@ -1256,7 +1260,7 @@ test('🔴 不是客户端的错就不要回 400（否则客户端以为是自�
 test('⚠️ 客户端版本号必须与仓库内 5.13.1 分发包依据一致，且同仓库同源无自相矛盾', () => {
   // 国内桌面分发包升级至 5.13.1 / CLI 2.185.0，`realtime.ts` 引用同源 `DESKTOP_VERSION`。
   const src = readFileSync('src/upstream/headers.ts', 'utf8')
-  assert.ok(/export const CLIENT_VERSION = '5\.13\.1'/.test(src), 'CLIENT_VERSION 应为 5.13.1')
+  assert.ok(/export const CLIENT_VERSION = '5\.13\.2'/.test(src), 'CLIENT_VERSION 应为 5.13.2')
   assert.ok(/export const CLI_VERSION = '2\.185\.0'/.test(src), 'CLI_VERSION 应为 2.185.0')
   assert.ok(!/CLIENT_VERSION = '5\.5\.[46]'/.test(src), '不得残留旧的 5.5.4/5.5.6')
   // 同仓库内保持同源引用，不硬编码旧版本
@@ -1435,15 +1439,15 @@ test('🔴 国内版与国际版的 chat 头必须是各自对应的桌面端 5.
   const dom = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'buddy' })
   const intl = referenceChatHeaders({ uid: 'u', accessToken: 'tok', variant: 'workbuddy' })
 
-  assert.equal(dom['User-Agent'], 'WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0', '国内版 UA 必须对齐 WorkBuddy CN 5.13.1')
+  assert.equal(dom['User-Agent'], 'WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0', '国内版 UA 必须对齐 WorkBuddy CN 5.13.2')
   assert.equal(
-    intl['User-Agent'], 'WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0',
-    '国际版 UA 必须逐字对齐 5.12.5 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.181.0）',
+    intl['User-Agent'], 'WorkBuddy/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0',
+    '国际版 UA 必须逐字对齐 5.13.4 桌面端分发包（含小写 workbuddy-ai 与 CLI/2.185.0）',
   )
-  assert.equal(dom['X-IDE-Version'], '5.13.1', '国内版版本是 5.13.1')
-  assert.equal(intl['X-IDE-Version'], '5.12.5', '国际版版本是 5.12.5')
-  assert.ok(dom['User-Agent']?.includes('5.13.1'), '国内 UA 与 X-IDE-Version 必须同版本')
-  assert.ok(intl['User-Agent']?.includes('5.12.5'), '国际 UA 与 X-IDE-Version 必须同版本')
+  assert.equal(dom['X-IDE-Version'], '5.13.2', '国内版版本是 5.13.2')
+  assert.equal(intl['X-IDE-Version'], '5.13.4', '国际版版本是 5.13.4')
+  assert.ok(dom['User-Agent']?.includes('5.13.2'), '国内 UA 与 X-IDE-Version 必须同版本')
+  assert.ok(intl['User-Agent']?.includes('5.13.4'), '国际 UA 与 X-IDE-Version 必须同版本')
 
   assert.equal(dom['X-IDE-Name'], 'WorkBuddy')
   assert.equal(dom['X-IDE-Type'], 'WorkBuddy')
@@ -1455,9 +1459,9 @@ test('🔴 国内版与国际版的 chat 头必须是各自对应的桌面端 5.
   assert.equal(intl['X-Domain'], 'www.workbuddy.ai')
   assert.equal(dom['X-Private-Data'], 'false')
   assert.equal(intl['X-Private-Data'], 'true')
-  assert.equal(dom['X-Client-Version'], '5.13.1')
+  assert.equal(dom['X-Client-Version'], '5.13.2')
   assert.equal(dom['X-Client-Product'], 'WorkBuddy')
-  assert.equal(intl['X-Client-Version'], '5.12.5')
+  assert.equal(intl['X-Client-Version'], '5.13.4')
   assert.equal(intl['X-Client-Product'], 'workbuddy-ai')
   assert.ok(!('X-Product-Code' in dom), '国内桌面端 chat 不再发 X-Product-Code')
   assert.ok(!('X-Product-Code' in intl), '国际服不再发 X-Product-Code')

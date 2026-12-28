@@ -1,6 +1,6 @@
 import { useQueryClient } from '@tanstack/react-query'
 import { CheckCircle2, Copy, ExternalLink, Globe, Loader2, MessageSquareText, QrCode, RotateCcw, XCircle } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import { Button, buttonClass } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -17,6 +17,10 @@ const KIND_LABEL: Record<string, string> = {
   loomy: '短信 / 微信登录',
   doubaowork: '豆包扫码登录',
   zcode: '浏览器授权登录',
+  comate: '设备授权登录',
+  catpaw: '网页授权登录',
+  qwenwork: '设备码登录',
+  'qwenwork-intl': '设备码登录',
 }
 export const loginKindLabel = (id: string) => KIND_LABEL[id] ?? '设备码登录'
 
@@ -25,6 +29,8 @@ const CALLBACK_HINT: Record<string, string> = {
   codearts: '完成华为登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
   trae: '完成 TRAE 登录后浏览器会跳到本服务的提示页，回到这里等待即可，凭据会自动保存。',
   zcode: '国内手机号优先使用「Z.ai 国内」；旧版 BigModel 若触发 3004 会自动引导先关联 Z.ai 国内再完成授权。若微信二维码灰框提示阻止访问本地网络，可点页面底部短信/密码图标，或将 open.weixin.qq.com 设为代理直连。',
+  comate: '在打开的百度文心快码页面完成登录并点击确认授权设备，系统会自动取得 License 并保存（无需复制 Cookie）。',
+  catpaw: '在打开的妙手登录页完成登录后，系统会通过服务端 poll-token 通道自动获取登录态，回到此处等待几秒即可。',
 }
 
 interface StartBody {
@@ -86,19 +92,22 @@ export function LoginFlow({ provider }: { provider: Provider }) {
     }
   }, [])
 
-  const finish = (who: string) => {
+  const finish = useCallback((who: string) => {
     if (!alive.current) return
     setPhase({ kind: 'done', who })
     for (const k of ['accounts', 'pool', 'credentials']) qc.invalidateQueries({ queryKey: [k] })
     toast.success(`${provider.name} 账号已添加`, { description: who })
-  }
+  }, [provider.name, qc])
 
   // 轮询：每 3 秒一次，直到成功 / 失败 / 过期 / 组件卸载
   const pollToken = phase.kind === 'waiting' ? phase.start.state : ''
+  const expiresInMs = phase.kind === 'waiting' ? phase.start.expiresInMs : undefined
   useEffect(() => {
     if (!pollToken) return
+    const controller = new AbortController()
+    const { signal } = controller
     const buddyPath = provider.id === 'buddy' ? '/admin/login/poll' : '/admin/providers/login/poll'
-    let deadline = Date.now() + Math.min((phase.kind === 'waiting' && phase.start.expiresInMs) || 5 * 60_000, 15 * 60_000)
+    let deadline = Date.now() + Math.min(expiresInMs || 5 * 60_000, 15 * 60_000)
     let timer: ReturnType<typeof setTimeout>
     const tick = async () => {
       if (!alive.current) return
@@ -107,8 +116,8 @@ export function LoginFlow({ provider }: { provider: Provider }) {
         return
       }
       try {
-        const r = await api<PollBody>(`${buddyPath}?state=${encodeURIComponent(pollToken)}`)
-        if (!alive.current) return
+        const r = await api<PollBody>(`${buddyPath}?state=${encodeURIComponent(pollToken)}`, { signal })
+        if (signal.aborted) return
         if (r.done) return finish(r.nickname || r.uid || '登录成功')
         if (r.status === 'need_phone')
           return setPhase({
@@ -138,14 +147,17 @@ export function LoginFlow({ provider }: { provider: Provider }) {
           return setPhase({ kind: 'failed', message: r.message || '登录失败' })
         if (r.message) setPhase((p) => (p.kind === 'waiting' ? { ...p, message: r.message! } : p))
       } catch {
-        /* 网络抖动：继续等下一轮 */
+        // 网络抖动继续等待，取消授权或卸载时停止。
+        if (signal.aborted) return
       }
       timer = setTimeout(tick, POLL_MS)
     }
     timer = setTimeout(tick, POLL_MS)
-    return () => clearTimeout(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pollToken])
+    return () => {
+      controller.abort()
+      clearTimeout(timer)
+    }
+  }, [pollToken, expiresInMs, provider.id, finish])
 
   const start = async (extra: Record<string, unknown> = {}) => {
     setPhase({ kind: 'starting' })
@@ -179,10 +191,12 @@ export function LoginFlow({ provider }: { provider: Provider }) {
 
   if (phase.kind === 'done')
     return (
-      <div className="flex flex-col items-center rounded-lg border px-4 py-6 text-center">
-        <CheckCircle2 className="text-success size-8" />
+      <div className="flex min-w-0 flex-col items-center rounded-lg border px-4 py-6 text-center">
+        <CheckCircle2 className="text-success size-4 shrink-0" strokeWidth={1.75} />
         <div className="mt-2 font-medium">登录成功</div>
-        <div className="text-muted-foreground mt-0.5 text-[13px]">{phase.who} 已加入账号池</div>
+        <div className="text-muted-foreground mt-0.5 max-w-full text-[13px] break-words [overflow-wrap:anywhere]">
+          {phase.who} 已加入账号池
+        </div>
         <Button variant="outline" size="sm" className="mt-4" onClick={reset}>
           再添加一个
         </Button>
@@ -191,14 +205,14 @@ export function LoginFlow({ provider }: { provider: Provider }) {
 
   if (phase.kind === 'failed')
     return (
-      <div className="border-danger/30 bg-danger/5 rounded-lg border px-4 py-4">
+      <div className="border-danger/30 bg-danger/5 min-w-0 rounded-lg border px-4 py-4">
         <div className="text-danger flex items-center gap-2 text-[13px] font-medium">
-          <XCircle className="size-4" /> 登录没有完成
+          <XCircle className="size-4 shrink-0" strokeWidth={1.75} /> 登录没有完成
         </div>
-        <p className="text-muted-foreground mt-1 text-[13px] break-words">{phase.message}</p>
+        <p className="text-muted-foreground mt-1 text-[13px] break-words [overflow-wrap:anywhere]">{phase.message}</p>
         <p className="text-muted-foreground mt-1 text-xs">可以重试，或改用下面的「粘贴凭据导入」。</p>
         <Button variant="outline" size="sm" className="mt-3" onClick={reset}>
-          <RotateCcw /> 重新开始
+          <RotateCcw strokeWidth={1.75} /> 重新开始
         </Button>
       </div>
     )
@@ -220,7 +234,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
     return (
       <div className="flex flex-wrap gap-2">
         <Button size="sm" onClick={() => setLoomyMode('sms')}>
-          <MessageSquareText /> 短信验证码
+          <MessageSquareText strokeWidth={1.75} /> 短信验证码
         </Button>
         <Button
           size="sm"
@@ -231,7 +245,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
             void start({ mode: 'wechat' })
           }}
         >
-          {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <QrCode />} 微信扫码
+          {phase.kind === 'starting' ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <QrCode strokeWidth={1.75} />} 微信扫码
         </Button>
       </div>
     )
@@ -246,7 +260,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
             disabled={phase.kind === 'starting'}
             onClick={() => void start({ authProvider: 'zai_cn' })}
           >
-            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} Z.ai 国内（推荐）
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <ExternalLink strokeWidth={1.75} />} Z.ai 国内（推荐）
           </Button>
           <Button
             size="sm"
@@ -254,7 +268,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
             disabled={phase.kind === 'starting'}
             onClick={() => void start({ authProvider: 'zai' })}
           >
-            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <Globe />} Z.ai 国际
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Globe strokeWidth={1.75} />} Z.ai 国际
           </Button>
           <Button
             size="sm"
@@ -262,7 +276,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
             disabled={phase.kind === 'starting'}
             onClick={() => void start({ authProvider: 'bigmodel' })}
           >
-            {phase.kind === 'starting' ? <Loader2 className="animate-spin" /> : <ExternalLink />} BigModel（旧版）
+            {phase.kind === 'starting' ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <ExternalLink strokeWidth={1.75} />} BigModel（旧版）
           </Button>
         </div>
         <p className="text-muted-foreground text-xs leading-relaxed">
@@ -274,7 +288,7 @@ export function LoginFlow({ provider }: { provider: Provider }) {
 
   return (
     <Button size="sm" disabled={phase.kind === 'starting'} onClick={() => void start()}>
-      {phase.kind === 'starting' && <Loader2 className="animate-spin" />}
+      {phase.kind === 'starting' && <Loader2 className="animate-spin" strokeWidth={1.75} />}
       发起{loginKindLabel(provider.id)}
     </Button>
   )
@@ -309,58 +323,92 @@ function WaitingPrompt({
   const qrSvg = start.qrSvg ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(start.qrSvg) : ''
 
   return (
-    <div className="rounded-lg border p-4">
+    <div className="min-w-0 overflow-hidden rounded-lg border p-4">
       {start.userCode ? (
         <>
-          <p className="text-[13px]">打开授权页面，输入下面的代码完成授权：</p>
-          <div className="mt-3 flex items-center gap-2">
-            <code className="bg-muted rounded-md px-3 py-1.5 font-mono text-lg font-semibold tracking-[0.2em] select-all">{start.userCode}</code>
-            <Button variant="ghost" size="icon-sm" aria-label="复制代码" onClick={() => copy(start.userCode!, '代码')}>
-              <Copy />
+          <p className="text-[13px] break-words">打开授权页面，输入下面的代码完成授权：</p>
+          <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
+            <code className="bg-muted max-w-full rounded-md px-3 py-1.5 font-mono text-base font-semibold tracking-[0.16em] break-words [overflow-wrap:anywhere] select-all sm:text-lg sm:tracking-[0.2em]">{start.userCode}</code>
+            <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label="复制代码" onClick={() => copy(start.userCode!, '代码')}>
+              <Copy strokeWidth={1.75} />
             </Button>
           </div>
           {verify && (
-            <a href={verify} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm', 'mt-3')}>
-              <ExternalLink /> 打开授权页面
-            </a>
+            <div className="mt-3 flex min-w-0 flex-wrap items-center gap-2">
+              <a href={verify} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm')}>
+                <ExternalLink strokeWidth={1.75} /> 打开授权页面
+              </a>
+              <Button variant="outline" size="sm" onClick={() => copy(verify, '授权链接')}>
+                <Copy strokeWidth={1.75} /> 复制链接
+              </Button>
+            </div>
           )}
-          <p className="text-muted-foreground mt-2 text-xs">链接里已带上代码时直接确认即可，否则手动输入上面的代码。</p>
+          {verify && (
+            <div className="text-muted-foreground/85 bg-muted/50 mt-2 rounded-md px-2.5 py-1.5 font-mono text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
+              {verify}
+            </div>
+          )}
+          <p className="text-muted-foreground mt-2 text-xs leading-relaxed break-words">
+            链接里已带上代码时直接确认即可，否则手动输入上面的代码。
+          </p>
         </>
       ) : qrImg || qrSvg ? (
         <>
-          <p className="text-[13px]">
+          <p className="text-[13px] break-words">
             {providerId === 'doubaowork' ? '用豆包 App 或抖音 App 扫描下方二维码完成授权：' : '用微信扫描下方二维码完成授权：'}
           </p>
-          <div className="mt-3 inline-block rounded-lg border bg-white p-2">
-            <img src={qrImg || qrSvg} alt="登录二维码" width={180} height={180} referrerPolicy="no-referrer" />
+          <div className="mt-3 inline-flex max-w-full items-center justify-center rounded-lg border bg-white p-2">
+            <img
+              src={qrImg || qrSvg}
+              alt="登录二维码"
+              width={180}
+              height={180}
+              className="h-auto max-w-full"
+              referrerPolicy="no-referrer"
+            />
           </div>
           {qrLink && (
-            <a href={qrLink} target="_blank" rel="noreferrer noopener" className="text-primary mt-1 block text-xs hover:underline">
+            <a
+              href={qrLink}
+              target="_blank"
+              rel="noreferrer noopener"
+              className="text-primary mt-1.5 block text-xs break-words [overflow-wrap:anywhere] hover:underline"
+            >
               二维码显示不出来？点这里打开
             </a>
           )}
         </>
       ) : (
         <>
-          <p className="text-[13px]">在浏览器里打开授权页面，登录并确认授权：</p>
+          <p className="text-[13px] break-words">在浏览器里打开授权页面，登录并确认授权：</p>
           {auth && (
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <a href={auth} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm')}>
-                <ExternalLink /> 打开授权页面
-              </a>
-              <Button variant="outline" size="sm" onClick={() => copy(auth, '授权链接')}>
-                <Copy /> 复制链接
-              </Button>
-            </div>
+            <>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <a href={auth} target="_blank" rel="noreferrer noopener" className={buttonClass('default', 'sm')}>
+                  <ExternalLink strokeWidth={1.75} /> 打开授权页面
+                </a>
+                <Button variant="outline" size="sm" onClick={() => copy(auth, '授权链接')}>
+                  <Copy strokeWidth={1.75} /> 复制链接
+                </Button>
+              </div>
+              <div className="text-muted-foreground/85 bg-muted/50 mt-2.5 rounded-md px-2.5 py-1.5 font-mono text-[11px] leading-snug break-words [overflow-wrap:anywhere]">
+                {auth}
+              </div>
+            </>
           )}
-          {CALLBACK_HINT[providerId] && <p className="text-muted-foreground mt-2 text-xs">{CALLBACK_HINT[providerId]}</p>}
+          {CALLBACK_HINT[providerId] && (
+            <p className="text-muted-foreground mt-2 text-xs leading-relaxed break-words [overflow-wrap:anywhere]">
+              {CALLBACK_HINT[providerId]}
+            </p>
+          )}
         </>
       )}
-      <div className="mt-4 flex items-center justify-between gap-3 border-t pt-3">
-        <span className="text-muted-foreground flex items-center gap-2 text-[13px]">
-          <Loader2 className="size-3.5 animate-spin" /> {message}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t pt-3">
+        <span className="text-muted-foreground flex min-w-0 flex-1 items-center gap-2 text-[13px]">
+          <Loader2 className="size-3.5 shrink-0 animate-spin" strokeWidth={1.75} />
+          <span className="min-w-0 break-words [overflow-wrap:anywhere]">{message}</span>
         </span>
-        <Button variant="ghost" size="sm" onClick={onCancel}>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={onCancel}>
           取消
         </Button>
       </div>
@@ -409,9 +457,9 @@ function LoomySms({ onDone, onCancel }: { onDone: (who: string) => void; onCance
   }
 
   return (
-    <div className="space-y-3 rounded-lg border p-4">
+    <div className="min-w-0 space-y-3 rounded-lg border p-4">
       <p className="text-[13px]">讯飞（Loomy）用短信验证码登录。</p>
-      <div className="flex gap-2">
+      <div className="flex min-w-0 gap-2">
         <Input
           type="tel"
           inputMode="numeric"
@@ -420,22 +468,31 @@ function LoomySms({ onDone, onCancel }: { onDone: (who: string) => void; onCance
           value={phone}
           disabled={!!state}
           onChange={(e) => setPhone(e.target.value)}
+          className="min-w-0 flex-1 text-base sm:text-[13px]"
         />
-        <Button variant="outline" disabled={busy || !!state || !/^1\d{10}$/.test(phone.trim())} onClick={send}>
+        <Button variant="outline" className="shrink-0" disabled={busy || !!state || !/^1\d{10}$/.test(phone.trim())} onClick={send}>
           发送验证码
         </Button>
       </div>
       {state && (
-        <div className="flex gap-2">
-          <Input inputMode="numeric" maxLength={8} placeholder="短信验证码" value={code} autoFocus onChange={(e) => setCode(e.target.value)} />
-          <Button disabled={busy || !code.trim()} onClick={submit}>
-            {busy && <Loader2 className="animate-spin" />}登录
+        <div className="flex min-w-0 gap-2">
+          <Input
+            inputMode="numeric"
+            maxLength={8}
+            placeholder="短信验证码"
+            value={code}
+            autoFocus
+            onChange={(e) => setCode(e.target.value)}
+            className="min-w-0 flex-1 text-base sm:text-[13px]"
+          />
+          <Button className="shrink-0" disabled={busy || !code.trim()} onClick={submit}>
+            {busy && <Loader2 className="animate-spin" strokeWidth={1.75} />}登录
           </Button>
         </div>
       )}
-      <div className="flex items-center justify-between">
-        <span className="text-muted-foreground text-xs">{msg}</span>
-        <Button variant="ghost" size="sm" onClick={onCancel}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-muted-foreground min-w-0 flex-1 text-xs break-words [overflow-wrap:anywhere]">{msg}</span>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={onCancel}>
           返回
         </Button>
       </div>
@@ -467,26 +524,41 @@ function LoomyBind({ state, nickname, onDone, onCancel }: { state: string; nickn
     }
   }
   return (
-    <div className="space-y-3 rounded-lg border p-4">
-      <p className="text-[13px]">
+    <div className="min-w-0 space-y-3 rounded-lg border p-4">
+      <p className="text-[13px] break-words">
         {nickname ? `微信「${nickname}」` : '这个微信号'}
         还没绑定手机号，填写手机号完成绑定：
       </p>
-      <div className="flex gap-2">
-        <Input type="tel" inputMode="numeric" maxLength={11} placeholder="11 位手机号" value={phone} onChange={(e) => setPhone(e.target.value)} />
-        <Button variant="outline" disabled={busy || !/^1\d{10}$/.test(phone.trim())} onClick={() => call('send')}>
+      <div className="flex min-w-0 gap-2">
+        <Input
+          type="tel"
+          inputMode="numeric"
+          maxLength={11}
+          placeholder="11 位手机号"
+          value={phone}
+          onChange={(e) => setPhone(e.target.value)}
+          className="min-w-0 flex-1 text-base sm:text-[13px]"
+        />
+        <Button variant="outline" className="shrink-0" disabled={busy || !/^1\d{10}$/.test(phone.trim())} onClick={() => call('send')}>
           发送验证码
         </Button>
       </div>
-      <div className="flex gap-2">
-        <Input inputMode="numeric" maxLength={8} placeholder="短信验证码" value={code} onChange={(e) => setCode(e.target.value)} />
-        <Button disabled={busy || !sent || !code.trim()} onClick={() => call('check')}>
+      <div className="flex min-w-0 gap-2">
+        <Input
+          inputMode="numeric"
+          maxLength={8}
+          placeholder="短信验证码"
+          value={code}
+          onChange={(e) => setCode(e.target.value)}
+          className="min-w-0 flex-1 text-base sm:text-[13px]"
+        />
+        <Button className="shrink-0" disabled={busy || !sent || !code.trim()} onClick={() => call('check')}>
           完成绑定
         </Button>
       </div>
-      <div className="flex items-center justify-between">
-        <span className="text-muted-foreground text-xs">{msg}</span>
-        <Button variant="ghost" size="sm" onClick={onCancel}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-muted-foreground min-w-0 flex-1 text-xs break-words [overflow-wrap:anywhere]">{msg}</span>
+        <Button variant="ghost" size="sm" className="shrink-0" onClick={onCancel}>
           取消
         </Button>
       </div>

@@ -9,6 +9,7 @@ import { Table, TD, TH, THead, TR } from '@/components/ui/table'
 import { useAccounts, useUsage } from '@/lib/queries'
 import type { UsageRow } from '@/lib/types'
 import { fmtCompact, fmtInt, fmtMs, pct } from '@/lib/utils'
+import { CreditsDailyPanel } from './CreditsDailyPanel'
 
 const RANGES = [
   { value: '1', label: '今日' },
@@ -17,8 +18,10 @@ const RANGES = [
   { value: '0', label: '全部' },
 ] as const
 type RangeValue = (typeof RANGES)[number]['value']
+type ViewMode = 'tokens' | 'credits'
 
 export function UsagePage() {
+  const [view, setView] = useState<ViewMode>(() => (localStorage.getItem('wb_usage_view') as ViewMode) || 'credits')
   const [range, setRange] = useState<RangeValue>(() => (localStorage.getItem('wb_usage_range') as RangeValue) || '7')
   const days = Number(range)
   const usage = useUsage(days)
@@ -41,24 +44,47 @@ export function UsagePage() {
           tokens: r.input + r.output,
         }))
 
+  const totalTokens = (u?.inputTokens ?? 0) + (u?.outputTokens ?? 0)
+
   return (
     <>
       <PageHeader
-        title="用量"
-        description="经网关转发的全部请求。汇总按天保留 90 天，明细保留最近 500 条。"
+        title="用量与积分"
+        description={view === 'credits' ? '按自然日（UTC+8）查看每天消耗了多少积分，支持按模型或按账号分组与余额入账对照。' : '经网关转发的全部请求。汇总按天保留 90 天，明细保留最近 500 条。'}
         actions={
-          <Segmented<RangeValue>
-            value={range}
-            onChange={(v) => {
-              localStorage.setItem('wb_usage_range', v)
-              setRange(v)
-            }}
-            options={[...RANGES]}
-          />
+          <div className="flex max-w-full min-w-0 flex-wrap items-center gap-2">
+            <Segmented<ViewMode>
+              value={view}
+              onChange={(v) => {
+                localStorage.setItem('wb_usage_view', v)
+                setView(v)
+              }}
+              options={[
+                { value: 'credits', label: '积分消耗' },
+                { value: 'tokens', label: 'Token 用量' },
+              ]}
+            />
+            {view === 'tokens' && (
+              <Segmented<RangeValue>
+                value={range}
+                onChange={(v) => {
+                  localStorage.setItem('wb_usage_range', v)
+                  setRange(v)
+                }}
+                className="h-auto min-h-8 max-w-full flex-wrap"
+                options={[...RANGES]}
+              />
+            )}
+          </div>
         }
       />
 
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      {view === 'credits' ? (
+        <CreditsDailyPanel />
+      ) : (
+        <>
+
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-4 xl:grid-cols-8">
         <StatCard
           label="今日消耗积分"
           value={fmtInt(Math.round(u?.todayCredits ?? 0))}
@@ -91,42 +117,56 @@ export function UsagePage() {
           sub="含上游报错与超时"
         />
         <StatCard
-          label="输入 token"
+          label="输入 Token"
           value={fmtCompact(u?.inputTokens ?? 0)}
           icon={ArrowDownToLine}
           loading={!u}
           sub={u ? fmtInt(u.inputTokens) : ''}
         />
         <StatCard
-          label="输出 token"
+          label="输出 Token"
           value={fmtCompact(u?.outputTokens ?? 0)}
           icon={ArrowUpFromLine}
           loading={!u}
           sub={u ? fmtInt(u.outputTokens) : ''}
         />
-        <StatCard label="平均耗时" value={fmtMs(u?.avgMs ?? 0)} icon={Clock} loading={!u} sub="首包到结束" />
+        <StatCard
+          label="合计 Token"
+          value={fmtCompact(totalTokens)}
+          icon={Coins}
+          tone="success"
+          loading={!u}
+          sub={u ? fmtInt(totalTokens) : ''}
+        />
+        <StatCard
+          label="平均耗时"
+          value={fmtMs(u?.avgMs ?? 0)}
+          icon={Clock}
+          loading={!u}
+          sub="首包到结束"
+        />
       </div>
 
       {/* `min-w-0`：Grid 子项默认 min-width:auto，内部宽内容（图表/表格）会把整页顶出视口。 */}
       <div className="mt-4 grid gap-4 xl:grid-cols-3">
-        <Card className="min-w-0 xl:col-span-2">
-          <CardHeader>
-            <div>
+        <Card className="min-w-0 overflow-hidden xl:col-span-2">
+          <CardHeader className="flex-wrap gap-2">
+            <div className="min-w-0">
               <CardTitle>请求趋势</CardTitle>
               <CardDescription>{days === 1 ? '今日按小时' : '按天'}，成功与失败分开堆叠</CardDescription>
             </div>
-            <div className="text-muted-foreground flex items-center gap-3 text-xs">
-              <span className="flex items-center gap-1.5">
-                <span className="bg-chart-1 size-2 rounded-sm" />
+            <div className="text-muted-foreground flex flex-wrap items-center gap-3 text-xs">
+              <span className="flex items-center gap-1.5 whitespace-nowrap">
+                <span className="bg-chart-1 size-2 shrink-0 rounded-sm" />
                 成功
               </span>
-              <span className="flex items-center gap-1.5">
-                <span className="bg-danger size-2 rounded-sm" />
+              <span className="flex items-center gap-1.5 whitespace-nowrap">
+                <span className="bg-danger size-2 shrink-0 rounded-sm" />
                 失败
               </span>
             </div>
           </CardHeader>
-          <div className="h-72 px-2 pb-4">
+          <div className="h-64 px-2 pb-4 sm:h-72">
             {!u ? (
               <Skeleton className="mx-3 h-full" />
             ) : series.length === 0 ? (
@@ -137,27 +177,28 @@ export function UsagePage() {
           </div>
         </Card>
 
-        <Card className="min-w-0">
-          <CardHeader>
-            <div>
+        <Card className="min-w-0 overflow-hidden">
+          <CardHeader className="flex-wrap gap-2">
+            <div className="min-w-0">
               <CardTitle>Token 消耗</CardTitle>
               <CardDescription>输入 + 输出</CardDescription>
             </div>
-            <div className="tabular text-right text-lg font-semibold">{fmtCompact((u?.inputTokens ?? 0) + (u?.outputTokens ?? 0))}</div>
+            <div className="tabular text-right font-sans text-lg font-semibold tracking-tight tabular-nums">
+              {fmtCompact(totalTokens)}
+            </div>
           </CardHeader>
           <div className="h-40 px-2">
             {u && series.length > 0 && <UsageAreaChart data={series} />}
           </div>
-          <div className="grid grid-cols-2 gap-3 px-5 pt-2 pb-5">
-            <Split label="输入" value={u?.inputTokens ?? 0} total={(u?.inputTokens ?? 0) + (u?.outputTokens ?? 0)} />
-            <Split label="输出" value={u?.outputTokens ?? 0} total={(u?.inputTokens ?? 0) + (u?.outputTokens ?? 0)} />
+          <div className="grid grid-cols-2 gap-3 px-4 pt-2 pb-5 sm:px-5">
+            <Split label="输入" value={u?.inputTokens ?? 0} total={totalTokens} />
+            <Split label="输出" value={u?.outputTokens ?? 0} total={totalTokens} />
           </div>
         </Card>
       </div>
 
       <div className="mt-4 grid gap-4 lg:grid-cols-2">
         <RankCard
-          className="min-w-0"
           title="按模型"
           rows={u?.byModel.map((r) => ({ ...r, key: r.model, name: r.model })) ?? []}
           total={u?.total ?? 0}
@@ -178,16 +219,21 @@ export function UsagePage() {
           loading={!u}
         />
       </div>
+        </>
+      )}
     </>
   )
 }
 
-function Split({ label, value, total }: { label: string; value: number; total: number }) {
+function Split({ label, value, total }: { label: number | string; value: number; total: number }) {
   return (
-    <div className="bg-muted/60 rounded-lg px-3 py-2.5">
-      <div className="text-muted-foreground text-xs">{label}</div>
-      <div className="tabular mt-0.5 font-semibold">
-        {fmtCompact(value)} <span className="text-muted-foreground text-xs font-normal">{pct(value, total).toFixed(0)}%</span>
+    <div className="bg-muted/60 min-w-0 rounded-lg px-3 py-2.5">
+      <div className="text-muted-foreground truncate text-xs">{label}</div>
+      <div className="tabular mt-0.5 truncate font-sans font-semibold tracking-tight tabular-nums">
+        {fmtCompact(value)}{' '}
+        <span className="text-muted-foreground font-sans text-xs font-normal tabular-nums">
+          {pct(value, total).toFixed(0)}%
+        </span>
       </div>
     </div>
   )
@@ -216,7 +262,7 @@ function RankCard({
       虽然被外层 `overflow-x-auto` 接住，卡片却仍按表格宽度撑开了 16px。
       加上 `overflow-hidden` 后卡片严格等于栅格列宽，横向滚动只发生在表格内部。
     */
-    <Card className={`overflow-hidden ${className ?? ''}`}>
+    <Card className={`min-w-0 overflow-hidden ${className ?? ''}`}>
       <CardHeader>
         <div>
           <CardTitle>{title}</CardTitle>
@@ -244,18 +290,30 @@ function RankCard({
             {rows.slice(0, 8).map((r) => (
               <TR key={r.key}>
                 <TD className="max-w-48">
-                  <div className={mono ? 'truncate font-mono text-[12.5px]' : 'truncate font-medium'}>{r.name}</div>
-                  {r.sub && <div className="text-muted-foreground truncate font-mono text-[11px]">{r.sub}</div>}
+                  <div className={mono ? 'truncate font-mono text-[12.5px]' : 'truncate font-medium'} title={r.name}>{r.name}</div>
+                  {r.sub && <div className="text-muted-foreground truncate font-mono text-[11px]" title={r.sub}>{r.sub}</div>}
                 </TD>
                 <TD>
                   <div className="flex items-center gap-2">
                     <Progress value={pct(r.count, total)} />
-                    <span className="tabular text-muted-foreground w-10 text-right text-xs">{pct(r.count, total).toFixed(0)}%</span>
+                    <span className="tabular text-muted-foreground w-10 text-right font-sans text-xs tabular-nums">
+                      {pct(r.count, total).toFixed(0)}%
+                    </span>
                   </div>
                 </TD>
-                <TD className="tabular text-right font-medium">{fmtInt(r.count)}</TD>
-                <TD className="tabular text-muted-foreground hidden text-right sm:table-cell">{fmtCompact(r.input + r.output)}</TD>
-                <TD className={r.failed ? 'tabular text-danger text-right' : 'tabular text-muted-foreground text-right'}>{r.failed}</TD>
+                <TD className="tabular text-right font-sans font-medium tabular-nums">{fmtInt(r.count)}</TD>
+                <TD className="tabular text-muted-foreground hidden text-right font-sans tabular-nums sm:table-cell">
+                  {fmtCompact(r.input + r.output)}
+                </TD>
+                <TD
+                  className={
+                    r.failed
+                      ? 'tabular text-danger text-right font-sans tabular-nums'
+                      : 'tabular text-muted-foreground text-right font-sans tabular-nums'
+                  }
+                >
+                  {r.failed}
+                </TD>
               </TR>
             ))}
           </tbody>

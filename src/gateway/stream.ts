@@ -21,112 +21,8 @@
  * （通过 `error` 帧），绝不静默吞掉。
  */
 
-/** 一帧的解析结果。 */
-export type FrameKind = 'chunk' | 'done' | 'error' | 'ignore'
-
-export interface ParsedFrame {
-  kind: FrameKind
-  /** `data:` 后面的原始 JSON 文本（`kind==='chunk'` 时）。 */
-  data?: string
-  /** 错误说明（`kind==='error'` 时）。 */
-  error?: string
-}
-
-/**
- * 解析一行 SSE。
- *
- * @param line 不含换行符的单行
- */
-export function parseSseLine(line: string): ParsedFrame {
-  const trimmed = line.trim()
-  if (trimmed === '') return { kind: 'ignore' }
-
-  // 注释行（`: heartbeat`）——上游用它保活，直接忽略
-  if (trimmed.startsWith(':')) return { kind: 'ignore' }
-
-  if (!trimmed.startsWith('data:')) {
-    // `event:` / `id:` / `retry:` 等：本项目不需要，忽略
-    return { kind: 'ignore' }
-  }
-
-  const payload = trimmed.slice(5).trim() // 去掉 'data:'
-  if (payload === '') return { kind: 'ignore' }
-  if (payload === '[DONE]') return { kind: 'done' }
-
-  // 校验是 JSON 对象；不是则如实报错（不静默丢）
-  if (!payload.startsWith('{')) {
-    return { kind: 'error', error: `非预期的 SSE 数据帧（不是 JSON 对象）：${payload.slice(0, 160)}` }
-  }
-
-  return { kind: 'chunk', data: payload }
-}
-
-/**
- * 判断一个已解析的 chunk 是否是**错误帧**。
- *
- * ## 为什么必须显式识别
- *
- * Go 侧记录了多个「没有任何报错就中断」的真实缺陷，全部源于解析器不认错误帧：
- * - 网关形态错误帧 `{stackTrace:[...], message, statusCodeValue:400}`
- *   —— **既没有 `code` 也没有 `error`、也没有 `choices`**；
- * - 上游直接回 JSON（完全没有 `data:` 帧）。
- *
- * 若不识别，客户端会看到「干净地停止、无任何报错」—— 这正是最糟的失败形态。
- *
- * @returns 错误说明，或 undefined（不是错误帧）
- */
-export function detectErrorFrame(chunk: Record<string, unknown>): string | undefined {
-  // 形态 1：OpenAI 标准错误
-  const err = chunk.error
-  if (err !== null && typeof err === 'object') {
-    const e = err as Record<string, unknown>
-    const msg = typeof e.message === 'string' ? e.message : JSON.stringify(e).slice(0, 200)
-    return msg
-  }
-
-  // 形态 2：业务码非 0（同时兼容数字码与字符串码如 Loomy 的 "100002"，及 msg/desc/message）
-  const code = chunk.code
-  const isNumErr = typeof code === 'number' && code !== 0
-  const isStrErr = typeof code === 'string' && code.trim() !== '' && code.trim() !== '0' && !/^0+$/.test(code.trim())
-  if (isNumErr || isStrErr) {
-    const msg = typeof chunk.msg === 'string' && chunk.msg !== ''
-      ? chunk.msg
-      : (typeof chunk.desc === 'string' && chunk.desc !== ''
-        ? chunk.desc
-        : (typeof chunk.message === 'string' ? chunk.message : ''))
-    return `上游业务错误 code=${String(code)}${msg === '' ? '' : ` msg=${msg}`}`
-  }
-
-  // 形态 3：网关形态（statusCodeValue / stackTrace）—— 最容易被漏掉的一类
-  const statusCodeValue = chunk.statusCodeValue
-  if (typeof statusCodeValue === 'number' && statusCodeValue >= 400) {
-    const msg = typeof chunk.message === 'string' ? chunk.message : '网关错误'
-    return `${msg}（statusCodeValue=${statusCodeValue}）`
-  }
-  if (Array.isArray(chunk.stackTrace) && chunk.choices === undefined) {
-    const msg = typeof chunk.message === 'string' ? chunk.message : '上游返回了堆栈信息'
-    return msg
-  }
-
-  // 形态 4：华为云风格 `{error_code, error_msg}`（CodeArts 在用）。
-  //
-  // ⚠️ 实测踩到：CodeArts 模型名不对时上游回的是
-  // `{"text":"[DONE]","error_code":"InferHub.002002009.404",
-  //   "error_msg":"The model is not registered, please request other model"}`
-  // —— 这一帧**既没有 `error`、也没有 `code`**（它是 `error_code`），
-  // 于是被当成普通帧丢掉，最终给客户端一个 **`content:''` + `finish_reason:'stop'`
-  // 的空回答**。用户看到的是「模型返回了空」，完全看不出是模型名错了。
-  //
-  // 这类「静默空回答」比报错更糟：用户会以为模型不行，而不是自己选错了模型。
-  const errorCode = chunk.error_code
-  if (typeof errorCode === 'string' && errorCode !== '') {
-    const msg = typeof chunk.error_msg === 'string' ? chunk.error_msg : ''
-    return `上游错误 ${errorCode}${msg === '' ? '' : `：${msg}`}`
-  }
-
-  // 形态 5：既没有 choices 也没有已知错误字段 —— 可疑但可能是 usage 帧
-  return undefined
-}
+import { chatFramesFromText, detectErrorFrame } from './sse-core.js'
+export { detectErrorFrame, parseSseLine, type FrameKind, type ParsedFrame } from './sse-core.js'
 
 /**
  * 把上游的一帧转成给客户端的输出。
@@ -220,11 +116,118 @@ export function normalizeEmptyChoicesUsageFrame(rawData: string): string {
   return JSON.stringify(frame)
 }
 
-export function createFrameTranslator(): { translate: (rawData: string) => string } {
+/** 正文头部重复回显 `reasoning_content` 剥离的最小思考长度阈值（太短易误删正常正文，对齐 Magpie 0.2.79）。 */
+export const REASONING_ECHO_MIN_LEN = 16
+
+/** 思考缓存最大字节/字符上限（64 KiB），超过即放弃检测直接透传以守住内存与 10ms CPU 预算。 */
+export const REASONING_ECHO_MAX_LEN = 65_536
+
+/**
+ * 正文头部重复回显 `reasoning_content` 剥离状态机（对齐 Magpie `echoText`，commit `05537dee`）。
+ *
+ * WorkBuddy 的 DeepSeek 系列端点会间歇把当轮已下发的 `reasoning_content` 原样（或连续两遍）
+ * 回显在 `content` 开头，有时直接粘连在真实正文前且无分隔符。
+ *
+ * 状态流转：
+ * - `init`：累积思考片段（不超过 {@link REASONING_ECHO_MAX_LEN}）；首段正文到达时进入判定；
+ * - `hold`：暂存疑似与思考前缀重合的正文，命中完整回显则循环剥离（支持 1× / 2× / N× 与前导空白）；
+ * - `pass`：一旦确认不再匹配回显即永久透传（O(1) 零开销，不拖慢长流）。
+ * - `end()`：流结束/遇到工具调用/finish_reason 时把未满整段的真前缀原样吐出，绝不误吞正常短回复。
+ */
+export interface ReasoningEchoStripper {
+  reason(piece: string): void
+  push(text: string): string
+  end(): string
+  isPassed(): boolean
+  readonly stripped: number
+}
+
+export function createReasoningEchoStripper(): ReasoningEchoStripper {
+  let reasoning = ''
+  let target = ''
+  let buf = ''
+  let state: 'init' | 'hold' | 'pass' = 'init'
+  let capped = false
+  let stripped = 0
+
+  return {
+    reason(piece: string): void {
+      if (state !== 'init' || capped || typeof piece !== 'string' || piece === '') return
+      if (reasoning.length + piece.length > REASONING_ECHO_MAX_LEN) {
+        capped = true
+        return
+      }
+      reasoning += piece
+    },
+    push(text: string): string {
+      if (typeof text !== 'string' || text === '') return ''
+      if (state === 'pass') return text
+      if (state === 'init') {
+        target = reasoning.trim()
+        if (capped || target.length < REASONING_ECHO_MIN_LEN) {
+          state = 'pass'
+          return text
+        }
+        state = 'hold'
+      }
+      buf += text
+      for (;;) {
+        const rest = buf.trimStart()
+        if (rest === '') return ''
+        if (rest.startsWith(target)) {
+          stripped += 1
+          buf = rest.slice(target.length)
+          continue
+        }
+        if (target.startsWith(rest)) return ''
+        state = 'pass'
+        const out = stripped > 0 ? rest : buf
+        buf = ''
+        return out
+      }
+    },
+    end(): string {
+      if (state !== 'hold') return ''
+      state = 'pass'
+      const out = stripped > 0 ? buf.trimStart() : buf
+      buf = ''
+      return out
+    },
+    isPassed(): boolean {
+      return state === 'pass'
+    },
+    get stripped(): number {
+      return stripped
+    },
+  }
+}
+
+/** 非流式便捷函数：剥离正文开头重复回显的 `reasoning_content`（未命中原样返回）。 */
+export function stripReasoningEchoPrefix(reasoning: string, content: string): string {
+  if (content === '' || reasoning.trim().length < REASONING_ECHO_MIN_LEN) return content
+  const stripper = createReasoningEchoStripper()
+  stripper.reason(reasoning)
+  const out = stripper.push(content) + stripper.end()
+  return stripper.stripped > 0 ? out : content
+}
+
+function hasFilledDeltaValue(v: unknown): boolean {
+  if (v === null || v === undefined || v === '') return false
+  if (Array.isArray(v)) return v.length > 0
+  if (typeof v === 'object') return Object.keys(v as Record<string, unknown>).length > 0
+  return true
+}
+
+export function createFrameTranslator(): { translate: (rawData: string) => string; flush: () => string } {
   // `undefined` = 还没遇到首帧；`true`/`false` = 已决定整条流的策略。
   let normalize: boolean | undefined
   // 首帧**学到的**空值字面量（见 `learnEmptyRun`）：后续帧用它做定点替换，快 5 倍。
   let learned: string | undefined
+  // 正文头部重复回显 reasoning_content 剥离器（命中非回显正文首帧即切 pass，后续零 JSON.parse 开销）。
+  const echoStripper = createReasoningEchoStripper()
+  let lastId = ''
+  let lastCreated = 0
+  let lastModel = ''
 
   return {
     translate(rawData: string): string {
@@ -238,8 +241,85 @@ export function createFrameTranslator(): { translate: (rawData: string) => strin
         normalize = true
         learned = learnEmptyRun(rawData)
       }
-      const out = normalize ? dropEmptyFields(rawData, learned) : rawData
-      return `data: ${normalizeEmptyChoicesUsageFrame(out)}\n\n`
+      const out = normalizeEmptyChoicesUsageFrame(normalize ? dropEmptyFields(rawData, learned) : rawData)
+
+      // 极速短路：状态机已切 pass（绝大多数帧都在此直接返回，零 JSON.parse，守住 10ms CPU 预算）。
+      if (echoStripper.isPassed()) {
+        return `data: ${out}\n\n`
+      }
+
+      // 仅在仍处于 init/hold 期间解析该帧以采集 reasoning 并检测正文首部回显。
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(out)
+      } catch {
+        return `data: ${out}\n\n`
+      }
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return `data: ${out}\n\n`
+      }
+      const frame = parsed as Record<string, unknown>
+      if (typeof frame['id'] === 'string' && frame['id'] !== '') lastId = frame['id']
+      if (typeof frame['created'] === 'number' && Number.isFinite(frame['created'])) lastCreated = frame['created']
+      if (typeof frame['model'] === 'string' && frame['model'] !== '') lastModel = frame['model']
+
+      const choices = frame['choices']
+      if (!Array.isArray(choices) || choices.length !== 1) {
+        return `data: ${out}\n\n`
+      }
+      const choice = choices[0]
+      if (choice === null || typeof choice !== 'object' || Array.isArray(choice)) {
+        return `data: ${out}\n\n`
+      }
+      const c = choice as Record<string, unknown>
+      const delta = c['delta']
+      const d = delta !== null && typeof delta === 'object' && !Array.isArray(delta)
+        ? (delta as Record<string, unknown>)
+        : undefined
+
+      const r =
+        d !== undefined && typeof d['reasoning_content'] === 'string' && d['reasoning_content'] !== ''
+          ? d['reasoning_content']
+          : d !== undefined && typeof d['reasoning'] === 'string' && d['reasoning'] !== ''
+            ? d['reasoning']
+            : ''
+      if (r !== '') echoStripper.reason(r)
+
+      const finish = c['finish_reason']
+      const hasFinish = finish !== null && finish !== undefined && finish !== ''
+      const hasTools = d !== undefined && hasFilledDeltaValue(d['tool_calls'])
+      const hadContent = d !== undefined && typeof d['content'] === 'string' && d['content'] !== ''
+
+      let said = hadContent ? echoStripper.push(d['content'] as string) : ''
+      if (hasFinish || hasTools) said += echoStripper.end()
+
+      if (!hadContent && said === '') return `data: ${out}\n\n`
+      if (hadContent && said === d!['content']) return `data: ${out}\n\n`
+
+      const targetDelta = d ?? ((c['delta'] = {}) as Record<string, unknown>)
+      targetDelta['content'] = said
+      if (said === '') {
+        const hasOtherDelta = Object.keys(targetDelta).some(
+          (k) => k !== 'role' && k !== 'content' && hasFilledDeltaValue(targetDelta[k]),
+        )
+        if (!hasOtherDelta && !hasFinish && !hasFilledDeltaValue(frame['usage']) && !hasFilledDeltaValue(c['logprobs'])) {
+          return ''
+        }
+      }
+      return `data: ${JSON.stringify(frame)}\n\n`
+    },
+
+    flush(): string {
+      const left = echoStripper.end()
+      if (left === '') return ''
+      const payload: Record<string, unknown> = {
+        ...(lastId !== '' ? { id: lastId } : {}),
+        object: 'chat.completion.chunk',
+        ...(lastCreated > 0 ? { created: lastCreated } : {}),
+        ...(lastModel !== '' ? { model: lastModel } : {}),
+        choices: [{ index: 0, delta: { content: left }, finish_reason: null }],
+      }
+      return `data: ${JSON.stringify(payload)}\n\n`
     },
   }
 }
@@ -445,7 +525,7 @@ const EMPTY_VALUE_PATTERN = /"(?:reasoning_content|refusal|finish_reason|name)":
  * 故仅在**前 {@link ERROR_CHECK_FRAMES} 帧**做这个检查 —— 之后完全不查。
  * 这是「用语义换 CPU」：正确性不降，成本归零。
  */
-export const ERROR_HINT_PATTERN = /"error"|"statusCodeValue"|"stackTrace"|"code"/
+export const ERROR_HINT_PATTERN = /"error"|"error_code"|"statusCodeValue"|"stackTrace"|"code"/
 
 /**
  * 只在前多少帧做**错误帧**检查（见 `ERROR_HINT_PATTERN` 的说明）。
@@ -685,41 +765,10 @@ export function isEmptyAssistantTurn(
   return true
 }
 
-/**
- * 在**原始响应体**里找上游的错误帧。
- *
- * 上游经常在 **HTTP 200** 里用 SSE 帧或裸 JSON 报错
- *（限流、模型名错、并发超限…）。不主动扫出来，就会把错误当成「空答案」返回。
- *
- * 两种形态都要认（都实测踩过）：
- * 1. **整个 body 就是一个裸 JSON**（如 CodeArts 经华为 APIG）—— 没有 `data:` 前缀；
- * 2. **标准 SSE** —— 逐行 `data: {...}`。
- *
- * ⚠️ SSE 行解析一律走 `parseSseLine`，不要手写 `startsWith('data:')`：
- * 它同时容忍 `data: ` 与 `data:` 两种写法（历史上手写漏过无空格形态）。
- */
+/** 扫描 HTTP 200 响应中的 SSE 错误事件或裸 JSON 错误对象。 */
 export function findErrorFrameInRaw(raw: string): string | undefined {
-  const trimmed = raw.trim()
-  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      const whole = JSON.parse(trimmed) as Record<string, unknown>
-      const err = detectErrorFrame(whole)
-      if (err !== undefined) return err
-    } catch {
-      // 不是单个 JSON，继续按 SSE 扫
-    }
-  }
-  for (const line of raw.split('\n')) {
-    const frame = parseSseLine(line)
-    if (frame.kind === 'error' && typeof frame.error === 'string') return frame.error
-    if (frame.kind !== 'chunk' || typeof frame.data !== 'string') continue
-    try {
-      const parsed = JSON.parse(frame.data) as Record<string, unknown>
-      const err = detectErrorFrame(parsed)
-      if (err !== undefined) return err
-    } catch {
-      // 非 JSON 帧，继续
-    }
+  for (const frame of chatFramesFromText(raw)) {
+    if (frame.kind === 'error') return frame.error
   }
   return undefined
 }
@@ -818,26 +867,9 @@ export function aggregateSse(
   const choice = result.choices[0]
   if (choice === undefined) return result
 
-  // ⚠️ **必须复用 `parseSseLine`**，不能自己写一套 `data: ` 前缀判断。
-  //
-  // 实测踩到（就是这条 bug 导致 CodeArts 非流式恒为空回答）：
-  // 我第一版写的是 `line.startsWith('data: ')`（**带空格**），
-  // 而部分上游发的是 `data:{...}`（**不带空格**）——
-  // 于是每一帧都被 `continue` 掉，聚合结果恒为 `content:''`，
-  // 客户端看到「模型返回空」，而流式路径（用的是 `parseSseLine`）却正常。
-  //
-  // 教训：同一件事只能有一个实现。两条路径共用 `parseSseLine` 后，
-  // 「带不带空格」「`[DONE]` 怎么判」「非 JSON 帧怎么办」都不会再分叉。
-  for (const line of rawSse.split('\n')) {
-    const parsed = parseSseLine(line)
-    if (parsed.kind !== 'chunk' || parsed.data === undefined) continue
-
-    let frame: Record<string, unknown>
-    try {
-      frame = JSON.parse(parsed.data) as Record<string, unknown>
-    } catch {
-      continue // parseSseLine 已校验过是 `{` 开头，走到这里说明 JSON 本身坏了
-    }
+  for (const parsed of chatFramesFromText(rawSse)) {
+    if (parsed.kind !== 'chunk') break
+    const frame = parsed.chunk
 
     // 顶层 id / usage 取最后一次出现的值
     if (typeof frame['id'] === 'string' && frame['id'] !== '') result.id = frame['id']
@@ -896,7 +928,7 @@ export function aggregateSse(
     }
   }
 
-  choice.message.content = content
+  choice.message.content = reasoning !== '' ? stripReasoningEchoPrefix(reasoning, content) : content
   if (reasoning !== '') choice.message.reasoning_content = reasoning
   if (toolCalls.length > 0) choice.message.tool_calls = toolCalls
   // ⚠️ 只在**真拿到值**时才挂字段（与 `normalizeFrame` 对 delta 的同一口径：

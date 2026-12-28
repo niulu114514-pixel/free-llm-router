@@ -26,7 +26,10 @@ import {
   WARM_START_STALE_MS,
   type Env,
 } from '../env.js'
+import { isDataPlaneAuthPath } from '../gateway/authz.js'
 import { createNodeRuntime } from './env.js'
+import { installNodeDeviceTokenRuntime, type NodeDeviceTokenRuntime } from './device-token-node.js'
+import { installNodeSelfUpdateRuntime, type NodeSelfUpdateRuntime } from './self-update-node.js'
 import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
@@ -323,7 +326,20 @@ export function startServer(options: ServerOptions = {}) {
   const runtime = createNodeRuntime(options.databasePath)
   const { env, db, taskRunnerNamespace } = runtime
 
-  // 0. 启动前准备（旧 Croli 多出口池已随 v2.3.0 移除，不再注入代理钩子）
+  // 0. 启动前准备：装配国内版 Buddy 设备令牌运行时（文件热读 / Windows 本机自动探测 / Wine）
+  let deviceTokenRuntime: NodeDeviceTokenRuntime | undefined = installNodeDeviceTokenRuntime(env)
+  let activeDataRequests = 0
+  let shutdownFn: ((exitCode?: number) => void) | undefined
+  let selfUpdateRuntime: NodeSelfUpdateRuntime | undefined = installNodeSelfUpdateRuntime({
+    env,
+    db,
+    localMode,
+    getActiveRequests: () => activeDataRequests,
+    onRequestRestart: (code) => {
+      if (shutdownFn) shutdownFn(code)
+      else process.exit(code)
+    },
+  })
 
   // 1. 恢复因重启中断的后台任务
   try {
@@ -339,7 +355,42 @@ export function startServer(options: ServerOptions = {}) {
 
   // 2. 创建 HTTP 服务器
   const server = http.createServer(async (req, res) => {
-    const proto = (req.headers['x-forwarded-proto'] as string) || 'http'
+    // 规范化 pathname（消除 `/foo/../v1/chat` 绕过数据面统计与重启期 503 拦截的窗口）
+    let rawPathname = '/'
+    try {
+      rawPathname = new URL(req.url || '/', 'http://127.0.0.1').pathname
+    } catch {
+      rawPathname = (req.url || '/').split('?')[0] ?? '/'
+    }
+    const isDataPlane = isDataPlaneAuthPath(rawPathname)
+    // 完成替换后还要留出管理接口返回响应的时间，这段时间内不再接收新的长连接。
+    if (isDataPlane && (shuttingDown || selfUpdateRuntime?.isRestarting)) {
+      res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '1' })
+      res.end(JSON.stringify({ error: { message: '服务正在重启，请稍后重试' } }))
+      return
+    }
+    let tracked = false
+    const releaseTracked = () => {
+      if (!tracked) return
+      tracked = false
+      activeDataRequests = Math.max(0, activeDataRequests - 1)
+    }
+    if (isDataPlane) {
+      tracked = true
+      activeDataRequests += 1
+      res.once('finish', releaseTracked)
+      res.once('close', releaseTracked)
+    }
+    // ⚠️ 仅在显式信任反向代理（trustProxy）时采纳 x-forwarded-proto，且只认单值 http/https；
+    // 多段/非法值/未开 trustProxy 一律回落 http（防止客户端伪造协议影响生成的 URL）。
+    const forwardedProtoRaw = req.headers['x-forwarded-proto']
+    const forwardedProto = (typeof forwardedProtoRaw === 'string' ? forwardedProtoRaw : '')
+      .split(',')[0]
+      ?.trim()
+      .toLowerCase()
+    const proto = trustProxy === true && (forwardedProto === 'http' || forwardedProto === 'https')
+      ? forwardedProto
+      : 'http'
     const reqHost = (req.headers['host'] as string) || `${host}:${port}`
     const fullUrl = `${proto}://${reqHost}${req.url || '/'}`
 
@@ -417,18 +468,20 @@ export function startServer(options: ServerOptions = {}) {
       // SSE 立即刷出响应头（长思考期间可能长时间没有首块数据）
       prepareSseResponse(res, response.headers)
 
-      const pathname = (req.url || '/').split('?')[0] ?? '/'
+      // ⚠️ 必须用已规范化的 rawPathname（而不是含 `?`/`..` 的 req.url）：
+      // 否则 `/panel/..%2f..` 之类的未规范化路径可以绕过缓存边界，把任意响应塞进缓存。
+      // 同时限制缓存条目数（≤64），避免未知路径/变体路径造成无界内存增长（OOM DoS）。
       if (
         response.body &&
         response.status === 200 &&
-        pathname.startsWith('/panel/') &&
+        rawPathname.startsWith('/panel/') &&
         !response.headers.has('content-encoding') &&
         /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))
       ) {
-        let gz = gzipCache.get(pathname)
+        let gz = gzipCache.get(rawPathname)
         if (gz === undefined) {
           gz = gzipSync(Buffer.from(await response.arrayBuffer()))
-          gzipCache.set(pathname, gz)
+          if (gzipCache.size < 64) gzipCache.set(rawPathname, gz)
         } else {
           await response.body.cancel()
         }
@@ -454,14 +507,16 @@ export function startServer(options: ServerOptions = {}) {
         res.end()
       }
     } catch (err: any) {
-      console.error(`[Unhandled Error] ${req.method} ${req.url}:`, err)
+      // ⚠️ 只打印规范化后的路径，避免 req.url 里可能携带的 `?key=` 等敏感 query 进入日志；
+      // HTTP 500 响应体固定为脱敏文案，不透出 err.message（可能含上游原文/内部路径）。
+      console.error(`[Unhandled Error] ${req.method} ${rawPathname}:`, err)
       if (!res.headersSent) {
         res.statusCode = 500
         res.setHeader('content-type', 'application/json')
         res.end(
           JSON.stringify({
             error: 'Internal Server Error',
-            message: err?.message || 'Server encountered an unexpected error',
+            message: 'Server encountered an unexpected error',
           }),
         )
       } else {
@@ -658,7 +713,7 @@ export function startServer(options: ServerOptions = {}) {
       // 本地版启动器 start-local.mjs 已输出完整面板地址与口令框体，此处仅输出单行就绪确认，避免「VPS」字样双横幅冲突
       const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host
       console.log(
-        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'}）\n`,
+        `  ✅ 服务已就绪（监听 http://${displayHost}:${port} · 自动任务${autoCron ? '已启用' : '已禁用'} · 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'} · 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}）\n`,
       )
       return
     }
@@ -672,17 +727,28 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 运行平台: Node.js ${process.version} (${process.arch} - ${process.platform})
   ▸ 数据库  : ${process.env.DATABASE_PATH || './data/router.db'}
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
-  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
+  ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}
+  ▸ 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}
+  ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })
 
   // 6. 优雅退出（防重入 + Windows 控制台关闭/Ctrl+Break SIGBREAK 落盘保护）
-  const shutdown = () => {
+  const shutdown = (exitCode = 0) => {
+    const code = typeof exitCode === 'number' && Number.isInteger(exitCode) ? exitCode : 0
     if (shuttingDown) return
     shuttingDown = true
-    console.log('\n🛑 正在停止 free-llm-router 服务...')
+    console.log(code === 75 ? '\n🔄 正在停止旧实例以应用新版本...' : '\n🛑 正在停止 free-llm-router 服务...')
     stopWarmSweep()
+    if (selfUpdateRuntime) {
+      selfUpdateRuntime.dispose({ cancelRestart: code !== 75 })
+      selfUpdateRuntime = undefined
+    }
+    if (deviceTokenRuntime) {
+      deviceTokenRuntime.dispose()
+      deviceTokenRuntime = undefined
+    }
     if (installedProxies) {
       installedProxies.uninstall()
       installedProxies = undefined
@@ -710,7 +776,7 @@ export function startServer(options: ServerOptions = {}) {
       } catch (err) {
         console.error('关闭数据库连接失败:', err)
       }
-      process.exit(0)
+      process.exit(code)
     }
 
     // 8 秒兜底：小于 Docker 默认的 10 秒，保证我们**先于** SIGKILL 收尾
@@ -719,12 +785,14 @@ export function startServer(options: ServerOptions = {}) {
     server.closeAllConnections?.()
     server.close(() => finish('全部连接已结束'))
   }
+  shutdownFn = shutdown
 
-  process.on('SIGINT', shutdown)
-  process.on('SIGTERM', shutdown)
+  const onSig = () => shutdown(0)
+  process.on('SIGINT', onSig)
+  process.on('SIGTERM', onSig)
   if (process.platform === 'win32') {
     try {
-      process.on('SIGBREAK', shutdown)
+      process.on('SIGBREAK', onSig)
     } catch {
       // ignore
     }
@@ -733,13 +801,21 @@ export function startServer(options: ServerOptions = {}) {
   // 测试反复创建/关闭 server 时自动卸载信号监听与定时器，防止 MaxListenersExceededWarning
   server.once('close', () => {
     stopWarmSweep()
+    if (selfUpdateRuntime) {
+      selfUpdateRuntime.dispose({ cancelRestart: true })
+      selfUpdateRuntime = undefined
+    }
+    if (deviceTokenRuntime) {
+      deviceTokenRuntime.dispose()
+      deviceTokenRuntime = undefined
+    }
     if (cronInterval) clearInterval(cronInterval)
     clearInterval(pruneInterval)
-    process.off('SIGINT', shutdown)
-    process.off('SIGTERM', shutdown)
+    process.off('SIGINT', onSig)
+    process.off('SIGTERM', onSig)
     if (process.platform === 'win32') {
       try {
-        process.off('SIGBREAK', shutdown)
+        process.off('SIGBREAK', onSig)
       } catch {
         // ignore
       }

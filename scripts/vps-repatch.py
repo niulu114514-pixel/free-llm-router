@@ -558,20 +558,39 @@ apply('src/gateway/server.ts',
 
 apply('src/gateway/server.ts',
 """                  const parsed = JSON.parse(frame.data) as {
-                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number }
+                    usage?: {
+                      prompt_tokens?: number
+                      completion_tokens?: number
+                      credit?: number
+                      credits?: number
+                    } | null
                   }""",
 """                  const parsed = JSON.parse(frame.data) as {
-                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number; points_consumed?: number }
+                    usage?: {
+                      prompt_tokens?: number
+                      completion_tokens?: number
+                      credit?: number
+                      credits?: number
+                      points_consumed?: number
+                    } | null
                   }""", label='流式 usage 类型')
 
 apply('src/gateway/server.ts',
-"""                    if (typeof u.credit === 'number' && Number.isFinite(u.credit)) {
-                      usageCredit = u.credit
+"""                    const rawC = u.credit ?? u.credits
+                    if (typeof rawC === 'number' && Number.isFinite(rawC)) {
+                      usageCredit = rawC
                     }""",
 """                    // ⚠️ Loomy 等家不给 `credit`，只在 usage 里给 `points_consumed`。
                     // 漏掉它会让「今日消耗」对这些模型恒为 0。
                     const cost = pickCostCredit(u)
-                    if (cost !== undefined) usageCredit = cost""", label='流式取 credit')
+                    if (cost !== undefined) {
+                      usageCredit = cost
+                    } else {
+                      const rawC = u.credit ?? u.credits
+                      if (typeof rawC === 'number' && Number.isFinite(rawC)) {
+                        usageCredit = rawC
+                      }
+                    }""", label='流式取 credit')
 
 apply('src/gateway/server.ts',
 """async function nonStreamingResponse(""",

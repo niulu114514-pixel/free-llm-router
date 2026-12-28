@@ -99,27 +99,16 @@ apply('src/pool/state.ts',
     slowUntil: num('slowUntil', base.slowUntil ?? 0),""", label='state 归一化')
 
 apply('src/pool/state.ts',
-"""  for (const state of accounts) {
+"""  const rules = { now, model, free, expiringStrict: options.expiringStrict, permanentLocks: options.permanentLocks }
+  for (const state of accounts) {
     const prov = state.provider ?? 'buddy'
     if (wantProvider !== '' && prov !== wantProvider) continue
-    if (excludeSet.has(state.uid)) continue
-    const usable = free
-      ? healthyForFreeModel(state, now, model, modelCooldownOn)
-      : modelCooldownOn
-        ? healthyForModel(state, now, model)
-        : healthy(state, now)
-    if (!usable) continue
-    if (!free && options.expiringStrict === true) {
-      if (!(state.creditsExpiring > 0 && state.creditsEarliestExpiry > now)) continue
-    }
-    if (!free && permLocks[prov] === true && state.credits > 0 && state.creditsExpiring === 0) {
-      continue
-    }
-    return state
+    if (!excludeSet?.has(state.uid) && candidateBlock(state, rules, modelCooldownOn) === undefined) return state
   }
   return undefined
 }""",
-"""  /**
+"""  const rules = { now, model, free, expiringStrict: options.expiringStrict, permanentLocks: options.permanentLocks }
+  /**
    * 🐌 **慢号降权（两趟筛选）**（2026-12-06 实测）。
    *
    * 同一池内各账号的上游延迟可能差一个数量级（实测 Loomy：1.2s vs 40s 首字）。
@@ -132,19 +121,8 @@ apply('src/pool/state.ts',
   for (const state of accounts) {
     const prov = state.provider ?? 'buddy'
     if (wantProvider !== '' && prov !== wantProvider) continue
-    if (excludeSet.has(state.uid)) continue
-    const usable = free
-      ? healthyForFreeModel(state, now, model, modelCooldownOn)
-      : modelCooldownOn
-        ? healthyForModel(state, now, model)
-        : healthy(state, now)
-    if (!usable) continue
-    if (!free && options.expiringStrict === true) {
-      if (!(state.creditsExpiring > 0 && state.creditsEarliestExpiry > now)) continue
-    }
-    if (!free && permLocks[prov] === true && state.credits > 0 && state.creditsExpiring === 0) {
-      continue
-    }
+    if (excludeSet?.has(state.uid)) continue
+    if (candidateBlock(state, rules, modelCooldownOn) !== undefined) continue
     if (state.slowUntil !== undefined && state.slowUntil > now) {
       if (slowFallback === undefined) slowFallback = state
       continue
@@ -169,7 +147,7 @@ apply('src/pool/AccountPoolDO.ts',
     const state = this.readState(uid)
     if (state === undefined) return
     state.slowUntil = now + holdMs
-    writeAccount(this.ctx.storage.sql, state.uid, state.realm, JSON.stringify(state), now)
+    this.writeAccount(state, now)
   }
 
   /**

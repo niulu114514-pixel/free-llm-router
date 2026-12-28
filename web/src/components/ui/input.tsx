@@ -2,7 +2,7 @@ import { forwardRef, type InputHTMLAttributes, type SelectHTMLAttributes, type T
 import { cn } from '@/lib/utils'
 
 const base =
-  'border-input bg-card placeholder:text-muted-foreground/70 w-full rounded-md border px-3 shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-ring/30 focus-visible:ring-[3px] disabled:opacity-50'
+  'border-input bg-card placeholder:text-muted-foreground/70 w-full min-w-0 max-w-full rounded-md border px-3 shadow-xs outline-none transition-[color,box-shadow] focus-visible:border-ring focus-visible:ring-ring/30 focus-visible:ring-[3px] disabled:opacity-50'
 
 export const Input = forwardRef<HTMLInputElement, InputHTMLAttributes<HTMLInputElement>>(({ className, ...p }, ref) => (
   <input ref={ref} className={cn(base, 'h-9', className)} {...p} />
@@ -16,9 +16,12 @@ Textarea.displayName = 'Textarea'
 
 export function Label({ children, hint, htmlFor }: { children: string; hint?: string; htmlFor?: string }) {
   return (
-    <label htmlFor={htmlFor} className="mb-1.5 flex items-baseline justify-between text-[13px] font-medium">
-      {children}
-      {hint && <span className="text-muted-foreground text-xs font-normal">{hint}</span>}
+    <label
+      htmlFor={htmlFor}
+      className="mb-1.5 flex min-w-0 flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-[13px] font-medium"
+    >
+      <span className="min-w-0 break-words">{children}</span>
+      {hint && <span className="text-muted-foreground text-xs font-normal break-words">{hint}</span>}
     </label>
   )
 }

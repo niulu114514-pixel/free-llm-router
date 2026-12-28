@@ -38,12 +38,13 @@ import {
   upstreamBusyHint,
   type ErrorKind,
 } from '../upstream/client.js'
-import { deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
+import { CLI_VERSION, INTL_CLI_VERSION, deriveDeviceId, referenceChatHeaders } from '../upstream/headers.js'
 import { deriveIntlConversationId, newTurnRequestId } from '../upstream/conversation.js'
 import { deriveStickySessionKey, extractCallerScope, isGenericCallerUser } from '../providers/conversation.js'
 import { KEEPALIVE_FRAME, wrapContinuationStream } from './continuation.js'
 import {
   cleanupToolPairing,
+  injectBuddyClientExtras,
   mirrorReasoningContent,
   padEmptyTextParts,
   prepareChatBody,
@@ -95,7 +96,8 @@ import {
 } from './aggregate.js'
 import { ProviderError, snapshotCredentialExtras, splitModelName, type ProviderCredential } from '../providers/types.js'
 import { isCodeArtsAuthFailure, isCodeArtsNeedsReloginError } from '../providers/codearts.js'
-import { isRefreshRevokedError, type LoginCredential } from '../upstream/auth.js'
+import { isTraeAccessRejected } from '../providers/trae.js'
+import { isRefreshRevokedError, isRefreshUnsureError, type LoginCredential } from '../upstream/auth.js'
 import type { AccountPoolDO, PickResult } from '../pool/AccountPoolDO.js'
 import {
   healthyForFreeModel,
@@ -112,6 +114,15 @@ import {
   type UnifiedModelRule,
   type UnifiedModelsConfig,
 } from './unified-models.js'
+import {
+  createInboundHookContext,
+  readGatewayMiddlewareConfig,
+  resetGatewayMiddlewareConfigCache,
+  runNonStreamingHooks,
+  runOutboundHooks,
+  wrapInboundStreamHooks,
+  type InboundHookContext,
+} from './hook-pipeline.js'
 
 /** 统一模型映射配置（`systemUnifiedModels`）的进程内短 TTL 缓存，按 `poolNs` 隔离多套运行时。 */
 const UNIFIED_MODELS_TTL_MS = 10_000
@@ -231,6 +242,7 @@ export function recordLog(
     tokens?: { input: number; output: number; total: number }
     stream?: boolean
     error?: string
+    credit?: number
   },
   ctx?: ExecutionContext,
 ): void {
@@ -244,6 +256,9 @@ export function recordLog(
     status: entry.status,
     durationMs: entry.durationMs,
     tokens: entry.tokens ?? { input: 0, output: 0, total: 0 },
+    ...(typeof entry.credit === 'number' && Number.isFinite(entry.credit)
+      ? { credit: entry.credit, creditReported: true }
+      : {}),
     stream: entry.stream ?? false,
     ...(entry.error ? { error: entry.error } : {}),
   }
@@ -266,6 +281,7 @@ export function resetMaxRotateCache(): void {
   maxRotateCache = undefined
   autoContinuationCache = undefined
   unifiedModelsConfigCache = undefined
+  resetGatewayMiddlewareConfigCache()
 }
 
 /**
@@ -502,7 +518,12 @@ function scheduleDelayed500Refresh(params: {
         if (provider?.refresh === undefined) return
         const latestState = (await pool.listAccounts(params.realm, Date.now()).catch(() => []))
           .find((a) => a.uid === uid)
-        if (latestState?.disabled === true || latestState?.needsRelogin === true || latestState?.nonRenewable === true) {
+        if (
+          latestState?.disabled === true ||
+          latestState?.needsRelogin === true ||
+          latestState?.nonRenewable === true ||
+          (typeof latestState?.refreshBackoffUntil === 'number' && latestState.refreshBackoffUntil > Date.now())
+        ) {
           return
         }
         const latest = (await pool.getCredential(uid)) as ProviderCredential | undefined
@@ -511,8 +532,8 @@ function scheduleDelayed500Refresh(params: {
         await pool.putCredential(uid, fresh, Date.now())
         console.log(`[http500-refresh] ${providerId} ${uid} 延迟 60s 后台 OAuth 刷新成功`)
       } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err)
         if (isRefreshRevokedError(err) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(err))) {
-          const reason = err instanceof Error ? err.message : String(err)
           await pool
             .markNeedsRelogin(
               uid,
@@ -521,6 +542,10 @@ function scheduleDelayed500Refresh(params: {
               isRefreshRevokedError(err) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
             )
             .catch(() => false)
+        } else if ((providerId === DEFAULT_PROVIDER || providerId === 'workbuddy') && isRefreshUnsureError(err)) {
+          await pool
+            .noteRefreshTransientFailure?.(uid, Date.now(), { kind: 'unsure_refresh', reason })
+            ?.catch(() => undefined)
         }
       }
     })()
@@ -1518,10 +1543,20 @@ export async function handleChatCompletions(
   // `expiring/` 前缀剥掉后 provider 仍是默认供应商，但 `model` 已经从
   // `expiring/kimi-k3.1-pro` 变成 `kimi-k3.1-pro` —— 那时**必须**改写请求体，
   // 否则上游照样收到带 `expiring/` 的模型名（2026-11-07 线上事故：traceId=246c9152）。
-  const upstreamBody =
-    model !== rawModel && rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
-      ? { ...(rawBody as Record<string, unknown>), model }
+  // 统一处理链 Outbound Hooks（位于路由解析之后、隐私脱敏与上游载荷构造之前；默认关闭时 O(1) 原引用返回）
+  const buddyMwConfig = await readGatewayMiddlewareConfig(env)
+  const mwRawBody =
+    rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
+      ? runOutboundHooks(rawBody as Record<string, unknown>, {
+          providerId: DEFAULT_PROVIDER,
+          model,
+          config: buddyMwConfig,
+        })
       : rawBody
+  const upstreamBody =
+    model !== rawModel && mwRawBody !== null && typeof mwRawBody === 'object' && !Array.isArray(mwRawBody)
+      ? { ...(mwRawBody as Record<string, unknown>), model }
+      : mwRawBody
 
   let prepared: string
   try {
@@ -1970,6 +2005,12 @@ export async function handleChatCompletions(
       }, FIRST_FRAME_TIMEOUT_MS)
       let gotResponse = false
       try {
+        const buddyCliVersion = DEFAULT_PROVIDER === 'workbuddy' ? INTL_CLI_VERSION : CLI_VERSION
+        const buddyBody = injectBuddyClientExtras(bodyStr, {
+          cliVersion: buddyCliVersion,
+          conversationId,
+          turnRequestId,
+        })
         const response = await fetch(`${bases.chat}/v2/chat/completions`, {
           method: 'POST',
           // ⚠️ 与 provider 路径用**同一套**参考实现口径的头（见 referenceChatHeaders）。
@@ -1989,7 +2030,7 @@ export async function handleChatCompletions(
             // ⚠️ 按账号的会话链（b3 三件套）开关（用户要求每个账号不同设置）。
             sessionTrace: acctSafety.sessionTrace,
           }),
-          body: bodyStr,
+          body: buddyBody,
           signal: controller.signal,
         })
         gotResponse = response.ok && response.body !== null
@@ -2041,9 +2082,16 @@ export async function handleChatCompletions(
     if (!upstream.ok) {
       let text = await upstream.text().catch(() => '')
       let { kind, msg, code: classifiedCode } = classify(upstream.status, text)
+      let postRefresh401Handled = false
       if (kind === 'auth_error' && candidate.credential.refreshToken && !request.signal.aborted) {
         const boundBuddy = bindBuddy(env)
-        if (boundBuddy.refresh !== undefined) {
+        const backoffState = await pool.isRefreshBackoffActive?.(candidate.uid, Date.now()).catch(() => undefined)
+        if (backoffState?.active === true) {
+          postRefresh401Handled = true
+          console.warn(
+            `[refresh] ${DEFAULT_PROVIDER} ${candidate.uid} 处于续期退避窗内（剩余 ${Math.ceil((backoffState.until - Date.now()) / 1000)}s），跳过本次续期`,
+          )
+        } else if (boundBuddy.refresh !== undefined) {
           try {
             // 先读库内完整最新凭据，保留 nickname 与全部 extras（绝不硬编码空 nickname 覆写）
             const stored = (await pool.getCredential(candidate.uid)) as ProviderCredential | undefined
@@ -2078,6 +2126,17 @@ export async function handleChatCompletions(
               upstream = retried
               text = await upstream.text().catch(() => '')
               ;({ kind, msg, code: classifiedCode } = classify(upstream.status, text))
+              // 刚续期成功后重放仍返回 401（对齐 Magpie 0.2.90）：走 1/2/4/8/16 分钟指数退避，
+              // 连续 6 次才标待重登，绝不一次 401 就立即把刚换好令牌的号标停用或吊销。
+              if (upstream.status === 401 || kind === 'auth_error') {
+                postRefresh401Handled = true
+                await pool
+                  .noteRefreshTransientFailure?.(candidate.uid, Date.now(), {
+                    kind: 'post_refresh_401',
+                    reason: msg || text.slice(0, 160) || `HTTP ${upstream.status}`,
+                  })
+                  ?.catch(logPoolError('noteRefreshTransientFailure'))
+              }
             }
           } catch (refreshErr) {
             const refreshMsg = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
@@ -2086,11 +2145,28 @@ export async function handleChatCompletions(
               await pool
                 .markNeedsRelogin(candidate.uid, refreshMsg, Date.now(), { nonRenewable: true, refreshRevoked: true })
                 .catch(logPoolError('markNeedsRelogin'))
+            } else if (isRefreshUnsureError(refreshErr)) {
+              postRefresh401Handled = true
+              await pool
+                .noteRefreshTransientFailure?.(candidate.uid, Date.now(), {
+                  kind: 'unsure_refresh',
+                  reason: refreshMsg,
+                })
+                ?.catch(logPoolError('noteRefreshTransientFailure'))
             }
           }
         }
       }
       if (!upstream.ok) {
+      // 刚续期后偶发 401 或非吊销 12153 退避中：不走传统 session_dead 立即停用，轮转其他可用号。
+      if (postRefresh401Handled && (upstream.status === 401 || kind === 'auth_error')) {
+        lastError = {
+          status: 401,
+          message: `auth_error: ${msg || text.slice(0, 160)}（已进入指数退避，稍后自动重试）`,
+          kind: 'auth_error',
+        }
+        continue
+      }
       // 无业务码 HTTP 500：触发去重 60s 后台 OAuth 刷新（PR #94）
       if (upstream.status === 500 && classifiedCode === undefined) {
         scheduleDelayed500Refresh({
@@ -2368,6 +2444,7 @@ export async function handleChatCompletions(
         message: describeZeroOutputHit(DEFAULT_PROVIDER, model, screenedBuddy.probe),
         kind: 'upstream_error',
       }
+      await screenedBuddy.stream.cancel().catch(() => {})
       continue // 改道下一个候选重发（什么都没产出，没有内容可丢）
     }
 
@@ -2388,7 +2465,15 @@ export async function handleChatCompletions(
           },
           openNextSegment: async (nextBody, segSignal) => {
             const toSerialize: Record<string, unknown> = { ...nextBody, model }
-            const nextPrepared = sanitizeChatBody(prepareChatBody(toSerialize).body)
+            const nextTurnId = newTurnRequestId()
+            const nextPrepared = injectBuddyClientExtras(
+              sanitizeChatBody(prepareChatBody(toSerialize).body),
+              {
+                cliVersion: DEFAULT_PROVIDER === 'workbuddy' ? INTL_CLI_VERSION : CLI_VERSION,
+                conversationId,
+                turnRequestId: nextTurnId,
+              },
+            )
             await throttleUpstream(
               candidate.uid,
               undefined,
@@ -2403,7 +2488,7 @@ export async function handleChatCompletions(
                 accessToken: candidate.credential.accessToken,
                 variant: DEFAULT_PROVIDER === 'workbuddy' ? 'workbuddy' : 'buddy',
                 conversationId,
-                turnRequestId: newTurnRequestId(),
+                turnRequestId: nextTurnId,
                 machineId,
                 sessionId,
                 sessionTrace: acctSafety.sessionTrace,
@@ -2411,7 +2496,10 @@ export async function handleChatCompletions(
               body: nextPrepared,
               signal: segSignal,
             })
-            if (!nextRes.ok || nextRes.body === null) return null
+            if (!nextRes.ok || nextRes.body === null) {
+              await nextRes.body?.cancel().catch(() => {})
+              return null
+            }
             const peekedNext = await peekStreamForError(nextRes.body)
             if (peekedNext.error !== undefined) return null
             return peekedNext.stream
@@ -2419,8 +2507,20 @@ export async function handleChatCompletions(
         })
       : screenedBuddy.stream
 
+    // 统一处理链 Inbound Hooks（严格排在 peekStreamForError / 11-128 抢救 / zero-output 改道 / wrapContinuationStream 之后；
+    // swap-detect 仅作用于单次成功上游响应确认产出后的纯观测，按最终实际派发模型 `model` 比对，绝不触发换号或绕过冷却/熔断）
+    const buddyInboundCtx = createInboundHookContext({
+      env,
+      config: buddyMwConfig,
+      providerId: DEFAULT_PROVIDER,
+      dispatchedModel: model,
+      uid: candidate.uid,
+      ctx,
+    })
+    const finalBuddyStream = wantsStream ? wrapInboundStreamHooks(buddyStream, buddyInboundCtx) : buddyStream
+
     return {
-      response: await streamResponse(buddyStream, {
+      response: await streamResponse(finalBuddyStream, {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
@@ -2501,6 +2601,7 @@ export async function handleChatCompletions(
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
+              ...(credit !== undefined ? { credit } : {}),
             },
             ctx,
           )
@@ -2545,7 +2646,7 @@ export async function handleChatCompletions(
             ctx,
           )
         },
-      }, wantsStream ? undefined : { model }),
+      }, wantsStream ? undefined : { model }, !wantsStream && buddyInboundCtx !== undefined ? { inboundHookContext: buddyInboundCtx } : undefined),
     }
   }
 
@@ -2609,8 +2710,8 @@ export function streamResponse(
    * JSON 响应（见 `aggregateSse` 的说明）。
    */
   nonStreaming?: { model: string },
-  /** 测试可覆写心跳间隔；生产默认 {@link SSE_IDLE_KEEPALIVE_INTERVAL_MS}。 */
-  options?: { keepaliveIntervalMs?: number },
+  /** 测试可覆写心跳间隔，生产/单测可透传入站钩子上下文（默认关闭零开销）。 */
+  options?: { keepaliveIntervalMs?: number; inboundHookContext?: InboundHookContext },
 ): Response | Promise<Response> {
   let notified = false
 
@@ -2618,8 +2719,14 @@ export function streamResponse(
   // 与流式路径的取舍相反 —— 那条路径逐帧透传是为了省 CPU（10ms 纪律），
   // 而这条只在客户端显式要非流式时走。
   if (nonStreaming !== undefined) {
-    return nonStreamingResponse(upstreamBody, nonStreaming.model, hooks)
+    return nonStreamingResponse(upstreamBody, nonStreaming.model, hooks, options?.inboundHookContext)
   }
+
+  // 直接调用 streamResponse 且传入 inboundHookContext 时委托独立 Hook Pipeline 包装（默认关闭 O(1) 原流返回）
+  const effectiveUpstreamBody =
+    options?.inboundHookContext !== undefined
+      ? wrapInboundStreamHooks(upstreamBody, options.inboundHookContext)
+      : upstreamBody
 
   const keepaliveIntervalMs =
     options?.keepaliveIntervalMs !== undefined && options.keepaliveIntervalMs > 0
@@ -2630,7 +2737,7 @@ export function streamResponse(
     async start(controller) {
       const encoder = new TextEncoder()
       const decoder = new TextDecoder()
-      const reader = upstreamBody.getReader()
+      const reader = effectiveUpstreamBody.getReader()
       let buffer = ''
       let sawChunk = false
       let sawDone = false
@@ -2693,6 +2800,11 @@ export function streamResponse(
             const frame = parseSseLine(line)
 
             if (frame.kind === 'done') {
+              const pending = translator.flush()
+              if (pending !== '') {
+                sawChunk = true
+                write(pending)
+              }
               sawDone = true
               write(doneFrame())
             } else if (frame.kind === 'chunk' && frame.data !== undefined) {
@@ -2720,32 +2832,37 @@ export function streamResponse(
               if (mayHaveUsage(frame.data)) {
                 try {
                   const parsed = JSON.parse(frame.data) as {
-                    usage?: { prompt_tokens?: number; completion_tokens?: number; credit?: number; points_consumed?: number }
+                    usage?: {
+                      prompt_tokens?: number
+                      completion_tokens?: number
+                      credit?: number
+                      credits?: number
+                      points_consumed?: number
+                    } | null
                   }
                   const u = parsed.usage
-                  if (u !== undefined && typeof u.prompt_tokens === 'number') {
-                    usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
-                    /**
-                     * ⚠️ **`usage.credit` 必须一并带出**（2026-11-07 补）。
-                     *
-                     * 之前只取 token，`credit` 被丢掉 ⇒ `noteSuccess` 的
-                     * `costCredits` 永远是 `undefined` ⇒ **本地积分快照永不扣减**，
-                     * 只能等整点 cron 刷新。后果是「临期额度明明烧完了，
-                     * 面板还显示有 2000+」，进而影响临期优先的排序判断。
-                     *
-                     * 上游在流末尾的 usage 帧里带 `credit`（实测 `0.11` 这类小数）。
-                     * 无该字段就保持 `undefined`（**不编造 0** —— 0 表示免费，语义不同）。
-                     */
+                  if (u !== undefined && u !== null) {
+                    if (typeof u.prompt_tokens === 'number') {
+                      usage = { input: u.prompt_tokens, output: u.completion_tokens ?? 0 }
+                    }
                     // ⚠️ Loomy 等家不给 `credit`，只在 usage 里给 `points_consumed`。
                     // 漏掉它会让「今日消耗」对这些模型恒为 0。
                     const cost = pickCostCredit(u)
-                    if (cost !== undefined) usageCredit = cost
+                    if (cost !== undefined) {
+                      usageCredit = cost
+                    } else {
+                      const rawC = u.credit ?? u.credits
+                      if (typeof rawC === 'number' && Number.isFinite(rawC)) {
+                        usageCredit = rawC
+                      }
+                    }
                   }
                 } catch {
                   // usage 解析失败不影响转发
                 }
               }
-              write(translator.translate(frame.data))
+              const translated = translator.translate(frame.data)
+              if (translated !== '') write(translated)
             } else if (frame.kind === 'error') {
               // ⚠️ 非预期形状必须让客户端看到（不静默丢）。
               // 错误帧是**终态**：不再继续读上游，也不补 finish / usage / [DONE]
@@ -2761,6 +2878,15 @@ export function streamResponse(
           buffer = start > 0 ? buffer.slice(start) : buffer
         }
 
+        if (!errorDetected && !sawDone && !hooks.clientGone?.()) {
+          const pending = translator.flush()
+          if (pending !== '') {
+            sawChunk = true
+            try {
+              write(pending)
+            } catch {}
+          }
+        }
         // 流结束但从未产生内容 → 明确报「疑似截断」，而不是假装模型没话说
         // ⚠️ 已检出错误帧时不重复报：错误已发过，再补一条会污染客户端判断。
         if (!errorDetected && !sawChunk && !sawDone) {
@@ -2785,7 +2911,9 @@ export function streamResponse(
           `[stream] end reason=${sawDone ? 'done' : 'upstream-eof'} frames=${frameSeq}` +
             ` bytes=${sawChunk ? 'has-content' : 'empty'} ms=${Date.now() - streamStartedAt}`,
         )
-        hooks.onFinish?.(usage, usageCredit)
+        if (!errorDetected && (sawChunk || sawDone)) {
+          hooks.onFinish?.(usage, usageCredit)
+        }
       } catch (error) {
         const msg = `流传输中断：${error instanceof Error ? error.message : String(error)}`
         // ⚠️ 关键诊断：**这里是「客户端断开」与「上游中断」的分界**。
@@ -2800,7 +2928,6 @@ export function streamResponse(
         // 否则 3 次就把好账号熔断 30 分钟（对齐 nonStreamingResponse:1340）
         if (!clientGone) {
           hooks.onError(msg)
-          hooks.onFinish?.(undefined)
           try {
             // 错误帧是终态，不再补 [DONE]（与流内 error 的处理保持同一语义）。
             write(errorFrame(msg))
@@ -3110,10 +3237,42 @@ export async function handleProviderChat(input: {
   // ⚠️ 与 WorkBuddy 路径同理：请求体里的 `model` 必须换成**去前缀**的裸名。
   // 各 provider 的 `chat()` 会把它直接放进上游请求，带前缀会被上游判为
   // 「没有这个模型」—— 而这个错误又会被记成模型级冷却（见上面的长注释）。
-  const body =
+  const rawProviderBody =
     rawBody !== null && typeof rawBody === 'object' && !Array.isArray(rawBody)
       ? { ...(rawBody as Record<string, unknown>), model }
       : (rawBody as Record<string, unknown>)
+  // 统一处理链 Outbound Hooks（默认关闭时 O(1) 原引用返回）
+  const providerMwConfig = await readGatewayMiddlewareConfig(env)
+  const body =
+    rawProviderBody !== null && typeof rawProviderBody === 'object' && !Array.isArray(rawProviderBody)
+      ? runOutboundHooks(rawProviderBody, {
+          providerId,
+          model,
+          config: providerMwConfig,
+        })
+      : rawProviderBody
+  // 统一处理链 Inbound Hooks 薄挂载入口（使用最终实际派发模型 `dispatchedModel`，严格排在自愈机制之后）
+  const prepareProviderInbound = (
+    upstreamStream: ReadableStream<Uint8Array>,
+    dispatchedModel: string,
+    uid: string,
+  ): {
+    stream: ReadableStream<Uint8Array>
+    opts: { inboundHookContext: InboundHookContext } | undefined
+  } => {
+    const inboundCtx = createInboundHookContext({
+      env,
+      config: providerMwConfig,
+      providerId,
+      dispatchedModel,
+      uid,
+      ctx,
+    })
+    return {
+      stream: wantsStream ? wrapInboundStreamHooks(upstreamStream, inboundCtx) : upstreamStream,
+      opts: !wantsStream && inboundCtx !== undefined ? { inboundHookContext: inboundCtx } : undefined,
+    }
+  }
   const tried = input.tried
   const requestStartedAt = Date.now()
   let lastError: { status: number; message: string; kind?: string } | undefined
@@ -3459,6 +3618,18 @@ export async function handleProviderChat(input: {
       //
       // 这里按同样的判据（鉴权类错误）尝试续期并重放一次。
       if (isProviderAuthFailure(providerId, peStatus, message) && provider.refresh !== undefined && !refreshed) {
+        const isWbFamily = providerId === 'workbuddy' || providerId === DEFAULT_PROVIDER
+        const backoffState = isWbFamily
+          ? await pool.isRefreshBackoffActive?.(picked.uid, Date.now()).catch(() => undefined)
+          : undefined
+        if (backoffState?.active === true) {
+          lastError = {
+            status: 401,
+            message: `${providerId} 续期退避中（剩余 ${Math.ceil((backoffState.until - Date.now()) / 1000)}s），稍后自动重试`,
+            kind: 'auth_error',
+          }
+          continue
+        }
         try {
           refreshed = true
           const fresh = await provider.refresh(activeCredential, AbortSignal.timeout(30_000))
@@ -3478,10 +3649,38 @@ export async function handleProviderChat(input: {
               sessionTrace: acctSafety.sessionTrace,
               conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
             })
+          } catch (retryErr) {
+            const retryStatus = typeof (retryErr as { httpStatus?: unknown })?.httpStatus === 'number'
+              ? (retryErr as { httpStatus: number }).httpStatus
+              : 0
+            const retryMsg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+            if (isWbFamily && isProviderAuthFailure(providerId, retryStatus, retryMsg)) {
+              await pool
+                .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                  kind: 'post_refresh_401',
+                  reason: retryMsg,
+                })
+                ?.catch(logPoolError('noteRefreshTransientFailure'))
+            }
+            throw retryErr
           } finally {
             if (snapshotCredentialExtras(fresh) !== beforeRetryExtras) {
               await syncCredentialExtras(pool, picked.uid, fresh, Date.now())
             }
+          }
+          if (!retry.ok && isWbFamily && retry.status === 401) {
+            const retryText = await retry.text().catch(() => '')
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'post_refresh_401',
+                reason: retryText.slice(0, 160) || 'HTTP 401',
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
+            lastError = { status: 401, message: `${providerId} 刚续期后偶发 401（已进入指数退避）`, kind: 'auth_error' }
+            continue
+          }
+          if (!retry.ok) {
+            await retry.body?.cancel().catch(() => {})
           }
           if (retry.ok && retry.body !== null) {
             const peekedRetry = await peekStreamForError(retry.body)
@@ -3494,8 +3693,9 @@ export async function handleProviderChat(input: {
               continue
             }
             const startedAt2 = Date.now()
+            const retryInbound1 = prepareProviderInbound(peekedRetry.stream, modelForAttempt, picked.uid)
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(retryInbound1.stream, {
                 // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
                 //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
                 clientGone: () => request.signal.aborted,
@@ -3569,11 +3769,12 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
+                      ...(credit !== undefined ? { credit } : {}),
                     },
                     ctx,
                   )
                 },
-              }, wantsStream ? undefined : { model }),
+              }, wantsStream ? undefined : { model }, retryInbound1.opts),
             }
           }
         } catch (refreshError) {
@@ -3588,6 +3789,13 @@ export async function handleProviderChat(input: {
                 isRefreshRevokedError(refreshError) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               )
               .catch(logPoolError('markNeedsRelogin'))
+          } else if (isWbFamily && isRefreshUnsureError(refreshError)) {
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'unsure_refresh',
+                reason: refreshErrMsg,
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
           }
         }
       } else if (providerId === 'codearts' && isCodeArtsNeedsReloginError(error)) {
@@ -3839,6 +4047,18 @@ export async function handleProviderChat(input: {
       // 只看状态码的话，这个分支根本不进 —— 续期逻辑形同虚设，
       // 而 catch 分支（另一条路）已经改成按内容判了，两条路判据必须一致。
       if (isProviderAuthFailure(providerId, upstream.status, text) && provider.refresh !== undefined && !refreshed) {
+        const isWbFamily = providerId === 'workbuddy' || providerId === DEFAULT_PROVIDER
+        const backoffState = isWbFamily
+          ? await pool.isRefreshBackoffActive?.(picked.uid, Date.now()).catch(() => undefined)
+          : undefined
+        if (backoffState?.active === true) {
+          lastError = {
+            status: 401,
+            message: `${providerId} 续期退避中（剩余 ${Math.ceil((backoffState.until - Date.now()) / 1000)}s），稍后自动重试`,
+            kind: 'auth_error',
+          }
+          continue
+        }
         try {
           refreshed = true
           const fresh = await provider.refresh(credential, AbortSignal.timeout(30_000))
@@ -3854,6 +4074,20 @@ export async function handleProviderChat(input: {
             sessionTrace: acctSafety.sessionTrace,
             conversation: { conversationId: providerConversationId, turnRequestId: providerTurnRequestId },
           })
+          if (!retry.ok && isWbFamily && retry.status === 401) {
+            const retryText = await retry.text().catch(() => '')
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'post_refresh_401',
+                reason: retryText.slice(0, 160) || 'HTTP 401',
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
+            lastError = { status: 401, message: `${providerId} 刚续期后偶发 401（已进入指数退避）`, kind: 'auth_error' }
+            continue
+          }
+          if (!retry.ok) {
+            await retry.body?.cancel().catch(() => {})
+          }
           if (retry.ok && retry.body !== null) {
             const peekedRetry = await peekStreamForError(retry.body)
             if (peekedRetry.error !== undefined) {
@@ -3865,8 +4099,9 @@ export async function handleProviderChat(input: {
               continue
             }
             const startedAt2 = Date.now()
+            const retryInbound2 = prepareProviderInbound(peekedRetry.stream, modelForAttempt, picked.uid)
             return {
-              response: await streamResponse(peekedRetry.stream, {
+              response: await streamResponse(retryInbound2.stream, {
                 onFirstChunk: () => {
                   const t = pool.noteSuccess(picked.uid, Date.now(), undefined, modelForAttempt, undefined, false).catch(logPoolError('noteSuccess'))
                   if (ctx !== undefined) ctx.waitUntil(t)
@@ -3947,11 +4182,12 @@ export async function handleProviderChat(input: {
                       durationMs: Date.now() - startedAt2,
                       tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
                       stream: wantsStream,
+                      ...(credit !== undefined ? { credit } : {}),
                     },
                     ctx,
                   )
                 },
-              }, wantsStream ? undefined : { model }),
+              }, wantsStream ? undefined : { model }, retryInbound2.opts),
             }
           }
         } catch (error) {
@@ -3966,6 +4202,13 @@ export async function handleProviderChat(input: {
                 isRefreshRevokedError(error) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               )
               .catch(logPoolError('markNeedsRelogin'))
+          } else if (isWbFamily && isRefreshUnsureError(error)) {
+            await pool
+              .noteRefreshTransientFailure?.(picked.uid, Date.now(), {
+                kind: 'unsure_refresh',
+                reason: refreshFailure,
+              })
+              ?.catch(logPoolError('noteRefreshTransientFailure'))
           }
         }
       }
@@ -4235,6 +4478,7 @@ export async function handleProviderChat(input: {
         status: 502,
         message: describeZeroOutputHit(providerId, model, screened.probe),
       }
+      await screened.stream.cancel().catch(() => {})
       continue // 改道下一个候选重发（什么都没产出，没有内容可丢）
     }
 
@@ -4268,7 +4512,10 @@ export async function handleProviderChat(input: {
               signal: segSignal,
               conversation: { conversationId: providerConversationId, turnRequestId: newTurnRequestId() },
             })
-            if (!nextRes.ok || nextRes.body === null) return null
+            if (!nextRes.ok || nextRes.body === null) {
+              await nextRes.body?.cancel().catch(() => {})
+              return null
+            }
             const peekedNext = await peekStreamForError(nextRes.body)
             if (peekedNext.error !== undefined) return null
             return peekedNext.stream
@@ -4276,8 +4523,10 @@ export async function handleProviderChat(input: {
         })
       : screened.stream
 
+    const providerInbound = prepareProviderInbound(providerStream, modelForAttempt, picked.uid)
+
     return {
-      response: await streamResponse(providerStream, {
+      response: await streamResponse(providerInbound.stream, {
         // ⚠️ 诊断 + 记账分界：客户端断开**不得**记成账号失败
         //（否则用户的取消动作会熔断健康账号，见 `nonStreamingResponse` 的说明）。
         clientGone: () => request.signal.aborted,
@@ -4371,11 +4620,12 @@ export async function handleProviderChat(input: {
               durationMs: Date.now() - startedAt,
               tokens: { input: usage?.input ?? 0, output: usage?.output ?? 0, total: (usage?.input ?? 0) + (usage?.output ?? 0) },
               stream: wantsStream,
+              ...(credit !== undefined ? { credit } : {}),
             },
             ctx,
           )
         },
-      }, wantsStream ? undefined : { model }),
+      }, wantsStream ? undefined : { model }, providerInbound.opts),
     }
   }
 
@@ -4628,6 +4878,11 @@ function isProviderAuthFailure(providerId: string, status: number, detail: strin
     // 不能因为上游用 403 返回就触发一次无意义的 refresh（会白白轮换 refresh_token）。
     if (/'?code'?\s*:\s*"?(?:110|112)"?|"pricingUrl"\s*:|billing daily count exceeded/i.test(detail)) return false
   }
+  if (providerId === 'trae' && isTraeAccessRejected(status, detail)) {
+    // Trae CN HTTP 403 code 4011 access_rejected [U002] 是客户端渠道校验拦截，不是令牌过期：
+    // 绝不触发 ExchangeToken 刷新，避免白白消耗轮换型 refresh_token（Magpie #2998）。
+    return false
+  }
   return isAuthLikeFailure(status, detail)
 }
 
@@ -4681,6 +4936,7 @@ async function nonStreamingResponse(
      */
     clientGone?: () => boolean
   },
+  inboundHookContext?: InboundHookContext,
 ): Promise<Response> {
   const reader = upstreamBody.getReader()
   const decoder = new TextDecoder()
@@ -4897,8 +5153,10 @@ async function nonStreamingResponse(
   }
 
   hooks.onFirstChunk()
-  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number; credit?: unknown } | undefined
-  const rawCredit = usage?.credit
+  // 统一处理链非流式 Inbound Hooks（仅在确认非空且无错误帧后执行，含 think-tags 与纯观测 swap-detect）
+  runNonStreamingHooks(completion, raw, inboundHookContext)
+  const usage = completion.usage as { prompt_tokens?: number; completion_tokens?: number; credit?: unknown; credits?: unknown } | undefined
+  const rawCredit = usage?.credit ?? usage?.credits
   const credit = typeof rawCredit === 'number' && Number.isFinite(rawCredit) ? rawCredit : undefined
   hooks.onFinish?.(
     usage === undefined
@@ -5389,14 +5647,18 @@ async function listModelsForProvider(
             setAggregateCatalogEntry(cacheKey, models)
             return models
           } catch (refreshErr) {
+            const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
             if (isRefreshRevokedError(refreshErr) || (providerId === 'codearts' && isCodeArtsNeedsReloginError(refreshErr))) {
-              const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
               await pool.markNeedsRelogin(
                 account.uid,
                 reason,
                 Date.now(),
                 isRefreshRevokedError(refreshErr) ? { nonRenewable: true, refreshRevoked: true } : { nonRenewable: true },
               ).catch(() => false)
+            } else if ((providerId === 'workbuddy' || providerId === DEFAULT_PROVIDER) && isRefreshUnsureError(refreshErr)) {
+              await pool
+                .noteRefreshTransientFailure?.(account.uid, Date.now(), { kind: 'unsure_refresh', reason })
+                ?.catch(() => undefined)
             }
             lastError = refreshErr
             continue

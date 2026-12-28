@@ -15,14 +15,15 @@ import {
   Volume2,
   X,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useRef, useState } from 'react'
 import { auth } from '@/lib/api'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge } from '@/components/ui/badge'
-import { Button } from '@/components/ui/button'
+import { Button, buttonClass } from '@/components/ui/button'
 import { Card } from '@/components/ui/card'
 import { Input, Switch, Textarea } from '@/components/ui/input'
 import { Empty, Segmented } from '@/components/ui/misc'
+import { cn } from '@/lib/utils'
 import {
   checkThreeDTask,
   checkVideoTask,
@@ -41,6 +42,7 @@ import {
   type VideoTask,
 } from '@/lib/queries'
 import { toast } from 'sonner'
+import { useCopyFeedback } from '@/lib/useCopyFeedback'
 
 type Tab = 'image' | 'video' | 'audio' | '3d' | 'search' | 'fetch'
 
@@ -66,9 +68,9 @@ const THREE_D_FORMATS = ['GLB', 'OBJ', 'FBX', 'STL', 'USDZ'] as const
  * hunyuan-image-alpha-edit）。空值表示由服务端按可用账号池自动选择。
  */
 const IMAGE_MODELS = [
-  { value: '', label: '默认（自动）' },
-  { value: 'hy-image-3.5', label: 'hy-image-3.5（国际）' },
-  { value: 'hunyuan-image-alpha', label: 'hunyuan-image-alpha（国内）' },
+  { value: '', label: '默认（自动选池）', tag: '' },
+  { value: 'hy-image-3.5', label: 'hy-image-3.5', tag: '国际' },
+  { value: 'hunyuan-image-alpha', label: 'hunyuan-image-alpha', tag: '国内' },
 ] as const
 
 /**
@@ -77,16 +79,76 @@ const IMAGE_MODELS = [
  * 空值 = 不传 model，由上游按自己的默认选。
  */
 const VIDEO_MODELS = [
-  { value: '', label: '默认' },
-  { value: 'kling-video-v3', label: '可灵 v3' },
-  { value: 'minimax-video-h3', label: '海螺 H3' },
+  { value: '', label: '默认', tag: '' },
+  { value: 'kling-video-v3', label: 'kling-video-v3', tag: '可灵 v3' },
+  { value: 'minimax-video-h3', label: 'minimax-video-h3', tag: '海螺 H3' },
 ] as const
+
+/** 自适应折行选项胶囊组（防止长模型 ID 或多分辨率选项在 390px 窄屏被横向裁切或露出原生灰滚动条）。 */
+function WrapOptionGroup<T extends string>({
+  label,
+  value,
+  onChange,
+  options,
+  mono = false,
+}: {
+  label: string
+  value: T
+  onChange: (v: T) => void
+  options: readonly { value: T; label: string; tag?: string }[]
+  mono?: boolean
+}) {
+  return (
+    <div className="flex min-w-0 flex-col gap-1.5 sm:flex-row sm:items-center sm:gap-2">
+      <span className="text-muted-foreground shrink-0 text-xs font-medium">{label}</span>
+      <div
+        role="radiogroup"
+        aria-label={label}
+        className="inline-flex max-w-full min-w-0 flex-wrap items-center gap-1 rounded-xl bg-black/[0.05] p-1 dark:bg-white/[0.06]"
+      >
+        {options.map((opt) => {
+          const active = opt.value === value
+          return (
+            <button
+              key={opt.value || '__default__'}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              onClick={() => onChange(opt.value)}
+              className={cn(
+                'inline-flex min-h-7 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-lg px-2.5 py-1 text-left text-[12.5px] leading-snug font-medium transition-all duration-150 ease-[cubic-bezier(0.22,1,0.36,1)] active:scale-[0.98]',
+                mono && opt.value !== '' ? 'font-mono text-[12px]' : 'break-words',
+                active
+                  ? 'bg-white text-[#1D1D1F] shadow-[0_1px_2px_rgba(0,0,0,0.06)] dark:bg-zinc-800 dark:text-[#EDEDEF] dark:shadow-[inset_0_1px_0_0_rgba(255,255,255,0.08)]'
+                  : 'text-muted-foreground hover:text-foreground',
+              )}
+            >
+              <span className="min-w-0 truncate" title={opt.label}>{opt.label}</span>
+              {opt.tag && (
+                <span
+                  className={cn(
+                    'shrink-0 rounded px-1 py-0.5 font-sans text-[10.5px] leading-none font-normal',
+                    active
+                      ? 'bg-[#0071E3]/12 text-[#0071E3] dark:bg-[#0A84FF]/20 dark:text-[#409CFF]'
+                      : 'bg-black/[0.05] text-muted-foreground dark:bg-white/[0.08]',
+                  )}
+                >
+                  {opt.tag}
+                </span>
+              )}
+            </button>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
 
 export function MediaPage() {
   const [tab, setTab] = useState<Tab>('image')
 
   return (
-    <>
+    <div className="min-w-0">
       <PageHeader
         title="媒体与检索"
         description="生成图片、生成视频、语音合成与转写、生成混元 3D 模型、联网搜索、抓取网页正文。"
@@ -94,7 +156,7 @@ export function MediaPage() {
           <Segmented
             value={tab}
             onChange={(v) => setTab(v as Tab)}
-            className="h-auto max-w-full flex-wrap gap-0.5 sm:h-9 sm:flex-nowrap [&_button]:px-2.5 sm:[&_button]:px-3"
+            className="grid h-auto w-full max-w-full grid-cols-3 gap-1 sm:inline-flex sm:h-auto sm:w-auto sm:flex-wrap [&_button]:justify-center [&_button]:px-2.5 sm:[&_button]:px-3"
             options={[
               { value: 'image', label: '生图' },
               { value: 'video', label: '视频' },
@@ -107,10 +169,28 @@ export function MediaPage() {
         }
       />
 
-      <div className="border-primary/25 bg-primary/[0.05] mb-4 flex items-start gap-2.5 rounded-lg border px-4 py-3 text-[13px] leading-relaxed">
+      <div className="border-primary/25 bg-primary/[0.05] mb-4 flex min-w-0 items-start gap-2.5 rounded-xl border px-3.5 py-3 text-[13px] leading-relaxed sm:px-4">
         <AlertTriangle className="text-primary mt-0.5 size-4 shrink-0" strokeWidth={1.75} />
-        <div className="min-w-0 space-y-1">
-          <span>生图 / 改图支持国际版（hy-image-3.5）与国内版（hunyuan-image-alpha，改图自动用 hunyuan-image-alpha-edit），按所选模型路由到对应账号池；视频只有国际版账号可用。没有可用账号时会提示 no_available_account。</span>
+        <div className="min-w-0 space-y-1 break-words">
+          <span>
+            生图 / 改图支持国际版（
+            <code className="inline-block max-w-full rounded bg-black/[0.05] px-1 py-0.5 align-baseline font-mono text-xs break-words dark:bg-white/[0.08]">
+              hy-image-3.5
+            </code>
+            ）与国内版（
+            <code className="inline-block max-w-full rounded bg-black/[0.05] px-1 py-0.5 align-baseline font-mono text-xs break-words dark:bg-white/[0.08]">
+              hunyuan-image-alpha
+            </code>
+            ，改图自动映射为{' '}
+            <code className="inline-block max-w-full rounded bg-black/[0.05] px-1 py-0.5 align-baseline font-mono text-xs break-words dark:bg-white/[0.08]">
+              hunyuan-image-alpha-edit
+            </code>
+            ），按所选模型路由到对应账号池；视频仅国际版账号可用。无可用账号时会返回{' '}
+            <code className="inline-block max-w-full rounded bg-black/[0.05] px-1 py-0.5 align-baseline font-mono text-xs break-words dark:bg-white/[0.08]">
+              no_available_account
+            </code>
+            。
+          </span>
           <span className="text-muted-foreground block text-xs">
             语音（TTS / ASR）、混元 3D 生成、联网检索与抓网页同时支持国内版与国际版账号自动选号与容灾。
           </span>
@@ -123,14 +203,14 @@ export function MediaPage() {
       {tab === '3d' && <ThreeDTab />}
       {tab === 'search' && <SearchTab />}
       {tab === 'fetch' && <FetchTab />}
-    </>
+    </div>
   )
 }
 
 /**
  * 下载/打开媒体直链。
  *
- * ## ⚠️ 为什么不直接 `<a download href={url}>`
+ * ## 注意：为什么不直接 `<a download href={url}>`
  *
  * 上游是**跨域**的 COS 直链，浏览器的 `download` 属性对跨域资源**不生效**
  * （点开只会跳转到新标签页播放/显示）。而 `fetch(url).then(blob)` 又会被 COS 的
@@ -141,17 +221,18 @@ export function MediaPage() {
 /**
  * 图片预览（带失败兜底）。
  *
- * ## ⚠️ 为什么不用 `<img src={直链}>`
+ * ## 注意：为什么不用 `<img src={直链}>`
  *
  * 上游是跨域 COS，浏览器请求会带 `Referer`，被防盗链拦成 403 ——
  * 表现就是**破图标 + 一片空白**（用户实测反馈）。
  * 走 `/admin/media/proxy` 同源代理后浏览器才当成普通资源。
  *
- * ⚠️ 代理也可能失败（签名过期 / 网络）。这时不能留个破图标让人猜，
+ * 注意：代理也可能失败（签名过期 / 网络）。这时不能留个破图标让人猜，
  *    要明确说「预览失败，可以点下载或打开」。
  */
-function mediaFetch(url: string): Promise<Response> {
+function mediaFetch(url: string, signal?: AbortSignal): Promise<Response> {
   return fetch(mediaProxyUrl(url), {
+    signal,
     headers: { authorization: `Bearer ${auth.get()}` },
   })
 }
@@ -167,9 +248,7 @@ function useMediaBlobUrl(url: string): { src: string; loading: boolean; failed: 
     failed: false,
   })
   useEffect(() => {
-    let alive = true
     let objectUrl = ''
-    setState({ src: '', loading: true, failed: false })
     if (url === '') {
       setState({ src: '', loading: false, failed: true })
       return
@@ -178,19 +257,21 @@ function useMediaBlobUrl(url: string): { src: string; loading: boolean; failed: 
       setState({ src: url, loading: false, failed: false })
       return
     }
-    mediaFetch(url)
+    const controller = new AbortController()
+    setState({ src: '', loading: true, failed: false })
+    mediaFetch(url, controller.signal)
       .then(async (res) => {
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
         const blob = await res.blob()
-        if (!alive) return
+        if (controller.signal.aborted) return
         objectUrl = URL.createObjectURL(blob)
         setState({ src: objectUrl, loading: false, failed: false })
       })
       .catch(() => {
-        if (alive) setState({ src: '', loading: false, failed: true })
+        if (!controller.signal.aborted) setState({ src: '', loading: false, failed: true })
       })
     return () => {
-      alive = false
+      controller.abort()
       if (objectUrl !== '') URL.revokeObjectURL(objectUrl)
     }
   }, [url])
@@ -203,7 +284,7 @@ function ImagePreview({ url, index }: { url: string; index: number }) {
   if (failed) {
     return (
       <div className="bg-muted/30 flex aspect-square w-full flex-col items-center justify-center gap-2 p-4 text-center">
-        <AlertTriangle className="text-muted-foreground size-6" />
+        <AlertTriangle className="text-muted-foreground size-4" strokeWidth={1.75} />
         <span className="text-muted-foreground text-xs leading-relaxed">
           预览加载失败
           <br />
@@ -219,7 +300,7 @@ function ImagePreview({ url, index }: { url: string; index: number }) {
   if (loading) {
     return (
       <div className="bg-muted/30 flex aspect-square w-full items-center justify-center">
-        <Loader2 className="text-muted-foreground size-5 animate-spin" />
+        <Loader2 className="text-muted-foreground size-4 animate-spin" strokeWidth={1.75} />
       </div>
     )
   }
@@ -246,7 +327,7 @@ function VideoPreview({ url }: { url: string }) {
   if (loading) {
     return (
       <div className="bg-muted/30 flex aspect-video w-full items-center justify-center">
-        <Loader2 className="text-muted-foreground size-5 animate-spin" />
+        <Loader2 className="text-muted-foreground size-4 animate-spin" strokeWidth={1.75} />
       </div>
     )
   }
@@ -265,7 +346,7 @@ function AuthedImage({ url, alt, className }: { url: string; alt: string; classN
   if (loading) {
     return (
       <div className="flex aspect-video w-full items-center justify-center">
-        <Loader2 className="text-muted-foreground size-4 animate-spin" />
+        <Loader2 className="text-muted-foreground size-4 animate-spin" strokeWidth={1.75} />
       </div>
     )
   }
@@ -294,7 +375,7 @@ function MediaActions({ url, filename }: { url: string; filename: string }) {
       a.href = objectUrl
       a.download = filename
       a.click()
-      // ⚠️ 延迟释放：立刻 revoke 会让部分浏览器下载中断（尤其大文件/视频）
+      // 注意：延迟释放：立刻 revoke 会让部分浏览器下载中断（尤其大文件/视频）
       setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000)
       toast.success('已开始下载')
     } catch (e) {
@@ -306,15 +387,15 @@ function MediaActions({ url, filename }: { url: string; filename: string }) {
 
   const open = async () => {
     const win = window.open('', '_blank')
+    if (win) win.opener = null
     setBusy(true)
     try {
       const blob = await fetchBlob()
       const objectUrl = URL.createObjectURL(blob)
       if (win) {
-        win.opener = null
         win.location.href = objectUrl
       } else {
-        window.open(objectUrl, '_blank', 'noopener')
+        window.open(objectUrl, '_blank', 'noopener,noreferrer')
       }
       setTimeout(() => URL.revokeObjectURL(objectUrl), 60_000)
     } catch (e) {
@@ -328,10 +409,10 @@ function MediaActions({ url, filename }: { url: string; filename: string }) {
   return (
     <>
       <Button size="sm" variant="outline" className="bg-white/90 text-black hover:bg-white" onClick={() => void open()} disabled={busy}>
-        <ExternalLink /> 打开
+        <ExternalLink strokeWidth={1.75} /> 打开
       </Button>
       <Button size="sm" variant="outline" className="bg-white/90 text-black hover:bg-white" onClick={download} disabled={busy}>
-        {busy ? <Loader2 className="animate-spin" /> : <Download />} 下载
+        {busy ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Download strokeWidth={1.75} />} 下载
       </Button>
     </>
   )
@@ -376,8 +457,8 @@ function ImagePicker({
       <div className="mb-1.5 flex items-center gap-2">
         <span className="text-muted-foreground text-xs font-medium">{label}</span>
         {value !== '' && (
-          <button className="text-muted-foreground ml-auto cursor-pointer hover:text-foreground" onClick={() => onChange('')} aria-label="移除图片">
-            <X className="size-3.5" />
+          <button type="button" className="text-muted-foreground ml-auto inline-flex size-8 shrink-0 cursor-pointer items-center justify-center hover:text-foreground" onClick={() => onChange('')} aria-label="移除图片">
+            <X className="size-3.5" strokeWidth={1.75} />
           </button>
         )}
       </div>
@@ -387,7 +468,7 @@ function ImagePicker({
           onClick={() => ref.current?.click()}
           disabled={reading}
         >
-          {reading ? <Loader2 className="size-3.5 animate-spin" /> : <Upload className="size-3.5" />}
+          {reading ? <Loader2 className="size-3.5 animate-spin" strokeWidth={1.75} /> : <Upload className="size-3.5" strokeWidth={1.75} />}
           {reading ? '读取中…' : '选择图片'}
         </button>
       ) : (
@@ -441,27 +522,29 @@ function ImageTab() {
   const error = mode === 'img2img' ? edit.error : gen.error
 
   return (
-    <Card className="overflow-hidden">
-      <div className="border-b px-5 py-4">
-        <div className="mb-3 flex items-center gap-2">
-          <ImageIcon className="text-muted-foreground size-4" />
+    <Card className="min-w-0 overflow-hidden">
+      <div className="border-b px-3.5 py-3.5 sm:px-5 sm:py-4">
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <ImageIcon className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
           <Segmented
             value={mode}
             onChange={(v) => setMode(v as 'text' | 'img2img')}
+            className="h-auto flex-wrap gap-0.5 sm:h-9 sm:flex-nowrap"
             options={[
               { value: 'text', label: '文生图' },
               { value: 'img2img', label: '图生图（改图）' },
             ]}
           />
         </div>
-        <div className="flex gap-3">
+        <div className="flex min-w-0 flex-col gap-3 sm:flex-row">
           <div className="min-w-0 flex-1">
             <Textarea
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               rows={3}
+              aria-label="图片提示词"
               placeholder={mode === 'text' ? '例如：一只橘猫坐在窗台上，水彩风格' : '描述要改什么，例如：把背景换成星空'}
-              className="resize-none text-[13.5px]"
+              className="resize-none text-base sm:text-[13.5px]"
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault()
@@ -471,7 +554,7 @@ function ImageTab() {
             />
           </div>
           {mode === 'img2img' && (
-            <div className="w-40 shrink-0">
+            <div className="w-full sm:w-44 sm:shrink-0">
               <ImagePicker
                 value={source}
                 onChange={setSource}
@@ -481,31 +564,48 @@ function ImageTab() {
             </div>
           )}
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-muted-foreground text-xs">尺寸</span>
-          <Segmented value={size} onChange={setSize} options={SIZES.map((s) => ({ value: s, label: s }))} />
-          <span className="text-muted-foreground ml-2 text-xs">模型</span>
-          <Segmented value={model} onChange={setModel} options={IMAGE_MODELS.map((m) => ({ value: m.value, label: m.label }))} />
-          <span className="text-muted-foreground ml-2 text-xs">画质</span>
-          <Segmented value={quality} onChange={setQuality} options={QUALITIES.map((q) => ({ value: q.value, label: q.label }))} />
-          <div className="ml-auto flex items-center gap-2">
-            {busy && <Badge tone="warning">生成中，约 10–15 秒</Badge>}
-            <Button onClick={run} disabled={busy || prompt.trim() === ''}>
-              {busy ? <Loader2 className="animate-spin" /> : <Sparkles />}
-              {mode === 'text' ? '生成图片' : '生成改图'}
-            </Button>
+        <div className="mt-3 space-y-2.5">
+          <WrapOptionGroup
+            label="模型"
+            value={model}
+            onChange={setModel}
+            mono
+            options={IMAGE_MODELS}
+          />
+          <div className="flex min-w-0 flex-wrap items-end justify-between gap-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2.5">
+              <WrapOptionGroup
+                label="尺寸"
+                value={size}
+                onChange={setSize}
+                options={SIZES.map((s) => ({ value: s, label: s }))}
+              />
+              <WrapOptionGroup
+                label="画质"
+                value={quality}
+                onChange={setQuality}
+                options={QUALITIES}
+              />
+            </div>
+            <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
+              {busy && <Badge tone="warning">生成中，约 10–15 秒</Badge>}
+              <Button onClick={run} disabled={busy || prompt.trim() === ''}>
+                {busy ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Sparkles strokeWidth={1.75} />}
+                {mode === 'text' ? '生成图片' : '生成改图'}
+              </Button>
+            </div>
           </div>
         </div>
       </div>
 
-      <div className="p-5">
+      <div className="p-3.5 sm:p-5">
         {error && (
-          <Empty icon={<AlertTriangle />} title="生成失败">
+          <Empty icon={<AlertTriangle strokeWidth={1.75} />} title="生成失败">
             <span className="block font-mono text-[11.5px] break-all">{error.message}</span>
           </Empty>
         )}
         {!busy && !error && !data && (
-          <Empty icon={<Sparkles />} title="还没有生成记录">
+          <Empty icon={<Sparkles strokeWidth={1.75} />} title="还没有生成记录">
             <span className="block">输入提示词后按 Enter 或点按钮。图生图需要先选一张参考图。</span>
           </Empty>
         )}
@@ -515,17 +615,17 @@ function ImageTab() {
               {data.data.map((img, i) => {
                 const imgUrl = img.url ?? (img.b64_json ? `data:image/png;base64,${img.b64_json}` : '')
                 return (
-                  <div key={`${imgUrl}-${i}`} className="group ring-foreground/10 relative overflow-hidden rounded-xl ring-1">
+                  <div key={`${imgUrl}-${i}`} className="group ring-foreground/10 relative min-w-0 overflow-hidden rounded-xl ring-1">
                     {/* 预览走带鉴权的同源代理（取 blob），直链跨域 COS 带 Referer 会被防盗链拦掉 */}
                     <ImagePreview url={imgUrl} index={i} />
-                    <div className="absolute inset-x-0 bottom-0 flex items-center gap-1.5 bg-gradient-to-t from-black/70 to-transparent p-2 opacity-0 transition-opacity group-hover:opacity-100">
+                    <div className="absolute inset-x-0 bottom-0 flex flex-wrap items-center gap-1.5 bg-gradient-to-t from-black/70 to-transparent p-2 opacity-100 transition-opacity sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100">
                       <MediaActions url={imgUrl} filename={`generated-${Date.now()}-${i + 1}.png`} />
                     </div>
                   </div>
                 )
               })}
             </div>
-            <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 text-xs tabular-nums">
+            <div className="text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1 font-sans text-xs tabular-nums">
               <span>共 {data.data.length} 张</span>
               {data.usage?.credit !== undefined && <span>消耗 {data.usage.credit} 积分</span>}
               <span className="text-warning inline-flex items-center gap-1">
@@ -540,6 +640,45 @@ function ImageTab() {
   )
 }
 
+// 同一任务串行查询，切换标签或任务时同时取消在途请求和下一次调度。
+function useMediaPolling<T>(
+  check: (id: string, signal: AbortSignal) => Promise<T>,
+  interval: number,
+  onResult: (task: T) => boolean,
+) {
+  const [id, poll] = useState<string | null>(null)
+  const finished = useEffectEvent(onResult)
+  useEffect(() => {
+    if (id === null) return
+    const controller = new AbortController()
+    const { signal } = controller
+    let timer: number
+    let retrying = false
+    const tick = async () => {
+      let task: T
+      try {
+        task = await check(id, signal)
+      } catch (error) {
+        if (signal.aborted) return
+        if (!retrying) toast.error('查询任务进度失败，将自动重试', { description: String(error) })
+        retrying = true
+        timer = window.setTimeout(tick, interval)
+        return
+      }
+      if (signal.aborted) return
+      retrying = false
+      if (finished(task)) poll(null)
+      else timer = window.setTimeout(tick, interval)
+    }
+    void tick()
+    return () => {
+      controller.abort()
+      window.clearTimeout(timer)
+    }
+  }, [id, check, interval])
+  return { polling: id !== null, poll }
+}
+
 function VideoTab() {
   const submit = useSubmitVideo()
   const [prompt, setPrompt] = useState('')
@@ -548,73 +687,52 @@ function VideoTab() {
   const [model, setModel] = useState<string>('')
   const [source, setSource] = useState('')
   const [task, setTask] = useState<VideoTask | null>(null)
-  const [polling, setPolling] = useState(false)
-  const timer = useRef<number | null>(null)
+  const { polling, poll } = useMediaPolling(checkVideoTask, 8000, (next) => {
+    setTask(next)
+    if (next.status === 'completed') toast.success('视频生成完成')
+    else if (next.status === 'failed') toast.error('生成失败', { description: next.error?.message ?? '上游未给原因' })
+    else return false
+    return true
+  })
 
-  // 卸载时清掉轮询定时器（切走页面不该继续烧请求）
-  useEffect(() => {
-    return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current)
-    }
-  }, [])
-
-  const poll = (id: string) => {
-    setPolling(true)
-    const tick = async () => {
-      try {
-        const t = await checkVideoTask(id)
-        setTask(t)
-        if (t.status === 'completed' || t.status === 'failed') {
-          setPolling(false)
-          if (t.status === 'completed') toast.success('视频生成完成')
-          else toast.error('生成失败', { description: t.error?.message ?? '上游未给原因' })
-          return
-        }
-      } catch {
-        // 单次查询失败不终止轮询（网络抖动很常见）
-      }
-      timer.current = window.setTimeout(() => void tick(), 8000)
-    }
-    void tick()
-  }
-
-  const run = async () => {
+  const run = () => {
     if (prompt.trim() === '') return
     setTask(null)
-    let r: VideoTask
-    try {
-      r = await submit.mutateAsync({
+    submit.mutate(
+      {
         prompt: prompt.trim(),
         seconds,
         aspect_ratio: aspect,
         ...(model === '' ? {} : { model }),
         ...(source === '' ? {} : { image: source }),
-      })
-    } catch {
-      // 错误提示已由 useAction.onError 弹出 Toast，此处捕获避免触发浏览器 unhandledrejection
-      return
-    }
-    toast.success('已提交，正在生成', { description: '通常 60–120 秒' })
-    poll(r.id)
+      },
+      {
+        onSuccess: (submitted) => {
+          toast.success('已提交，正在生成', { description: '通常 60–120 秒' })
+          poll(submitted.id)
+        },
+      },
+    )
   }
 
   const statusTone = (s: string) =>
     s === 'completed' ? 'success' : s === 'failed' ? 'danger' : 'warning'
 
   return (
-    <Card className="overflow-hidden">
-      <div className="border-b px-5 py-4">
-        <div className="flex gap-3">
+    <Card className="min-w-0 overflow-hidden">
+      <div className="border-b px-3.5 py-3.5 sm:px-5 sm:py-4">
+        <div className="flex min-w-0 flex-col gap-3 sm:flex-row">
           <div className="min-w-0 flex-1">
             <Textarea
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               rows={3}
+              aria-label="视频提示词"
               placeholder="例如：一只橘色小猫在草地上奔跑，镜头平稳跟随，画面明亮温暖"
-              className="resize-none text-[13.5px]"
+              className="resize-none text-base sm:text-[13.5px]"
             />
           </div>
-          <div className="w-40 shrink-0">
+          <div className="w-full sm:w-44 sm:shrink-0">
             <ImagePicker
               value={source}
               onChange={setSource}
@@ -623,53 +741,70 @@ function VideoTab() {
             />
           </div>
         </div>
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-muted-foreground text-xs">时长</span>
-          <Segmented value={String(seconds)} onChange={(v) => setSeconds(Number(v))} options={SECONDS.map((s) => ({ value: String(s), label: `${s}s` }))} />
-          <span className="text-muted-foreground ml-1 text-xs">比例</span>
-          <Segmented value={aspect} onChange={setAspect} options={ASPECTS.map((a) => ({ value: a, label: a }))} />
-          <span className="text-muted-foreground ml-1 text-xs">模型</span>
-          <Segmented value={model} onChange={setModel} options={VIDEO_MODELS.map((m) => ({ value: m.value, label: m.label }))} />
-          <div className="ml-auto flex items-center gap-2">
-            {polling && <Badge tone="warning">生成中，约 1–2 分钟</Badge>}
-            <Button onClick={() => void run()} disabled={submit.isPending || polling || prompt.trim() === ''}>
-              {submit.isPending ? <Loader2 className="animate-spin" /> : <Film />}
-              生成视频
-            </Button>
+        <div className="mt-3 space-y-2.5">
+          <WrapOptionGroup
+            label="模型"
+            value={model}
+            onChange={setModel}
+            mono
+            options={VIDEO_MODELS}
+          />
+          <div className="flex min-w-0 flex-wrap items-end justify-between gap-2.5">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2.5">
+              <WrapOptionGroup
+                label="时长"
+                value={String(seconds)}
+                onChange={(v) => setSeconds(Number(v))}
+                options={SECONDS.map((s) => ({ value: String(s), label: `${s}s` }))}
+              />
+              <WrapOptionGroup
+                label="比例"
+                value={aspect}
+                onChange={setAspect}
+                options={ASPECTS.map((a) => ({ value: a, label: a }))}
+              />
+            </div>
+            <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
+              {polling && <Badge tone="warning">生成中，约 1–2 分钟</Badge>}
+              <Button onClick={run} disabled={submit.isPending || polling || prompt.trim() === ''}>
+                {submit.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Film strokeWidth={1.75} />}
+                生成视频
+              </Button>
+            </div>
           </div>
         </div>
-        <div className="text-muted-foreground mt-2 flex items-start gap-1.5 text-xs leading-relaxed">
+        <div className="text-muted-foreground mt-2.5 flex min-w-0 items-start gap-1.5 text-xs leading-relaxed">
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-          <span>
-            成功出片约 <b className="tabular-nums">29 积分</b>；涉政 / 真实领导人 / 敏感事件等题材会被上游风控拒绝（会明确报原因），<b>失败不扣积分</b>。普通题材（动物、静物、风景）不受影响。
+          <span className="min-w-0 break-words">
+            成功出片约 <b className="font-sans tabular-nums">29 积分</b>；涉政 / 真实领导人 / 敏感事件等题材会被上游风控拒绝（会明确报原因），<b>失败不扣积分</b>。普通题材（动物、静物、风景）不受影响。
           </span>
         </div>
       </div>
 
-      <div className="p-5">
+      <div className="p-3.5 sm:p-5">
         {!task && !polling && (
-          <Empty icon={<Film />} title="还没有生成记录">
+          <Empty icon={<Film strokeWidth={1.75} />} title="还没有生成记录">
             <span className="block">提交后会在这里显示进度，通常 60–120 秒出片。</span>
           </Empty>
         )}
         {task && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
+          <div className="min-w-0 space-y-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 font-sans tabular-nums">
               <Badge tone={statusTone(task.status)}>{task.status}</Badge>
               {task.seconds !== undefined && <span className="text-muted-foreground text-xs">{task.seconds} 秒</span>}
               {task.usage?.credit !== undefined && <span className="text-muted-foreground text-xs">消耗 {task.usage.credit} 积分</span>}
-              <code className="text-muted-foreground ml-auto font-mono text-[11px]">{task.id}</code>
+              <code className="text-muted-foreground max-w-full min-w-0 truncate font-mono text-[11px] sm:ml-auto" title={task.id}>{task.id}</code>
             </div>
 
             {task.status === 'failed' && (
-              <div className="border-destructive/30 bg-destructive/5 rounded-lg border px-4 py-3 text-[13px]">
+              <div className="border-destructive/30 bg-destructive/5 rounded-lg border px-4 py-3 text-[13px] break-words [overflow-wrap:anywhere]">
                 <div className="mb-1 font-medium">生成失败</div>
                 <div className="text-muted-foreground">{task.error?.message ?? '上游未给原因'}</div>
               </div>
             )}
 
             {task.status === 'completed' && (task.data ?? []).map((v) => (
-              <div key={v.url} className="space-y-2">
+              <div key={v.url} className="min-w-0 space-y-2">
                 {/* 同图片：跨域直链在 <video> 里同样加载不出，且 <video> 不会带鉴权头 */}
                 <VideoPreview url={v.url} />
                 <div className="flex flex-wrap items-center gap-2">
@@ -681,7 +816,7 @@ function VideoTab() {
 
             {polling && (
               <div className="text-muted-foreground flex items-center gap-2 text-[13px]">
-                <Loader2 className="size-4 animate-spin" /> 正在生成，页面会自动刷新状态…
+                <Loader2 className="size-4 shrink-0 animate-spin" strokeWidth={1.75} /> 正在生成，页面会自动刷新状态…
               </div>
             )}
           </div>
@@ -700,43 +835,18 @@ function ThreeDTab() {
   const [format, setFormat] = useState<string>('GLB')
   const [enablePbr, setEnablePbr] = useState(true)
   const [task, setTask] = useState<ThreeDTask | null>(null)
-  const [polling, setPolling] = useState(false)
-  const timer = useRef<number | null>(null)
-
-  useEffect(() => {
-    return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current)
-    }
-  }, [])
-
-  const isDoneStatus = (s: string) => s === 'DONE' || s === 'FAIL'
-
-  const poll = (jobId: string) => {
-    if (timer.current !== null) window.clearTimeout(timer.current)
-    setPolling(true)
-    const tick = async () => {
-      try {
-        const t = await checkThreeDTask(jobId)
-        setTask(t)
-        if (isDoneStatus(t.status)) {
-          setPolling(false)
-          if (t.status === 'DONE') toast.success('3D 模型生成完成')
-          else toast.error('3D 生成失败', { description: t.error?.message ?? '上游未给原因' })
-          return
-        }
-      } catch {
-        // 单次轮询抖动不终止，继续等待下一轮
-      }
-      timer.current = window.setTimeout(() => void tick(), 6000)
-    }
-    void tick()
+  const updateTask = (next: ThreeDTask) => {
+    setTask(next)
+    if (next.status === 'DONE') toast.success('3D 模型生成完成')
+    else if (next.status === 'FAIL') toast.error('3D 生成失败', { description: next.error?.message ?? '上游未给原因' })
+    else return false
+    return true
   }
-
+  const { polling, poll } = useMediaPolling(checkThreeDTask, 6000, updateTask)
   const canSubmit = mode === 'text' ? prompt.trim() !== '' : source !== ''
 
-  const run = async () => {
+  const run = () => {
     if (!canSubmit) return
-    if (timer.current !== null) window.clearTimeout(timer.current)
     setTask(null)
     const payload =
       mode === 'text'
@@ -752,23 +862,18 @@ function ThreeDTab() {
             result_format: format,
             enable_pbr: enablePbr,
           }
-    let submitted: ThreeDTask
-    try {
-      submitted = await submit.mutateAsync(payload)
-    } catch {
-      // 错误提示已由 useAction.onError 弹出 Toast，此处捕获避免触发浏览器 unhandledrejection
-      return
-    }
-    setTask(submitted)
-    const jobId = submitted.job_id || submitted.id
-    if (isDoneStatus(submitted.status) || !jobId) {
-      setPolling(false)
-      if (submitted.status === 'DONE') toast.success('3D 模型生成完成')
-      else if (submitted.status === 'FAIL') toast.error('3D 生成失败', { description: submitted.error?.message ?? '上游未给原因' })
-      return
-    }
-    toast.success('3D 任务已提交', { description: '通常 1–3 分钟完成建模与贴图' })
-    poll(jobId)
+    submit.mutate(payload, {
+      onSuccess: (submitted) => {
+        if (updateTask(submitted)) return
+        const jobId = submitted.job_id || submitted.id
+        if (!jobId) {
+          toast.error('3D 任务未返回任务 ID')
+          return
+        }
+        toast.success('3D 任务已提交', { description: '通常 1–3 分钟完成建模与贴图' })
+        poll(jobId)
+      },
+    })
   }
 
   const statusTone = (s: string) =>
@@ -782,19 +887,21 @@ function ThreeDTab() {
         : []
 
   return (
-    <Card className="overflow-hidden">
-      <div className="border-b px-5 py-4">
-        <div className="mb-3 flex flex-wrap items-center gap-2">
-          <Box className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
-          <Segmented
-            value={mode}
-            onChange={(v) => setMode(v as 'text' | 'image')}
-            options={[
-              { value: 'text', label: '文生 3D' },
-              { value: 'image', label: '图生 3D' },
-            ]}
-          />
-          <div className="ml-auto flex items-center gap-2">
+    <Card className="min-w-0 overflow-hidden">
+      <div className="border-b px-3.5 py-3.5 sm:px-5 sm:py-4">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            <Box className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
+            <Segmented
+              value={mode}
+              onChange={(v) => setMode(v as 'text' | 'image')}
+              options={[
+                { value: 'text', label: '文生 3D' },
+                { value: 'image', label: '图生 3D' },
+              ]}
+            />
+          </div>
+          <div className="flex items-center gap-2">
             <span className="text-muted-foreground text-xs">PBR 材质</span>
             <Switch label="PBR 材质贴图" checked={enablePbr} onCheckedChange={setEnablePbr} />
           </div>
@@ -805,8 +912,9 @@ function ThreeDTab() {
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             rows={3}
+            aria-label="3D 模型提示词"
             placeholder="例如：一把带有金属铆钉与木质纹理的复古蒸汽朋克单手剑，精细PBR材质"
-            className="resize-none text-[13.5px]"
+            className="resize-none text-base sm:text-[13.5px]"
           />
         ) : (
           <div className="max-w-sm">
@@ -820,51 +928,53 @@ function ThreeDTab() {
           </div>
         )}
 
-        <div className="mt-3 flex flex-wrap items-center gap-2">
-          <span className="text-muted-foreground text-xs">格式</span>
-          <Segmented
-            value={format}
-            onChange={setFormat}
-            options={THREE_D_FORMATS.map((f) => ({ value: f, label: f }))}
-          />
-          <span className="text-muted-foreground ml-1 text-xs">版本</span>
-          <Segmented
-            value={model}
-            onChange={setModel}
-            options={THREE_D_MODELS.map((m) => ({ value: m.value, label: m.label }))}
-          />
-          <div className="ml-auto flex items-center gap-2">
+        <div className="mt-3 flex min-w-0 flex-wrap items-end justify-between gap-2.5">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2.5">
+            <WrapOptionGroup
+              label="版本"
+              value={model}
+              onChange={setModel}
+              options={THREE_D_MODELS}
+            />
+            <WrapOptionGroup
+              label="格式"
+              value={format}
+              onChange={setFormat}
+              options={THREE_D_FORMATS.map((f) => ({ value: f, label: f }))}
+            />
+          </div>
+          <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
             {polling && <Badge tone="warning">建模中，约 1–3 分钟</Badge>}
-            <Button onClick={() => void run()} disabled={submit.isPending || polling || !canSubmit}>
-              {submit.isPending ? <Loader2 className="animate-spin" /> : <Box strokeWidth={1.75} />}
+            <Button onClick={run} disabled={submit.isPending || polling || !canSubmit}>
+              {submit.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Box strokeWidth={1.75} />}
               生成 3D 模型
             </Button>
           </div>
         </div>
-        <div className="text-muted-foreground mt-2 flex items-start gap-1.5 text-xs leading-relaxed">
+        <div className="text-muted-foreground mt-2.5 flex min-w-0 items-start gap-1.5 text-xs leading-relaxed">
           <AlertTriangle className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
-          <span>
+          <span className="min-w-0 break-words">
             混元 3D Pro 自动签发临时云凭证并绑定原提交账号轮询（需 OAuth 登录账号，静态 <code className="font-mono">ck_</code> 密钥不支持签发）。
           </span>
         </div>
       </div>
 
-      <div className="p-5">
+      <div className="p-3.5 sm:p-5">
         {!task && !polling && (
           <Empty icon={<Box strokeWidth={1.75} />} title="还没有 3D 生成记录">
             <span className="block">支持导出 GLB、OBJ、FBX、STL、USDZ 五种网格格式，提交后自动轮询进度。</span>
           </Empty>
         )}
         {task && (
-          <div className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2 tabular-nums">
+          <div className="min-w-0 space-y-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-2 font-sans tabular-nums">
               <Badge tone={statusTone(task.status)}>{task.status}</Badge>
               {task.model && <span className="text-muted-foreground text-xs">模型 {task.model}</span>}
               {task.usage?.credit !== undefined && (
                 <span className="text-muted-foreground text-xs">消耗 {task.usage.credit} 积分</span>
               )}
               <code
-                className="text-muted-foreground ml-auto max-w-[220px] truncate font-mono text-[11px]"
+                className="text-muted-foreground max-w-full min-w-0 truncate font-mono text-[11px] sm:ml-auto"
                 title={task.job_id || task.id}
               >
                 {task.job_id || task.id}
@@ -872,7 +982,7 @@ function ThreeDTab() {
             </div>
 
             {task.status === 'FAIL' && (
-              <div className="border-destructive/30 bg-destructive/5 rounded-lg border px-4 py-3 text-[13px] break-words">
+              <div className="border-destructive/30 bg-destructive/5 rounded-lg border px-4 py-3 text-[13px] break-words [overflow-wrap:anywhere]">
                 <div className="mb-1 font-medium">3D 生成失败</div>
                 <div className="text-muted-foreground">{task.error?.message ?? '上游未返回详细原因'}</div>
               </div>
@@ -918,7 +1028,7 @@ function ThreeDTab() {
 
             {polling && (
               <div className="text-muted-foreground flex items-center gap-2 text-[13px]">
-                <Loader2 className="size-4 animate-spin" /> 正在构建三维网格与材质贴图，页面会自动刷新状态…
+                <Loader2 className="size-4 animate-spin" strokeWidth={1.75} /> 正在构建三维网格与材质贴图，页面会自动刷新状态…
               </div>
             )}
           </div>
@@ -953,7 +1063,7 @@ function AudioTab() {
   const [asrFile, setAsrFile] = useState<File | null>(null)
   const [asrFormat, setAsrFormat] = useState<'json' | 'text'>('json')
   const [asrText, setAsrText] = useState<string | null>(null)
-  const [copied, setCopied] = useState(false)
+  const [copied, setCopied] = useCopyFeedback(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
@@ -965,22 +1075,18 @@ function AudioTab() {
   const effectiveVoice =
     voiceMode === 'custom' && customVoice.trim() !== '' ? customVoice.trim() : TTS_DEFAULT_VOICE_ID
 
-  const runTts = async () => {
+  const runTts = () => {
     const trimmed = ttsText.trim()
     if (trimmed === '') return
-    let out: SpeechSynthesisOutput
-    try {
-      out = await tts.mutateAsync({
-        input: trimmed,
-        voice: effectiveVoice,
-        response_format: ttsFormat,
-      })
-    } catch {
-      return
-    }
-    const nextUrl = URL.createObjectURL(out.blob)
-    setSpeechOut({ ...out, url: nextUrl })
-    toast.success('语音合成完成')
+    tts.mutate(
+      { input: trimmed, voice: effectiveVoice, response_format: ttsFormat },
+      {
+        onSuccess: (out) => {
+          setSpeechOut({ ...out, url: URL.createObjectURL(out.blob) })
+          toast.success('语音合成完成')
+        },
+      },
+    )
   }
 
   const downloadSpeech = () => {
@@ -1024,15 +1130,14 @@ function AudioTab() {
       await navigator.clipboard.writeText(asrText)
       setCopied(true)
       toast.success('已复制识别结果')
-      window.setTimeout(() => setCopied(false), 1800)
     } catch {
       toast.error('复制失败，请手动选中复制')
     }
   }
 
   return (
-    <Card className="overflow-hidden">
-      <div className="border-b px-5 py-4">
+    <Card className="min-w-0 overflow-hidden">
+      <div className="border-b px-3.5 py-3.5 sm:px-5 sm:py-4">
         <div className="mb-3 flex flex-wrap items-center gap-2">
           {mode === 'tts' ? (
             <Volume2 className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
@@ -1042,6 +1147,7 @@ function AudioTab() {
           <Segmented
             value={mode}
             onChange={(v) => setMode(v as 'tts' | 'asr')}
+            className="h-auto max-w-full flex-wrap gap-0.5 sm:h-9 sm:flex-nowrap"
             options={[
               { value: 'tts', label: '文字转语音（TTS）' },
               { value: 'asr', label: '语音转文字（ASR）' },
@@ -1050,60 +1156,71 @@ function AudioTab() {
         </div>
 
         {mode === 'tts' ? (
-          <div className="space-y-3">
+          <div className="min-w-0 space-y-3">
             <Textarea
               value={ttsText}
               onChange={(e) => setTtsText(e.target.value)}
               rows={3}
+              aria-label="待合成语音的文字"
               placeholder="输入要合成语音的文字，例如：你好，欢迎体验混元语音合成服务。"
-              className="resize-none text-[13.5px]"
+              className="resize-none text-base sm:text-[13.5px]"
             />
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-muted-foreground text-xs">音色</span>
-              <Segmented
-                value={voiceMode}
-                onChange={(v) => setVoiceMode(v as 'default' | 'custom')}
-                options={[
-                  { value: 'default', label: '标准女声（默认）' },
-                  { value: 'custom', label: '自定义 ID' },
-                ]}
-              />
-              <span className="text-muted-foreground ml-1 text-xs">格式</span>
-              <Segmented
-                value={ttsFormat}
-                onChange={(v) => setTtsFormat(v as 'wav' | 'pcm')}
-                options={[
-                  { value: 'wav', label: 'WAV' },
-                  { value: 'pcm', label: 'PCM' },
-                ]}
-              />
-              <div className="ml-auto flex items-center gap-2">
+            <div className="flex min-w-0 flex-wrap items-end justify-between gap-2.5">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2.5">
+                <WrapOptionGroup
+                  label="音色"
+                  value={voiceMode}
+                  onChange={(v) => setVoiceMode(v as 'default' | 'custom')}
+                  options={[
+                    { value: 'default', label: '标准女声', tag: '默认' },
+                    { value: 'custom', label: '自定义音色 ID' },
+                  ]}
+                />
+                <WrapOptionGroup
+                  label="格式"
+                  value={ttsFormat}
+                  onChange={(v) => setTtsFormat(v as 'wav' | 'pcm')}
+                  options={[
+                    { value: 'wav', label: 'WAV' },
+                    { value: 'pcm', label: 'PCM' },
+                  ]}
+                />
+              </div>
+              <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
                 {tts.isPending && <Badge tone="warning">合成中…</Badge>}
-                <Button onClick={() => void runTts()} disabled={tts.isPending || ttsText.trim() === ''}>
+                <Button onClick={runTts} disabled={tts.isPending || ttsText.trim() === ''}>
                   {tts.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Volume2 strokeWidth={1.75} />}
                   生成语音
                 </Button>
               </div>
             </div>
-            {voiceMode === 'custom' && (
-              <div className="max-w-md">
+            {voiceMode === 'custom' ? (
+              <div className="w-full sm:max-w-md">
                 <Input
                   value={customVoice}
                   onChange={(e) => setCustomVoice(e.target.value)}
-                  placeholder={`输入上游支持的音色 ID（留空回退 ${TTS_DEFAULT_VOICE_ID}）`}
-                  className="h-8 font-mono text-[12.5px]"
+                  aria-label="自定义音色 ID"
+                  placeholder={`输入上游音色 ID（留空回退 ${TTS_DEFAULT_VOICE_ID}）`}
+                  className="h-9 font-mono text-base sm:text-[12.5px]"
                 />
               </div>
+            ) : (
+              <div className="text-muted-foreground text-xs leading-snug">
+                当前音色模型：
+                <code className="inline-block max-w-full rounded bg-black/[0.05] px-1.5 py-0.5 align-baseline font-mono text-[11.5px] break-words dark:bg-white/[0.08]">
+                  {TTS_DEFAULT_VOICE_ID}
+                </code>
+              </div>
             )}
-            <div className="text-muted-foreground flex items-start gap-1.5 text-xs leading-relaxed">
+            <div className="text-muted-foreground flex min-w-0 items-start gap-1.5 text-xs leading-relaxed">
               <AlertTriangle className="mt-0.5 size-3.5 shrink-0" strokeWidth={1.75} />
               <span className="min-w-0 break-words">
-                输出采样率 <span className="tabular-nums">24,000 Hz</span> · 单声道 · <span className="tabular-nums">16-bit</span>；在线试听建议选 WAV（裸 PCM 无容器头，仅供底层音频管线使用）。
+                输出采样率 <span className="font-sans tabular-nums">24,000 Hz</span> · 单声道 · <span className="font-sans tabular-nums">16-bit</span>；在线试听建议选 WAV（裸 PCM 无容器头，仅供底层音频管线使用）。
               </span>
             </div>
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="min-w-0 space-y-3">
             <div className="rounded-lg border border-dashed p-3.5">
               {asrFile === null ? (
                 <button
@@ -1113,17 +1230,17 @@ function AudioTab() {
                 >
                   <Upload className="text-muted-foreground size-4" strokeWidth={1.75} />
                   <span className="text-[13px] font-medium">选择本地音频文件上传识别</span>
-                  <span className="text-muted-foreground text-xs tabular-nums">
+                  <span className="text-muted-foreground font-sans text-xs tabular-nums">
                     支持 WAV / MP3 / M4A / WebM / OGG 等带容器格式，单文件上限 3 MB
                   </span>
                 </button>
               ) : (
-                <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2.5">
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium" title={asrFile.name}>
+                    <div className="line-clamp-2 text-[13px] leading-snug font-medium break-words [overflow-wrap:anywhere]" title={asrFile.name}>
                       {asrFile.name}
                     </div>
-                    <div className="text-muted-foreground mt-0.5 text-xs tabular-nums">
+                    <div className="text-muted-foreground mt-0.5 font-sans text-xs tabular-nums">
                       {fmtBytes(asrFile.size)} · {asrFile.type || 'audio/*'}
                     </div>
                   </div>
@@ -1156,9 +1273,9 @@ function AudioTab() {
                 }}
               />
             </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-muted-foreground text-xs">返回格式</span>
-              <Segmented
+            <div className="flex min-w-0 flex-wrap items-end justify-between gap-2.5">
+              <WrapOptionGroup
+                label="返回格式"
                 value={asrFormat}
                 onChange={(v) => setAsrFormat(v as 'json' | 'text')}
                 options={[
@@ -1166,7 +1283,7 @@ function AudioTab() {
                   { value: 'text', label: '纯文本（text）' },
                 ]}
               />
-              <div className="ml-auto flex items-center gap-2">
+              <div className="ml-auto flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2">
                 {asr.isPending && <Badge tone="warning">识别中…</Badge>}
                 <Button onClick={() => void runAsr()} disabled={asr.isPending || asrFile === null}>
                   {asr.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Mic strokeWidth={1.75} />}
@@ -1178,7 +1295,7 @@ function AudioTab() {
         )}
       </div>
 
-      <div className="p-5">
+      <div className="p-3.5 sm:p-5">
         {mode === 'tts' ? (
           <>
             {tts.isError && (
@@ -1192,19 +1309,19 @@ function AudioTab() {
               </Empty>
             )}
             {speechOut && (
-              <div className="space-y-3">
+              <div className="min-w-0 space-y-3">
                 {speechOut.format === 'wav' ? (
-                  <audio controls src={speechOut.url} className="w-full" />
+                  <audio controls src={speechOut.url} className="w-full max-w-full" />
                 ) : (
                   <div className="bg-muted/40 rounded-lg border px-4 py-3 text-xs leading-relaxed">
                     已生成裸 PCM 音频流（浏览器原生播放器需 WAV 容器头才能直接试听，请点击下方按钮下载使用，或切换为 WAV 格式在线试听）。
                   </div>
                 )}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="text-muted-foreground flex flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
+                <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+                  <div className="text-muted-foreground flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 font-sans text-xs tabular-nums">
                     <span>格式 {speechOut.format.toUpperCase()}</span>
                     <span>大小 {fmtBytes(speechOut.byteLength)}</span>
-                    <span className="max-w-[220px] truncate font-mono" title={effectiveVoice}>
+                    <span className="min-w-0 truncate font-mono" title={effectiveVoice}>
                       音色 {effectiveVoice}
                     </span>
                   </div>
@@ -1228,9 +1345,9 @@ function AudioTab() {
               </Empty>
             )}
             {asrText !== null && (
-              <div className="space-y-3">
+              <div className="min-w-0 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-muted-foreground text-xs tabular-nums">
+                  <span className="text-muted-foreground font-sans text-xs tabular-nums">
                     识别完成 · 共 {asrText.length} 个字符
                   </span>
                   <Button size="sm" variant="outline" onClick={() => void copyTranscript()} disabled={asrText === ''}>
@@ -1238,7 +1355,7 @@ function AudioTab() {
                     {copied ? '已复制' : '复制结果'}
                   </Button>
                 </div>
-                <pre className="bg-muted/40 max-h-[50vh] overflow-auto rounded-lg p-4 text-[13px] leading-relaxed whitespace-pre-wrap break-words">
+                <pre className="bg-muted/40 max-h-[50vh] max-w-full min-w-0 overflow-auto rounded-lg p-3.5 text-[13px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] sm:p-4">
                   {asrText || '（未识别出有效文字）'}
                 </pre>
               </div>
@@ -1248,6 +1365,19 @@ function AudioTab() {
       </div>
     </Card>
   )
+}
+
+/** 外部 URL 安全协议白名单校验（仅允许 http/https，阻断 javascript:/data: 等伪协议）。 */
+function safeExternalHttpUrl(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.href
+    }
+  } catch {
+    // 非法 URL 拒绝渲染为外链
+  }
+  return undefined
 }
 
 function SearchTab() {
@@ -1260,43 +1390,64 @@ function SearchTab() {
   }
 
   return (
-    <Card className="overflow-hidden">
-      <div className="flex items-center gap-2 border-b px-5 py-4">
-        <Search className="text-muted-foreground size-4 shrink-0" />
+    <Card className="min-w-0 overflow-hidden">
+      <div className="flex min-w-0 items-center gap-2 border-b px-3.5 py-3.5 sm:px-5 sm:py-4">
+        <Search className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
         <Input
           value={q}
           onChange={(e) => setQ(e.target.value)}
+          aria-label="联网检索关键词"
           placeholder="搜索实时信息，例如：今天的上证指数"
-          className="h-9 text-[13.5px]"
+          className="h-9 min-w-0 flex-1 text-base sm:text-[13.5px]"
           onKeyDown={(e) => e.key === 'Enter' && run()}
         />
         <Button onClick={run} disabled={search.isPending || q.trim() === ''}>
-          {search.isPending ? <Loader2 className="animate-spin" /> : <Search />}
+          {search.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Search strokeWidth={1.75} />}
           搜索
         </Button>
       </div>
 
-      <div className="p-5">
+      <div className="p-3.5 sm:p-5">
         {search.isError && (
-          <Empty icon={<AlertTriangle />} title="搜索失败">
+          <Empty icon={<AlertTriangle strokeWidth={1.75} />} title="搜索失败">
             <span className="block font-mono text-[11.5px] break-all">{search.error.message}</span>
           </Empty>
         )}
         {!search.isPending && !search.isError && !search.data && (
-          <Empty icon={<Search />} title="还没有搜索">
+          <Empty icon={<Search strokeWidth={1.75} />} title="还没有搜索">
             <span className="block">结果来自上游官方检索通道，不是模型编的。</span>
           </Empty>
         )}
         {search.data && (
-          <div className="space-y-1">
-            {search.data.results.length === 0 && <Empty icon={<Search />} title="没有结果" />}
-            {search.data.results.map((r) => (
-              <a key={r.url} href={r.url} target="_blank" rel="noreferrer" className="hover:bg-accent/50 block rounded-lg px-3 py-2.5 transition-colors">
-                <div className="text-[13.5px] font-medium">{r.title || r.url}</div>
-                <div className="text-primary mt-0.5 truncate text-xs">{r.url}</div>
-                <div className="text-muted-foreground mt-1 line-clamp-2 text-xs leading-relaxed">{r.snippet}</div>
-              </a>
-            ))}
+          <div className="min-w-0 space-y-1">
+            {search.data.results.length === 0 && <Empty icon={<Search strokeWidth={1.75} />} title="没有结果" />}
+            {search.data.results.map((r, idx) => {
+              const safeHref = safeExternalHttpUrl(r.url)
+              const inner = (
+                <>
+                  <div className="min-w-0 text-[13.5px] leading-snug font-medium break-words [overflow-wrap:anywhere]">
+                    {r.title || r.url}
+                  </div>
+                  <div className="text-primary mt-0.5 line-clamp-2 text-xs leading-snug break-words [overflow-wrap:anywhere]" title={r.url}>{r.url}</div>
+                  <div className="text-muted-foreground mt-1 line-clamp-2 text-xs leading-relaxed break-words">{r.snippet}</div>
+                </>
+              )
+              return safeHref ? (
+                <a
+                  key={`${r.url}-${idx}`}
+                  href={safeHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="hover:bg-accent/50 block max-w-full min-w-0 rounded-lg px-3 py-2.5 transition-colors"
+                >
+                  {inner}
+                </a>
+              ) : (
+                <div key={`${r.url}-${idx}`} className="block max-w-full min-w-0 rounded-lg px-3 py-2.5">
+                  {inner}
+                </div>
+              )
+            })}
           </div>
         )}
       </div>
@@ -1313,43 +1464,61 @@ function FetchTab() {
     fetchPage.mutate({ url: url.trim() })
   }
 
+  const safeTargetUrl = fetchPage.data ? safeExternalHttpUrl(fetchPage.data.url) : undefined
+
   return (
-    <Card className="overflow-hidden">
-      <div className="flex items-center gap-2 border-b px-5 py-4">
-        <ExternalLink className="text-muted-foreground size-4 shrink-0" />
+    <Card className="min-w-0 overflow-hidden">
+      <div className="flex min-w-0 items-center gap-2 border-b px-3.5 py-3.5 sm:px-5 sm:py-4">
+        <ExternalLink className="text-muted-foreground size-4 shrink-0" strokeWidth={1.75} />
         <Input
           value={url}
           onChange={(e) => setUrl(e.target.value)}
+          aria-label="待抓取的网页地址"
           placeholder="https://…（抓取正文并转成 Markdown）"
-          className="h-9 text-[13.5px]"
+          className="h-9 min-w-0 flex-1 text-base sm:text-[13.5px]"
           onKeyDown={(e) => e.key === 'Enter' && run()}
         />
         <Button onClick={run} disabled={fetchPage.isPending || url.trim() === ''}>
-          {fetchPage.isPending ? <Loader2 className="animate-spin" /> : <Download />}
+          {fetchPage.isPending ? <Loader2 className="animate-spin" strokeWidth={1.75} /> : <Download strokeWidth={1.75} />}
           抓取
         </Button>
       </div>
 
-      <div className="p-5">
+      <div className="p-3.5 sm:p-5">
         {fetchPage.isError && (
-          <Empty icon={<AlertTriangle />} title="抓取失败">
+          <Empty icon={<AlertTriangle strokeWidth={1.75} />} title="抓取失败">
             <span className="block font-mono text-[11.5px] break-all">{fetchPage.error.message}</span>
           </Empty>
         )}
         {!fetchPage.isPending && !fetchPage.isError && !fetchPage.data && (
-          <Empty icon={<ExternalLink />} title="还没有抓取">
+          <Empty icon={<ExternalLink strokeWidth={1.75} />} title="还没有抓取">
             <span className="block">上游已经做完正文提取与清洗，这里拿到的是 Markdown。</span>
           </Empty>
         )}
         {fetchPage.data && (
-          <div>
-            <div className="mb-3 flex items-center gap-2">
-              <span className="truncate text-[13px] font-medium">{fetchPage.data.title || fetchPage.data.url}</span>
-              <Button size="icon-sm" variant="ghost" aria-label="在新窗口打开" onClick={() => window.open(fetchPage.data!.url, '_blank', 'noopener')}>
-                <ExternalLink />
-              </Button>
+          <div className="min-w-0">
+            <div className="mb-3 flex min-w-0 items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13.5px] leading-snug font-medium break-words [overflow-wrap:anywhere]">
+                  {fetchPage.data.title || fetchPage.data.url}
+                </div>
+                {fetchPage.data.title && (
+                  <div className="text-muted-foreground mt-0.5 text-xs leading-snug break-words [overflow-wrap:anywhere]" title={fetchPage.data.url}>{fetchPage.data.url}</div>
+                )}
+              </div>
+              {safeTargetUrl && (
+                <a
+                  href={safeTargetUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label="在新窗口打开"
+                  className={buttonClass('ghost', 'icon-sm')}
+                >
+                  <ExternalLink strokeWidth={1.75} />
+                </a>
+              )}
             </div>
-            <pre className="bg-muted/40 max-h-[60vh] overflow-auto rounded-lg p-4 text-[12.5px] leading-relaxed whitespace-pre-wrap">
+            <pre className="bg-muted/40 max-h-[60vh] max-w-full min-w-0 overflow-auto rounded-lg p-3.5 text-[12.5px] leading-relaxed whitespace-pre-wrap break-words [overflow-wrap:anywhere] sm:p-4">
               {fetchPage.data.content}
             </pre>
           </div>

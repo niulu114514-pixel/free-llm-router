@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { toast } from 'sonner'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { Badge, type Tone } from '@/components/ui/badge'
@@ -55,6 +55,13 @@ function logStreamLabel(l: LogEntry): string {
   return l.stream ? 'SSE 流式响应' : '非流式 JSON'
 }
 
+function durationColorClass(ms?: number): string {
+  if (!ms || ms <= 0) return 'text-muted-foreground'
+  if (ms < 1000) return 'text-[#1D8338] dark:text-[#30D158]'
+  if (ms <= 3000) return 'text-[#B25E00] dark:text-[#FF9F0A]'
+  return 'text-[#D70015] dark:text-[#FF453A]'
+}
+
 export function LogsPage() {
   const [liveTail, setLiveTail] = useState(false)
   const logs = useLogs({ refetchInterval: liveTail ? 3_000 : false })
@@ -72,6 +79,7 @@ export function LogsPage() {
 
   const rows = useMemo(() => {
     const kw = query.trim().toLowerCase()
+    if (!kw && f === 'all' && logs.data) return logs.data
     return (logs.data ?? []).filter((l) => {
       if (f === 'error') {
         if (!(l.type === 'error' || (l.status ?? 200) >= 400 || !!l.error)) return false
@@ -107,7 +115,7 @@ export function LogsPage() {
 
       <Card className="min-w-0 overflow-hidden">
         {/* 一体化工作台顶栏：搜索 + 分段器 + Live Tail + 刷新/清空全数封装于 Card Header */}
-        <div className="flex flex-col gap-2.5 border-b px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex min-w-0 flex-col gap-2.5 border-b px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex min-w-0 flex-1 flex-col gap-2 sm:flex-row sm:items-center">
             <div className="relative min-w-0 flex-1 sm:max-w-64">
               <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" strokeWidth={1.75} />
@@ -157,20 +165,19 @@ export function LogsPage() {
               className={cn(
                 'inline-flex h-8 cursor-pointer items-center gap-2 rounded-lg border px-3 text-xs font-medium transition-all active:scale-[0.98]',
                 liveTail
-                  ? 'border-[#30D158]/35 bg-[#30D158]/[0.08] text-[#1D8338] dark:border-[#30D158]/30 dark:bg-[#30D158]/[0.12] dark:text-[#30D158]'
+                  ? 'border-input bg-muted text-foreground'
                   : 'border-input bg-card text-muted-foreground hover:bg-muted hover:text-foreground',
               )}
             >
               <span className="relative flex size-1.5 shrink-0">
                 {liveTail && <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[#30D158] opacity-75" />}
-                <span className={cn('relative inline-flex size-1.5 rounded-full', liveTail ? 'bg-[#30D158]' : 'bg-muted-foreground/50')} />
+                <span className={cn('relative inline-flex w-1.5 h-1.5 rounded-full', liveTail ? 'bg-[#30D158]' : 'bg-muted-foreground/50')} />
               </span>
               <span>Live Tail</span>
               {liveTail && <span className="tabular text-[11px] opacity-80">3s</span>}
             </button>
 
             <Button
-              variant="outline"
               size="icon-sm"
               onClick={() => logs.refetch()}
               aria-label="手动刷新日志"
@@ -204,61 +211,26 @@ export function LogsPage() {
             {logs.data?.length ? '尝试调整筛选类型或清空搜索关键词。' : '发起一次对话或执行任务后，请求流水将在此实时展示。'}
           </Empty>
         ) : (
-          <Table containerClassName="max-h-[calc(100dvh-250px)] overflow-y-auto">
-            <THead sticky className="border-t-0">
-              <tr>
-                <TH>时间</TH>
-                <TH>状态</TH>
-                <TH>模型</TH>
-                <TH className="hidden md:table-cell">账号</TH>
-                <TH className="hidden text-right sm:table-cell">Token</TH>
-                <TH className="text-right">耗时</TH>
-                <TH className="hidden lg:table-cell">说明</TH>
-              </tr>
-            </THead>
-            <tbody>
-              {visible.map((l, i) => (
-                <TR
-                  key={`${l.id}-${i}`}
-                  onClick={() => setSelected(l)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') {
-                      e.preventDefault()
-                      setSelected(l)
-                    }
-                  }}
-                  tabIndex={0}
-                  role="button"
-                  aria-label={`查看 ${l.model ?? l.type} 请求诊断详情`}
-                  className="cursor-pointer focus-visible:bg-black/[0.04] focus-visible:outline-none dark:focus-visible:bg-white/[0.05]"
-                >
-                  <TD className="text-muted-foreground tabular font-sans text-xs whitespace-nowrap tabular-nums">
-                    {fmtDateTime(l.time)}
-                  </TD>
-                  <TD className="whitespace-nowrap">
-                    <Badge tone={logTone(l)} dot className="font-sans tabular-nums">
-                      {logBadgeLabel(l)}
-                    </Badge>
-                  </TD>
-                  <TD className="max-w-[160px] truncate font-mono text-[12.5px] whitespace-nowrap sm:max-w-[260px]" title={l.model}>
-                    {l.model ?? '—'}
-                  </TD>
-                  <TD className="text-muted-foreground hidden max-w-[180px] truncate font-mono text-[12px] whitespace-nowrap md:table-cell" title={l.uid}>
-                    {l.uid ?? '—'}
-                  </TD>
-                  <TD className="tabular text-muted-foreground hidden text-right font-sans text-xs whitespace-nowrap tabular-nums sm:table-cell">
-                    {l.tokens ? fmtInt(l.tokens.total) : '—'}
-                  </TD>
-                  <TD className="tabular text-right font-sans text-xs whitespace-nowrap tabular-nums">
-                    {fmtMs(l.durationMs ?? 0)}
-                  </TD>
-                  <TD className="text-muted-foreground hidden max-w-64 truncate text-xs lg:table-cell" title={l.error}>
-                    {l.error ?? (l.type === 'mcp' ? '工具调用' : l.stream ? '流式' : '非流式')}
-                  </TD>
-                </TR>
-              ))}
-            </tbody>
-          </Table>
+          <div className="min-w-0">
+            <Table containerClassName="min-w-0 max-h-[calc(100dvh-250px)] overflow-y-auto">
+              <THead sticky className="border-t-0">
+                <tr>
+                  <TH>时间</TH>
+                  <TH>状态</TH>
+                  <TH>模型</TH>
+                  <TH className="hidden md:table-cell">账号</TH>
+                  <TH className="hidden text-right sm:table-cell">Token</TH>
+                  <TH className="text-right">耗时</TH>
+                  <TH className="hidden lg:table-cell">说明</TH>
+                </tr>
+              </THead>
+              <tbody>
+                {visible.map((l, i) => (
+                  <LogRow key={`${l.id}-${i}`} entry={l} onSelect={setSelected} />
+                ))}
+              </tbody>
+            </Table>
+          </div>
         )}
 
         {!!logs.data?.length && (
@@ -280,7 +252,7 @@ export function LogsPage() {
       >
         {selected && (
           <div className="flex h-full min-w-0 flex-col">
-            <div className="border-b px-6 pt-6 pb-4">
+            <div className="min-w-0 border-b px-4 pt-6 pb-4 sm:px-6">
               <div className="flex flex-wrap items-center gap-2 pr-8">
                 <Badge tone={logTone(selected)} dot className="font-sans tabular-nums">
                   {logBadgeLabel(selected)}
@@ -290,7 +262,7 @@ export function LogsPage() {
                   {fmtDateTime(selected.time)}
                 </span>
               </div>
-              <div className="mt-2.5 min-w-0 font-mono text-sm font-semibold break-words">
+              <div className="mt-2.5 min-w-0 font-mono text-sm font-semibold break-words [overflow-wrap:anywhere]">
                 {selected.model ?? '系统任务 / 非模型调用'}
               </div>
               <div className="text-muted-foreground mt-1 truncate font-mono text-[11.5px]" title={selected.id}>
@@ -298,7 +270,7 @@ export function LogsPage() {
               </div>
             </div>
 
-            <div className="min-w-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
+            <div className="min-w-0 flex-1 space-y-5 overflow-y-auto px-4 py-5 sm:px-6">
               {/* 核心遥测指标四宫格 */}
               <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
                 <MetricBox
@@ -324,7 +296,7 @@ export function LogsPage() {
               </div>
 
               {/* 路由与账号溯源 */}
-              <div className="divide-y rounded-xl border text-[13px]">
+              <div className="min-w-0 divide-y rounded-xl border text-[13px]">
                 <DetailRow label="时间戳" value={`${new Date(selected.time).toLocaleString('zh-CN', { hour12: false })} (${selected.time})`} tabular />
                 <DetailRow label="请求分类" value={`${selected.type} · ${logStreamLabel(selected)}`} />
                 <DetailRow
@@ -336,8 +308,8 @@ export function LogsPage() {
               </div>
 
               {/* 完整未截断错误原文或健康回执 */}
-              <div>
-                <div className="mb-2 flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-semibold">
                     {selected.error ? '上游错误与诊断原文（完整未截断）' : '执行状态诊断'}
                   </span>
@@ -353,7 +325,7 @@ export function LogsPage() {
                   )}
                 </div>
                 {selected.error ? (
-                  <pre className="border-danger/25 bg-danger/[0.05] text-foreground max-h-96 overflow-y-auto rounded-xl border p-4 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap">
+                  <pre className="border-danger/25 bg-danger/[0.05] text-foreground max-h-96 max-w-full overflow-y-auto rounded-xl border p-3.5 font-mono text-xs leading-relaxed break-words whitespace-pre-wrap [overflow-wrap:anywhere] sm:p-4">
                     {selected.error}
                   </pre>
                 ) : (
@@ -366,7 +338,7 @@ export function LogsPage() {
             </div>
 
             {/* 底部快捷动作栏（严格遵守单主按钮原则） */}
-            <div className="flex flex-wrap items-center justify-end gap-2 border-t bg-black/[0.02] px-6 py-3.5 dark:bg-white/[0.02]">
+            <div className="flex flex-wrap items-center justify-end gap-2 border-t bg-black/[0.02] px-4 py-3.5 sm:px-6 dark:bg-white/[0.02]">
               <Button
                 variant="outline"
                 size="sm"
@@ -430,6 +402,48 @@ export function LogsPage() {
   )
 }
 
+const LogRow = memo(function LogRow({ entry: l, onSelect }: { entry: LogEntry; onSelect: (entry: LogEntry) => void }) {
+  return (
+    <TR
+      onClick={() => onSelect(l)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onSelect(l)
+        }
+      }}
+      tabIndex={0}
+      role="button"
+      aria-label={`查看 ${l.model ?? l.type} 请求诊断详情`}
+      className="cursor-pointer focus-visible:bg-black/[0.04] focus-visible:outline-none dark:focus-visible:bg-white/[0.05]"
+    >
+      <TD className="text-muted-foreground tabular font-sans text-xs whitespace-nowrap tabular-nums">
+        {fmtDateTime(l.time)}
+      </TD>
+      <TD className="whitespace-nowrap">
+        <Badge tone={logTone(l)} dot className="font-sans tabular-nums">
+          {logBadgeLabel(l)}
+        </Badge>
+      </TD>
+      <TD className="max-w-[160px] truncate font-mono text-[12.5px] whitespace-nowrap sm:max-w-[260px]" title={l.model}>
+        {l.model ?? '—'}
+      </TD>
+      <TD className="text-muted-foreground hidden max-w-[180px] truncate font-mono text-[12px] whitespace-nowrap md:table-cell" title={l.uid}>
+        {l.uid ?? '—'}
+      </TD>
+      <TD className="tabular text-muted-foreground hidden text-right font-sans text-xs whitespace-nowrap tabular-nums sm:table-cell">
+        {l.tokens ? fmtInt(l.tokens.total) : '—'}
+      </TD>
+      <TD className={cn('tabular text-right font-sans text-xs font-medium whitespace-nowrap tabular-nums', durationColorClass(l.durationMs))}>
+        {fmtMs(l.durationMs ?? 0)}
+      </TD>
+      <TD className="text-muted-foreground hidden max-w-64 truncate text-xs lg:table-cell" title={l.error}>
+        {l.error ?? (l.type === 'mcp' ? '工具调用' : l.stream ? '流式' : '非流式')}
+      </TD>
+    </TR>
+  )
+})
+
 function MetricBox({ icon, label, value }: { icon: React.ReactNode; label: string; value: string }) {
   return (
     <div className="min-w-0 rounded-xl border bg-black/[0.015] px-3.5 py-2.5 dark:bg-white/[0.02]">
@@ -437,7 +451,7 @@ function MetricBox({ icon, label, value }: { icon: React.ReactNode; label: strin
         {icon}
         <span className="truncate">{label}</span>
       </div>
-      <div className="tabular mt-1 truncate font-sans text-[15px] font-semibold tracking-tight tabular-nums">
+      <div className="tabular mt-1 truncate font-sans text-[15px] font-semibold tracking-tight tabular-nums" title={value}>
         {value}
       </div>
     </div>
@@ -446,15 +460,16 @@ function MetricBox({ icon, label, value }: { icon: React.ReactNode; label: strin
 
 function DetailRow({ label, value, mono, tabular }: { label: string; value: string; mono?: boolean; tabular?: boolean }) {
   return (
-    <div className="flex flex-col gap-1 px-4 py-2.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
+    <div className="flex min-w-0 flex-col gap-1 px-4 py-2.5 sm:flex-row sm:items-baseline sm:justify-between sm:gap-4">
       <span className="text-muted-foreground shrink-0 text-xs flex items-center gap-1.5">
-        <Server className="size-3 opacity-60" strokeWidth={1.75} />
+        <Server className="size-3.5 opacity-60" strokeWidth={1.75} />
         {label}
       </span>
       <span
+        title={value}
         className={cn(
-          'min-w-0 text-xs break-all sm:text-right',
-          mono && 'font-mono',
+          'min-w-0 text-xs break-words [overflow-wrap:anywhere] sm:text-right',
+          mono && 'truncate font-mono',
           tabular && 'tabular font-sans tabular-nums',
         )}
       >

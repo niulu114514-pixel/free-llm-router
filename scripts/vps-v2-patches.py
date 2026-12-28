@@ -10,11 +10,14 @@ import sys, os
 ROOT = sys.argv[1] if len(sys.argv) > 1 else '/tmp/build/v212'
 fails = []
 
-def apply(path, old, new, expect=1, label=''):
+def apply(path, old, new, expect=1, label='', optional=False):
     p = os.path.join(ROOT, path)
     s = open(p, encoding='utf-8').read()
     n = s.count(old)
     if n != expect:
+        if optional and n == 0:
+            print(f'SKIP {label:20s} {path}（上游已内置）')
+            return
         fails.append(f'[{label}] {path}: 期望 {expect}，实际 {n}')
         return
     open(p, 'w', encoding='utf-8').write(s.replace(old, new))
@@ -180,13 +183,13 @@ apply('web/src/lib/queries.ts',
 apply('web/src/pages/UsagePage.tsx',
 """import { Activity, ArrowDownToLine, ArrowUpFromLine, CircleAlert, Clock } from 'lucide-react'""",
 """import { Activity, ArrowDownToLine, ArrowUpFromLine, CircleAlert, Clock, Coins } from 'lucide-react'""",
-      label='用量页图标')
+      label='用量页图标', optional=True)
 
 apply('web/src/pages/UsagePage.tsx',
-"""      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+"""      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-3 xl:grid-cols-6">
         <StatCard
           label="请求数\"""",
-"""      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+"""      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 md:grid-cols-4 xl:grid-cols-8">
         <StatCard
           label="今日消耗积分"
           value={fmtInt(Math.round(u?.todayCredits ?? 0))}
@@ -208,12 +211,12 @@ apply('web/src/pages/UsagePage.tsx',
 apply('web/src/pages/UsagePage.tsx',
 """        <StatCard className="col-span-2 md:col-span-1" label="平均耗时" value={fmtMs(u?.avgMs ?? 0)} icon={Clock} loading={!u} sub="首包到结束" />""",
 """        <StatCard label="平均耗时" value={fmtMs(u?.avgMs ?? 0)} icon={Clock} loading={!u} sub="首包到结束" />""",
-      label='均耗时卡')
+      label='均耗时卡', optional=True)
 
 # ── 3. 日志：一次取 2000 + 分批渲染 ──
 apply('web/src/lib/queries.ts',
-"""      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=500`)).logs)""",
-"""      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=2000`)).logs)""",
+"""      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=500`, { signal })).logs)""",
+"""      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=2000`, { signal })).logs)""",
       label='日志取数')
 
 apply('web/src/pages/LogsPage.tsx',

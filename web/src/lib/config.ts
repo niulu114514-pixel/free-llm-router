@@ -6,7 +6,7 @@ import type { Realm } from './types'
 
 const REALMS: Realm[] = ['cn', 'global']
 
-export type Strategy = 'expiry' | 'roundrobin' | 'random'
+export type Strategy = 'expiry' | 'roundrobin' | 'random' | 'pace' | 'ceiling'
 
 export interface CustomAggregateGroup {
   key: string
@@ -16,6 +16,10 @@ export interface CustomAggregateGroup {
 
 export interface RoutingConfig {
   strategy: Strategy
+  /** `ceiling` 策略的单号消耗占比上限百分比（1–99，默认 80）。 */
+  ceilingPct?: number
+  /** `pace` 策略无明确过期时刻时的默认兜底估算窗口（小时，1–720，默认 24）。 */
+  paceWindowHours?: number
   maxRetries: number
   softCooldownSeconds: number
   autoTaskCron: boolean
@@ -124,6 +128,188 @@ export function useSaveUnifiedModels() {
   })
 }
 
+export interface HistoryTrimConfig {
+  enabled: boolean
+  maxToolLength: number
+  compressToolResults: boolean
+  truncationMode: 'head' | 'head-tail'
+  preserveSystemPrompt: boolean
+  preserveToolErrors: boolean
+  foldContentBlocks: boolean
+}
+
+export interface ParamOverrideRule {
+  name?: string
+  enabled?: boolean
+  provider?: string
+  model?: string
+  set?: Record<string, unknown>
+  delete?: string[]
+}
+
+export interface SystemPromptRule {
+  name?: string
+  enabled?: boolean
+  provider?: string
+  model?: string
+  mode: 'prepend' | 'append' | 'replace'
+  prompt: string
+}
+
+export interface GatewayMiddlewareConfig {
+  enabled: boolean
+  historyTrim: HistoryTrimConfig
+  paramOverride: { enabled: boolean; rules: ParamOverrideRule[] }
+  systemPrompt: { enabled: boolean; rules: SystemPromptRule[] }
+  thinkTags: {
+    enabled: boolean
+    mode: 'extract' | 'merge'
+    providers?: string[]
+    models?: string[]
+  }
+  swapDetect: {
+    enabled: boolean
+    extraWhitelist: string[]
+  }
+}
+
+export interface SwapAlertEntry {
+  id: string
+  at: number
+  provider: string
+  uid: string
+  requestedModel: string
+  servedModel: string
+}
+
+export interface SwapPairStat {
+  provider: string
+  requestedModel: string
+  servedModel: string
+  count: number
+  lastSeenAt: number
+  lastUid: string
+}
+
+export interface SwapStatsSnapshot {
+  totalChecked: number
+  totalSwapped: number
+  pairs: SwapPairStat[]
+  recentAlerts: SwapAlertEntry[]
+  updatedAt: number
+}
+
+export interface GatewayMiddlewareResponse {
+  ok?: boolean
+  config: GatewayMiddlewareConfig
+  swapStats: SwapStatsSnapshot
+  builtinWhitelist: string[]
+}
+
+const DEFAULT_MIDDLEWARE_CONFIG: GatewayMiddlewareConfig = {
+  enabled: false,
+  historyTrim: {
+    enabled: false,
+    maxToolLength: 2000,
+    compressToolResults: true,
+    truncationMode: 'head',
+    preserveSystemPrompt: false,
+    preserveToolErrors: false,
+    foldContentBlocks: false,
+  },
+  paramOverride: { enabled: false, rules: [] },
+  systemPrompt: { enabled: false, rules: [] },
+  thinkTags: { enabled: false, mode: 'extract', providers: [], models: [] },
+  swapDetect: { enabled: false, extraWhitelist: [] },
+}
+
+const EMPTY_SWAP_STATS: SwapStatsSnapshot = {
+  totalChecked: 0,
+  totalSwapped: 0,
+  pairs: [],
+  recentAlerts: [],
+  updatedAt: 0,
+}
+
+function unwrapGatewayMiddleware(raw: Partial<GatewayMiddlewareResponse>): GatewayMiddlewareResponse {
+  const c = raw.config ?? DEFAULT_MIDDLEWARE_CONFIG
+  return {
+    ok: raw.ok ?? true,
+    config: {
+      enabled: Boolean(c.enabled),
+      historyTrim: {
+        ...DEFAULT_MIDDLEWARE_CONFIG.historyTrim,
+        ...(c.historyTrim ?? {}),
+      },
+      paramOverride: {
+        enabled: Boolean(c.paramOverride?.enabled),
+        rules: Array.isArray(c.paramOverride?.rules) ? c.paramOverride.rules : [],
+      },
+      systemPrompt: {
+        enabled: Boolean(c.systemPrompt?.enabled),
+        rules: Array.isArray(c.systemPrompt?.rules) ? c.systemPrompt.rules : [],
+      },
+      thinkTags: {
+        enabled: Boolean(c.thinkTags?.enabled),
+        mode: c.thinkTags?.mode === 'merge' ? 'merge' : 'extract',
+        providers: Array.isArray(c.thinkTags?.providers) ? c.thinkTags.providers : [],
+        models: Array.isArray(c.thinkTags?.models) ? c.thinkTags.models : [],
+      },
+      swapDetect: {
+        enabled: Boolean(c.swapDetect?.enabled),
+        extraWhitelist: Array.isArray(c.swapDetect?.extraWhitelist) ? c.swapDetect.extraWhitelist : [],
+      },
+    },
+    swapStats: raw.swapStats ?? EMPTY_SWAP_STATS,
+    builtinWhitelist: Array.isArray(raw.builtinWhitelist) ? raw.builtinWhitelist : [],
+  }
+}
+
+export function useGatewayMiddlewareConfig() {
+  return useQuery({
+    queryKey: ['gateway-middleware'],
+    queryFn: () =>
+      api<Partial<GatewayMiddlewareResponse>>('/admin/config/gateway-middleware').then(unwrapGatewayMiddleware),
+    staleTime: 30_000,
+  })
+}
+
+export function useSaveGatewayMiddleware() {
+  const qc = useQueryClient()
+  return useMutation<GatewayMiddlewareResponse, Error, GatewayMiddlewareConfig>({
+    mutationFn: (config) =>
+      api<Partial<GatewayMiddlewareResponse>>('/admin/config/gateway-middleware', {
+        method: 'PUT',
+        json: config,
+      }).then(unwrapGatewayMiddleware),
+    onSuccess: (res) => {
+      qc.setQueryData(['gateway-middleware'], res)
+      toast.success('网关中间件配置已保存', {
+        description: res.config.enabled ? '规则流水线与实时监测已双分片生效。' : '网关中间件总开关当前处于关闭状态。',
+      })
+    },
+    onError: (e) => toast.error('保存网关中间件配置失败', { description: e.message }),
+  })
+}
+
+export function useClearSwapStats() {
+  const qc = useQueryClient()
+  return useMutation<{ ok: boolean; swapStats: SwapStatsSnapshot }, Error, void>({
+    mutationFn: () =>
+      api<{ ok: boolean; swapStats: SwapStatsSnapshot }>('/admin/config/gateway-middleware/swap-stats/clear', {
+        method: 'POST',
+        json: {},
+      }),
+    onSuccess: (res) => {
+      qc.setQueryData<GatewayMiddlewareResponse | undefined>(['gateway-middleware'], (prev) =>
+        prev ? { ...prev, swapStats: res.swapStats } : prev,
+      )
+      toast.success('已清空偷换模型监测统计')
+    },
+    onError: (e) => toast.error('清空监测统计失败', { description: e.message }),
+  })
+}
+
 export function useRoutingConfig() {
   return useQuery({
     queryKey: ['routing'],
@@ -160,7 +346,7 @@ export function useAggregateOverview(enabled = true) {
 /**
  * 防封（风控规避）配置。**全部即时生效**，改完不用重启。
  *
- * ⚠️ `0` 在五个数值字段上的语义**各不相同**（不限制 / 关闭 / 关闭 / 不限速 / 不抖动），
+ * 注意：`0` 在五个数值字段上的语义**各不相同**（不限制 / 关闭 / 关闭 / 不限速 / 不抖动），
  * 所以 UI 既不能把 0 当「没填」显示成空，也不能用 `|| 默认值` 兜底 ——
  * 那是本项目反复吃过亏的 `parseInt(x) || 默认值` 同型缺陷。
  */
@@ -319,10 +505,10 @@ export interface ProbeResponse {
 /**
  * 探测账号当前是否真的可用。
  *
- * ⚠️ **会真实打一次上游**（`max_tokens: 32`，消耗极少配额），
+ * 注意：**会真实打一次上游**（`max_tokens: 32`，消耗极少配额），
  * 故只在用户主动点击时调用，绝不定时轮询。
  *
- * ⚠️ 这个功能此前**只存在于压缩产物里**、源码没有（P1：产物领先于源码）。
+ * 注意：这个功能此前**只存在于压缩产物里**、源码没有（P1：产物领先于源码）。
  * 一旦有人重建面板它就会消失，所以这里把它补回源码。
  */
 export function useProbeAccount() {
@@ -451,7 +637,7 @@ export function useSetProviderDisabled() {
  *
  * ## 语义：`null` = 删除该覆盖，回到「沿用全局」
  *
- * ⚠️ 不能用「填一个看起来像默认值的数字」来代替删除 ——
+ * 注意：不能用「填一个看起来像默认值的数字」来代替删除 ——
  * 全局默认将来一改，它就静默偏离了。
  */
 export type SafetyOverride = Partial<{
@@ -496,7 +682,7 @@ export function useSaveAccountSafety() {
     Error,
     { uid: string; realm: string; patch: Record<string, unknown> }
   >({
-    // ⚠️ `patch` 里只放**用户真正改过的**字段（或 `null` 表示恢复默认）。
+    // 注意：`patch` 里只放**用户真正改过的**字段（或 `null` 表示恢复默认）。
     // 整体提交会把未改动的字段也固化成当前值，从此全局默认变化影响不到它。
     mutationFn: (v) =>
       api<AccountSafetyResponse>('/admin/accounts/safety', {

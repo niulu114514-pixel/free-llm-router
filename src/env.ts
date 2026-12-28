@@ -110,6 +110,21 @@ export interface Env {
   THREE_D_STS_SECRET_ID?: string
   THREE_D_STS_SECRET_KEY?: string
   THREE_D_STS_TOKEN?: string
+
+  /** 国内版 Buddy 设备令牌（`X-Device-Token`）静态兜底与供给配置（见 `upstream/device-token.ts`）。 */
+  DEVICE_TOKEN?: string
+  DEVICE_TOKEN_FILE?: string
+  DEVICE_TOKEN_INTL?: string
+  DEVICE_TOKEN_SDK_DIR?: string
+  DEVICE_TOKEN_NODE?: string
+  DEVICE_TOKEN_AUTO?: string
+
+  /** 自带更新（Self-Update）运行时控制与可选签名验签（见 `gateway/self-update.ts`）。 */
+  SELF_UPDATE_ENABLED?: string
+  SELF_UPDATE_MODE?: string
+  SELF_UPDATE_REPO?: string
+  SELF_UPDATE_MIRROR?: string
+  SELF_UPDATE_PUBKEY?: string
 }
 
 /** CN 域默认上游（主对话、计费、Web 与登录统一走官方 WorkBuddy 桌面端主入口 `www.workbuddy.cn`）。 */

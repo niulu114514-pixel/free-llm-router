@@ -6,14 +6,14 @@ import { Sidebar } from '@/components/layout/Sidebar'
 import { Topbar } from '@/components/layout/Topbar'
 import { Sheet } from '@/components/ui/dialog'
 import { auth } from '@/lib/api'
-import { useView, type View } from '@/lib/router'
+import { useView, type ViewTarget } from '@/lib/router'
 import { useTheme } from '@/lib/theme'
-import { ApiKeysPage } from '@/pages/ApiKeysPage'
 import { LoginPage } from '@/pages/LoginPage'
-import { LogsPage } from '@/pages/LogsPage'
 import { ProvidersPage } from '@/pages/providers/ProvidersPage'
 // 按需分包加载组件与页面（确保 models 模块不打入主包）
 const CommandPalette = lazy(() => import('@/components/CommandPalette').then((m) => ({ default: m.CommandPalette })))
+const ApiKeysPage = lazy(() => import('@/pages/ApiKeysPage').then((m) => ({ default: m.ApiKeysPage })))
+const LogsPage = lazy(() => import('@/pages/LogsPage').then((m) => ({ default: m.LogsPage })))
 const UsagePage = lazy(() => import('@/pages/UsagePage').then((m) => ({ default: m.UsagePage })))
 const TasksPage = lazy(() => import('@/pages/TasksPage').then((m) => ({ default: m.TasksPage })))
 const ModelsPage = lazy(() => import('@/pages/ModelsPage').then((m) => ({ default: m.ModelsPage })))
@@ -45,7 +45,15 @@ export function App() {
   return (
     <>
       {authed ? <Shell onLogout={logout} /> : <LoginPage onLogin={() => setAuthed(true)} />}
-      <Toaster theme={resolved} position="bottom-right" richColors closeButton />
+      <Toaster
+        theme={resolved}
+        position="top-center"
+        richColors
+        closeButton
+        toastOptions={{
+          className: 'rounded-2xl shadow-lg',
+        }}
+      />
     </>
   )
 }
@@ -67,14 +75,14 @@ function Shell({ onLogout }: { onLogout: () => void }) {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
-  const go = (v: View) => {
-    setView(v)
+  const go = (target: ViewTarget) => {
+    setView(target)
     setNavOpen(false)
     window.scrollTo({ top: 0 })
   }
 
   return (
-    <div className="min-h-dvh w-full lg:pl-60">
+    <div className="min-h-dvh w-full min-w-0 lg:pl-60">
       <aside className="bg-sidebar fixed inset-y-0 left-0 z-40 hidden w-60 border-r border-black/[0.06] lg:block dark:border-white/[0.07]">
         <Sidebar view={view} onNavigate={go} onLogout={onLogout} />
       </aside>
@@ -83,15 +91,18 @@ function Shell({ onLogout }: { onLogout: () => void }) {
       </Sheet>
 
       <Suspense fallback={null}>
-        <CommandPalette open={paletteOpen} onOpenChange={setPaletteOpen} currentView={view} onNavigate={go} />
+        {paletteOpen && <CommandPalette onOpenChange={setPaletteOpen} currentView={view} onNavigate={go} />}
       </Suspense>
 
       <Topbar item={item} onOpenNav={() => setNavOpen(true)} onOpenCommandPalette={() => setPaletteOpen(true)} />
-      <main key={view} className="view-transition mx-auto min-w-0 max-w-[1400px] px-4 py-6 lg:px-8 lg:py-8">
+      <main
+        key={view}
+        className="view-transition mx-auto w-full min-w-0 max-w-[1400px] px-3.5 pt-4 pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:px-5 sm:pt-6 sm:pb-6 lg:px-8 lg:py-8"
+      >
         {view === 'providers' && <ProvidersPage />}
-        {view === 'apikeys' && <ApiKeysPage />}
-        {view === 'logs' && <LogsPage />}
         <Suspense fallback={null}>
+          {view === 'apikeys' && <ApiKeysPage />}
+          {view === 'logs' && <LogsPage />}
           {view === 'playground' && <PlaygroundPage />}
           {view === 'usage' && <UsagePage />}
           {view === 'tasks' && <TasksPage />}

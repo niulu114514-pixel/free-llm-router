@@ -1,6 +1,7 @@
 import {
   Activity,
   CalendarClock,
+  Check,
   Coins,
   Copy,
   Eye,
@@ -22,10 +23,14 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { toast } from 'sonner'
+import { useCopyFeedback } from '@/lib/useCopyFeedback'
 import { PageHeader } from '@/components/layout/PageHeader'
 import { AggregateOrderCard } from '@/components/AggregateOrderCard'
+import { GatewayMiddlewareCard } from '@/components/GatewayMiddlewareCard'
+import { SystemUpdateCard } from '@/components/SystemUpdateCard'
+import { useHashParam } from '@/lib/router'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -63,8 +68,10 @@ async function copyText(text: string, ok = '已复制') {
   try {
     await navigator.clipboard.writeText(text)
     toast.success(ok)
+    return true
   } catch {
     toast.error('复制失败，请手动选择复制')
+    return false
   }
 }
 
@@ -90,81 +97,103 @@ interface SearchableCardItem {
   id: string
   group: GroupId
   keywords: string
-  render: () => ReactNode
+  content: ReactNode
 }
 
 export function ConfigPage() {
-  const [activeGroup, setActiveGroup] = useState<GroupId>('connect')
+  const group = useHashParam('group')
+  const activeGroup = GROUPS.find((item) => item.id === group)?.id ?? 'connect'
+  const setActiveGroup = (id: GroupId) => {
+    window.location.hash = '/config?group=' + id
+  }
   const [search, setSearch] = useState('')
 
+  useEffect(() => {
+    setSearch('')
+  }, [group])
+
+  const kw = search.trim().toLowerCase()
+  const isSearching = kw.length > 0
+  // 跨组搜索同时展示多张表单，保留一个返回分组的主操作。
+  const actionVariant = isSearching ? 'outline' : 'default'
   const items: SearchableCardItem[] = useMemo(
     () => [
       {
         id: 'connect-guide',
         group: 'connect',
         keywords: '快速接入 接入指南 base url 主密钥 api_key curl claude code messages anthropic openai python env 环境变量 dsh reasoningEfforts x-flr-account mcp 媒体 语音',
-        render: () => <ConnectCard />,
+        content: <ConnectCard actionVariant={actionVariant} />,
       },
       {
         id: 'balance-summary',
         group: 'connect',
         keywords: '额度查询 余额汇总 balance-summary /v1/balance-summary 积分 临期积分 状态栏 小组件 只读 子密钥',
-        render: () => <BalanceSummaryCard />,
+        content: <BalanceSummaryCard />,
       },
       {
         id: 'routing-strategy',
         group: 'routing',
-        keywords: '路由与调度 选号策略 临期优先 轮询 随机 expiry roundrobin random 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
-        render: () => <RoutingCard />,
+        keywords:
+          '路由与调度 选号策略 临期优先 轮询 随机 速率平滑 上限保留 expiry roundrobin random pace ceiling ceilingPct paceWindowHours 配额 水位 失败换号 maxRetries 限流冷却 softCooldownSeconds 流式截断自动续写 悬停救援 autoContinuation',
+        content: <RoutingCard actionVariant={actionVariant} />,
       },
       {
         id: 'aggregate-order',
         group: 'routing',
         keywords: '聚合排序 aggregate 免费优先 1214 1017 候选顺序 优先级 自定义排序 消耗 1亿 token 积分预估',
-        render: () => <AggregateOrderCard />,
+        content: <AggregateOrderCard />,
       },
       {
         id: 'unified-models',
         group: 'routing',
         keywords: '统一模型映射 出口感知别名 unified-models alias 别名 映射 claude sonnet opus deepseek glm buddy workbuddy codearts modelscope 国内版 国际版',
-        render: () => <UnifiedModelsCard />,
+        content: <UnifiedModelsCard />,
+      },
+      {
+        id: 'gateway-middleware',
+        group: 'routing',
+        keywords: '网关中间件 规则化中间件流水线 hook pipeline history-trim 上下文瘦身 param-override 参数覆写 system-prompt 系统提示词 think-tags 思考标签 reasoning_content swap-detect 暗中偷换模型 监测 白名单 hy4.1-flash',
+        content: <GatewayMiddlewareCard />,
       },
       {
         id: 'automation-schedule',
         group: 'automation',
         keywords: '定时自动化 自动签到 每日任务 autoTaskCron 国内福利随机错峰排程 错峰 窗口 cnTaskJitter 08:00 10:00 猫猫旅行 签到 自动续期登录凭据 autoRefreshCredential',
-        render: () => <AutomationScheduleCard />,
+        content: <AutomationScheduleCard actionVariant={actionVariant} />,
       },
       {
         id: 'safety-antiban',
         group: 'automation',
         keywords: '防封 风控规避 会话链 sessionTrace b3 x-conversation 模型级冷却 modelCooldownEnabled 单请求消息数上限 上下文裁剪 maxContextMessages 消耗熔断 burnRate qps 限速 随机抖动 rateJitterMs',
-        render: () => <SafetyCard />,
+        content: <SafetyCard />,
       },
       {
         id: 'cors-security',
         group: 'security',
         keywords: '数据面跨域 cors 跨域 白名单 origins 允许来源 浏览器 CORS_ORIGINS',
-        render: () => <CorsCard />,
+        content: <CorsCard actionVariant={actionVariant} />,
       },
       {
         id: 'permanent-locks',
         group: 'security',
         keywords: '永久积分锁 锁 积分保留线 0倍率 免费模型 豁免 permanent-locks 保护',
-        render: () => <LocksCard />,
+        content: <LocksCard />,
+      },
+      {
+        id: 'system-update',
+        group: 'status',
+        keywords: '系统更新 自动更新 手动更新 升级 回滚 版本 release 检查更新 自更新',
+        content: <SystemUpdateCard actionVariant={actionVariant} />,
       },
       {
         id: 'runtime-status',
         group: 'status',
         keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY',
-        render: () => <StatusCard />,
+        content: <StatusCard />,
       },
     ],
-    [],
+    [actionVariant],
   )
-
-  const kw = search.trim().toLowerCase()
-  const isSearching = kw.length > 0
 
   const matchedByGroup = useMemo(() => {
     if (!isSearching) {
@@ -192,7 +221,7 @@ export function ConfigPage() {
         title="配置"
         description="客户端接入方式、统一模型路由、防封自动化与安全维护。"
         actions={
-          <div className="relative w-full sm:w-72">
+          <div className="relative w-full min-w-0 sm:w-72">
             <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2" strokeWidth={1.75} />
             <Input
               type="search"
@@ -285,10 +314,10 @@ export function ConfigPage() {
           {isSearching && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/[0.06] bg-white/70 px-4 py-2.5 text-xs dark:border-white/[0.07] dark:bg-[#121215]/70">
               <span className="text-muted-foreground">
-                跨全部分组搜索「<span className="text-foreground font-medium">{search.trim()}</span>」，共命中{' '}
+                跨全部分组搜索「<span className="text-foreground font-medium break-words [overflow-wrap:anywhere]">{search.trim()}</span>」，共命中{' '}
                 <span className="text-foreground tabular font-semibold">{fmtInt(totalMatches)}</span> 项配置卡
               </span>
-              <Button variant="ghost" size="sm" className="h-7 px-2.5 text-xs" onClick={() => setSearch('')}>
+              <Button size="sm" className="h-7 px-2.5 text-xs" onClick={() => setSearch('')}>
                 返回分组视图
               </Button>
             </div>
@@ -316,7 +345,7 @@ export function ConfigPage() {
                 )}
                 {cards.map((c) => (
                   <div key={c.id} className="min-w-0">
-                    {c.render()}
+                    {c.content}
                   </div>
                 ))}
               </section>
@@ -342,20 +371,22 @@ function Head({ icon, title, desc, action }: { icon: ReactNode; title: string; d
       <div className="flex w-full min-w-0 flex-1 items-start gap-3 sm:w-auto">
         <SectionIcon>{icon}</SectionIcon>
         <div className="min-w-0 flex-1">
-          <CardTitle>{title}</CardTitle>
-          {desc && <CardDescription className="mt-1 leading-relaxed break-words">{desc}</CardDescription>}
+          <CardTitle className="break-words [overflow-wrap:anywhere]">{title}</CardTitle>
+          {desc && <CardDescription className="mt-1 leading-relaxed break-words [overflow-wrap:anywhere]">{desc}</CardDescription>}
         </div>
       </div>
-      {action && <div className="flex shrink-0 flex-wrap items-center gap-2">{action}</div>}
+      {action && <div className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-2 sm:justify-start">{action}</div>}
     </CardHeader>
   )
 }
 
 // ── 1. 快速接入：接入指南 ──
 
+type ActionProps = { actionVariant: 'default' | 'outline' }
+
 type Snippet = 'curl' | 'claude' | 'python' | 'env' | 'dsh'
 
-function ConnectCard() {
+function ConnectCard({ actionVariant }: ActionProps) {
   const [show, setShow] = useState(false)
   const [snippet, setSnippet] = useState<Snippet>('curl')
   const key = auth.get()
@@ -397,27 +428,27 @@ ANTHROPIC_API_KEY=${k}`
   }, [snippet, show, key, base, origin, catalog.data])
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<Terminal strokeWidth={1.75} />}
         title="接入指南"
         desc="兼容 OpenAI 与 Anthropic 双协议：/v1/models、/v1/chat/completions、/v1/responses、/v1/messages（含 count_tokens），并支持 /v1/images/*、/v1/videos/*、/v1/audio/*、/v1/3d/*、/v1/tools/* 与 /mcp。"
       />
-      <div className="space-y-3 px-5 pb-5">
+      <div className="min-w-0 space-y-3 px-4 pb-5 sm:px-5">
         <Field label="Base URL" value={base} onCopy={() => copyText(base, '已复制 Base URL')} />
         <Field
           label="主密钥"
           value={show ? key : masked}
-          mono
+          keyVisible={show}
           onCopy={() => copyText(key, '已复制主密钥')}
           extra={
-            <Button variant="ghost" size="icon-sm" onClick={() => setShow((v) => !v)} aria-label={show ? '隐藏' : '显示'}>
+            <Button variant="ghost" size="icon-sm" onClick={() => setShow((v) => !v)} aria-label={show ? '隐藏主密钥' : '显示主密钥'} title={show ? '隐藏主密钥' : '显示主密钥'}>
               {show ? <EyeOff strokeWidth={1.75} /> : <Eye strokeWidth={1.75} />}
             </Button>
           }
           hint="主密钥能登录控制台，给客户端用更推荐在「API Key」页签发子密钥。"
         />
-        <div className="pt-1">
+        <div className="min-w-0 pt-1">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
             <Segmented<Snippet>
               value={snippet}
@@ -431,14 +462,14 @@ ANTHROPIC_API_KEY=${k}`
                 { value: 'dsh', label: 'DSH' },
               ]}
             />
-            <Button variant="ghost" size="sm" onClick={() => copyText(code.replaceAll('YOUR_API_KEY', key), '已复制（含真实密钥）')}>
+            <Button variant={actionVariant} size="sm" onClick={() => copyText(code.replaceAll('YOUR_API_KEY', key), '已复制（含真实密钥）')}>
               <Copy strokeWidth={1.75} /> 复制
             </Button>
           </div>
-          <pre className={cn('bg-muted/70 overflow-x-auto rounded-lg px-4 py-3 font-mono text-[12px] leading-relaxed', snippet === 'dsh' && 'max-h-96 overflow-y-auto')}>{code}</pre>
+          <pre className={cn('bg-muted/70 max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg px-3.5 py-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all sm:px-4 sm:whitespace-pre sm:break-normal', snippet === 'dsh' && 'max-h-96 overflow-y-auto')}>{code}</pre>
           {snippet === 'dsh' && (
-            <p className="text-muted-foreground mt-2 text-[12.5px] leading-relaxed">
-              DSH 只给配置里声明了 <code className="font-mono">reasoningEfforts</code> 的模型开「推理努力」，否则在本地直接报「不支持推理努力」。
+            <p className="text-muted-foreground mt-2 text-[12.5px] leading-relaxed break-words">
+              DSH 只给配置里声明了 <code className="font-mono break-all">reasoningEfforts</code> 的模型开「推理努力」，否则在本地直接报「不支持推理努力」。
               这份片段按「模型」页的真实目录生成（档位取上游下发的值），改完重启 DSH；模型 id 必须与这里一致。
               {catalog.isFetching && !catalog.data && ' 正在读取模型目录，稍等再复制…'}
               {catalog.data?.fallback && ' 当前没拉到真实模型，展示的是内置清单（没有档位与上下文信息）。'}
@@ -447,28 +478,28 @@ ANTHROPIC_API_KEY=${k}`
         </div>
         <ul className="text-muted-foreground space-y-1.5 pt-1 text-[12.5px] leading-relaxed break-words">
           <li>
-            <span className="text-foreground font-medium">模型怎么填：</span>
-            <code className="font-mono">aggregate/auto</code> 自动挑可用的模型；
-            <code className="font-mono">aggregate/&lt;模型&gt;</code> 在所有家里找同一个模型；
-            <code className="font-mono">&lt;供应商&gt;/&lt;模型&gt;</code> 只走这一家。完整列表见「模型」页。
+            <span className="text-foreground font-medium whitespace-nowrap">模型怎么填：</span>
+            <code className="font-mono break-all">aggregate/auto</code> 自动挑可用的模型；
+            <code className="font-mono break-all">aggregate/&lt;模型&gt;</code> 在所有家里找同一个模型；
+            <code className="font-mono break-all">&lt;供应商&gt;/&lt;模型&gt;</code> 只走这一家。完整列表见「模型」页。
           </li>
           <li>
-            <span className="text-foreground font-medium">双协议鉴权：</span>
+            <span className="text-foreground font-medium whitespace-nowrap">双协议鉴权：</span>
             <span>数据面同时接受 Bearer 与 x-api-key 请求头（主密钥与子密钥均支持）。</span>
           </li>
           <li>
-            <span className="text-foreground font-medium">媒体、语音与检索端点：</span>
-            <code className="font-mono">/v1/images/generations</code>、
-            <code className="font-mono">/v1/videos/generations</code>、
-            <code className="font-mono">/v1/audio/speech</code>、
-            <code className="font-mono">/v1/audio/transcriptions</code>、
-            <code className="font-mono">/v1/3d/generations</code>、
-            <code className="font-mono">/v1/tools/search</code>、
-            <code className="font-mono">/mcp</code>。
+            <span className="text-foreground font-medium whitespace-nowrap">媒体与检索端点：</span>
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/images/generations</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/videos/generations</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/audio/speech</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/audio/transcriptions</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/3d/generations</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/v1/tools/search</code>、
+            <code className="font-mono break-words [overflow-wrap:anywhere]">/mcp</code>。
           </li>
           <li>
-            <span className="text-foreground font-medium">临时指定账号：</span>
-            请求头加 <code className="font-mono">X-FLR-Account: &lt;uid&gt;</code>
+            <span className="text-foreground font-medium whitespace-nowrap">临时指定账号：</span>
+            请求头加 <code className="font-mono break-all">X-FLR-Account: &lt;uid&gt;</code>
             ，只对这一次请求生效，且不换号。
           </li>
         </ul>
@@ -486,31 +517,31 @@ function BalanceSummaryCard() {
   const curlReal = `curl -s "${endpoint}" \\\n  -H "Authorization: Bearer ${key}"`
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<Coins strokeWidth={1.75} />}
         title="额度查询接口（GET /v1/balance-summary）"
         desc="轻量只读汇总池内可用账号的缓存积分与临期额度，不主动请求上游，毫秒级响应，适合接入桌面状态栏、监控探针或用量小组件。"
       />
-      <div className="space-y-3 px-5 pb-5">
+      <div className="min-w-0 space-y-3 px-4 pb-5 sm:px-5">
         <Field label="只读额度端点" value={endpoint} onCopy={() => copyText(endpoint, '已复制额度查询地址')} />
-        <div>
-          <div className="mb-1.5 flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
             <span className="text-muted-foreground text-xs">调用示例（支持主密钥或受限子密钥）</span>
             <Button variant="ghost" size="sm" className="h-7 px-2.5 text-xs" onClick={() => copyText(curlReal, '已复制额度查询命令（含密钥）')}>
               <Copy strokeWidth={1.75} /> 复制命令
             </Button>
           </div>
-          <pre className="bg-muted/70 overflow-x-auto rounded-lg px-4 py-3 font-mono text-[12px] leading-relaxed">{curlPreview}</pre>
+          <pre className="bg-muted/70 max-w-full min-w-0 overflow-x-auto overscroll-x-contain rounded-lg px-3.5 py-3 font-mono text-[12px] leading-relaxed whitespace-pre-wrap break-all sm:px-4 sm:whitespace-pre sm:break-normal">{curlPreview}</pre>
         </div>
-        <ul className="text-muted-foreground space-y-1 pt-0.5 text-[12.5px] leading-relaxed break-words">
+        <ul className="text-muted-foreground space-y-1 pt-0.5 text-[12.5px] leading-relaxed break-words [overflow-wrap:anywhere]">
           <li>
             <span className="text-foreground font-medium">返回字段：</span>
-            汇总 <code className="font-mono">totalCredits</code>、<code className="font-mono">expiringCredits</code>、<code className="font-mono">earliestExpiry</code>、<code className="font-mono">healthyAccounts</code>、<code className="font-mono">totalAccounts</code> 及按供应商拆分的 <code className="font-mono">byProvider</code>。
+            汇总 <code className="font-mono break-all">totalCredits</code>、<code className="font-mono break-all">expiringCredits</code>、<code className="font-mono break-all">earliestExpiry</code>、<code className="font-mono break-all">healthyAccounts</code>、<code className="font-mono break-all">totalAccounts</code> 及按供应商拆分的 <code className="font-mono break-all">byProvider</code>。
           </li>
           <li>
             <span className="text-foreground font-medium">鉴权与权限隔离：</span>
-            支持 <code className="font-mono">Authorization: Bearer</code>、<code className="font-mono">x-api-key</code> 请求头（状态栏小组件亦支持同名查询参数传入密钥）；使用受限子密钥调用时，仅统计该子密钥有权访问的供应商范围，绝不回传任何凭据敏感字段。
+            支持 <code className="font-mono break-all">Authorization: Bearer</code>、<code className="font-mono break-all">x-api-key</code> 请求头（状态栏小组件亦支持同名查询参数传入密钥）；使用受限子密钥调用时，仅统计该子密钥有权访问的供应商范围，绝不回传任何凭据敏感字段。
           </li>
         </ul>
       </div>
@@ -521,29 +552,61 @@ function BalanceSummaryCard() {
 function Field({
   label,
   value,
-  mono = true,
+  keyVisible,
   onCopy,
   extra,
   hint,
 }: {
   label: string
   value: string
-  mono?: boolean
-  onCopy: () => void
+  keyVisible?: boolean
+  onCopy: () => Promise<boolean>
   extra?: ReactNode
   hint?: string
 }) {
+  const [copied, setCopied] = useCopyFeedback(false)
+  const handleCopy = async () => {
+    if (await onCopy()) setCopied(true)
+  }
   return (
-    <div>
+    <div className="min-w-0">
       <div className="text-muted-foreground mb-1 text-xs">{label}</div>
       <div className="flex min-w-0 items-center gap-1 rounded-lg border py-1 pr-1 pl-3">
-        <span className={cn('min-w-0 flex-1 truncate text-[13px]', mono && 'font-mono')}>{value}</span>
+        {keyVisible === false ? (
+          <div className="min-w-0 flex-1 py-0.5">
+            <button
+              type="button"
+              onClick={handleCopy}
+              title={`点击复制${label}`}
+              className="inline-flex max-w-full cursor-pointer items-center gap-1.5 rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-foreground transition-colors hover:bg-zinc-200/75 active:scale-[0.98] dark:bg-white/[0.05] dark:hover:bg-white/[0.09]"
+            >
+              <span className="min-w-0 truncate" title={value}>{value}</span>
+              {copied ? (
+                <Check className="size-3.5 shrink-0 text-[#30D158]" strokeWidth={1.75} />
+              ) : (
+                <Copy className="text-muted-foreground size-3.5 shrink-0" strokeWidth={1.75} />
+              )}
+            </button>
+          </div>
+        ) : (
+          <span
+            title={value}
+            className={cn(
+              'min-w-0 flex-1 py-0.5 font-mono text-[12.5px] leading-snug sm:text-[13px]',
+              keyVisible ? 'truncate' : 'break-words [overflow-wrap:anywhere]',
+            )}
+          >
+            {value}
+          </span>
+        )}
         {extra}
-        <Button variant="ghost" size="icon-sm" onClick={onCopy} aria-label={`复制${label}`}>
-          <Copy strokeWidth={1.75} />
-        </Button>
+        {keyVisible !== false && (
+          <Button variant="ghost" size="icon-sm" className="shrink-0" onClick={handleCopy} aria-label={`复制${label}`} title={`复制${label}`}>
+            {copied ? <Check className="text-[#30D158]" strokeWidth={1.75} /> : <Copy strokeWidth={1.75} />}
+          </Button>
+        )}
       </div>
-      {hint && <div className="text-muted-foreground mt-1 text-[11.5px] leading-relaxed">{hint}</div>}
+      {hint && <div className="text-muted-foreground mt-1 text-[11.5px] leading-relaxed break-words">{hint}</div>}
     </div>
   )
 }
@@ -557,7 +620,9 @@ const STRATEGIES: { value: Strategy; title: string; desc: string }[] = [
     desc: '积分最早过期的账号先用，少浪费',
   },
   { value: 'roundrobin', title: '轮询', desc: '最久没用的账号先用，负载均匀' },
-  { value: 'random', title: '随机', desc: '每次随机挑一个可用账号' },
+  { value: 'random', title: '均衡', desc: '每次按积分权重均衡挑选可用账号' },
+  { value: 'pace', title: '速率平滑', desc: '按距过期剩余小时数的额度速率均匀消化' },
+  { value: 'ceiling', title: '上限保留', desc: '单号消耗达上限占比时自动排后保留余量' },
 ]
 
 function formatFallbackMap(map?: Record<string, string[]>): string {
@@ -587,15 +652,28 @@ function parseFallbackMap(text: string): Record<string, string[]> {
   return out
 }
 
-function RoutingCard() {
+function RoutingCard({ actionVariant }: ActionProps) {
   const q = useRoutingConfig()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
   const [fallbackText, setFallbackText] = useState('')
+  const latestRef = useRef({ form, fallbackText })
+  latestRef.current = { form, fallbackText }
+  const baselineRef = useRef({ form: '', fallback: '' })
   useEffect(() => {
-    if (q.data) {
-      setForm(q.data)
-      setFallbackText(formatFallbackMap(q.data.modelFallbackMap))
+    if (!q.data) return
+    const nextForm = q.data
+    const nextFallback = formatFallbackMap(q.data.modelFallbackMap)
+    const next = { form: JSON.stringify(nextForm), fallback: nextFallback }
+    const prevBase = baselineRef.current
+    baselineRef.current = next
+    const cur = latestRef.current
+    const curForm = cur.form ? JSON.stringify(cur.form) : ''
+    const wasDirty = cur.form !== null && (curForm !== prevBase.form || cur.fallbackText !== prevBase.fallback)
+    // 首次加载、未修改或保存成功（等于服务端最新值）时同步；否则保留正在编辑的草稿
+    if (cur.form === null || !wasDirty || (curForm === next.form && cur.fallbackText === next.fallback)) {
+      setForm(nextForm)
+      setFallbackText(nextFallback)
     }
   }, [q.data])
 
@@ -607,6 +685,8 @@ function RoutingCard() {
     !!form &&
     !!q.data &&
     (form.strategy !== q.data.strategy ||
+      (form.ceilingPct ?? 80) !== (q.data.ceilingPct ?? 80) ||
+      (form.paceWindowHours ?? 24) !== (q.data.paceWindowHours ?? 24) ||
       form.maxRetries !== q.data.maxRetries ||
       form.softCooldownSeconds !== q.data.softCooldownSeconds ||
       Boolean(form.autoContinuation) !== Boolean(q.data.autoContinuation) ||
@@ -616,9 +696,17 @@ function RoutingCard() {
   const set = <K extends keyof RoutingConfig>(k: K, v: RoutingConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
   const retriesOk = !!form && Number.isInteger(form.maxRetries) && form.maxRetries >= 0 && form.maxRetries <= 10
   const softOk = !!form && Number.isInteger(form.softCooldownSeconds) && form.softCooldownSeconds >= 10 && form.softCooldownSeconds <= 3600
+  const ceilingVal = form?.ceilingPct ?? 80
+  const ceilingOk = Number.isInteger(ceilingVal) && ceilingVal >= 1 && ceilingVal <= 99
+  const paceVal = form?.paceWindowHours ?? 24
+  const paceOk = Number.isInteger(paceVal) && paceVal >= 1 && paceVal <= 720
+  const activeStrategyParamsOk =
+    !!form &&
+    (form.strategy !== 'ceiling' || ceilingOk) &&
+    (form.strategy !== 'pace' || paceOk)
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<Route strokeWidth={1.75} />}
         title="路由与选号策略"
@@ -641,11 +729,14 @@ function RoutingCard() {
                 </Button>
               )}
               <Button
+                variant={actionVariant}
                 size="sm"
-                disabled={!dirty || !retriesOk || !softOk || save.isPending}
+                disabled={!dirty || !retriesOk || !softOk || !activeStrategyParamsOk || save.isPending}
                 onClick={() =>
                   save.mutate({
                     strategy: form.strategy,
+                    ceilingPct: ceilingOk ? ceilingVal : (q.data?.ceilingPct ?? 80),
+                    paceWindowHours: paceOk ? paceVal : (q.data?.paceWindowHours ?? 24),
                     maxRetries: form.maxRetries,
                     softCooldownSeconds: form.softCooldownSeconds,
                     autoContinuation: form.autoContinuation === true,
@@ -669,7 +760,7 @@ function RoutingCard() {
         <div className="space-y-5 px-5 pb-5">
           <div>
             <div className="mb-2 text-[13px] font-medium">选号策略</div>
-            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label="选号策略">
+            <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3" role="radiogroup" aria-label="选号策略">
               {STRATEGIES.map((s) => (
                 <button
                   key={s.value}
@@ -678,7 +769,7 @@ function RoutingCard() {
                   aria-checked={form.strategy === s.value}
                   onClick={() => set('strategy', s.value)}
                   className={cn(
-                    'cursor-pointer rounded-xl border px-3.5 py-3 text-left transition-all active:scale-[0.99]',
+                    'cursor-pointer rounded-xl border px-3.5 py-3 text-left transition-all active:scale-[0.98]',
                     form.strategy === s.value ? 'border-primary bg-primary/[0.05] ring-primary/20 ring-2' : 'hover:bg-muted/60',
                   )}
                 >
@@ -687,7 +778,33 @@ function RoutingCard() {
                 </button>
               ))}
             </div>
-            <div className="text-muted-foreground mt-1.5 text-[11.5px]">面板里「指定账号」与永久积分锁优先于策略生效。</div>
+            <div className="text-muted-foreground mt-1.5 text-[11.5px]">面板里「指定账号」与永久积分锁优先于策略生效；带 <code className="font-mono">expiring/</code> 前缀的请求仍固定按临期优先排序。</div>
+            {form.strategy === 'ceiling' && (
+              <div className="mt-3 rounded-xl border bg-black/[0.015] p-3.5 dark:bg-white/[0.02]">
+                <NumField
+                  label="单号消耗上限占比（%）"
+                  hint="单号已消耗比例达到该阈值时自动降级排后保留余量，全池均触顶时按剩余余量最多兜底（1–99，默认 80）"
+                  value={ceilingVal}
+                  min={1}
+                  max={99}
+                  ok={ceilingOk}
+                  onChange={(v) => set('ceilingPct', v)}
+                />
+              </div>
+            )}
+            {form.strategy === 'pace' && (
+              <div className="mt-3 rounded-xl border bg-black/[0.015] p-3.5 dark:bg-white/[0.02]">
+                <NumField
+                  label="速率兜底估算窗口（小时）"
+                  hint="账号无明确过期时刻时用于估算待消化速率的默认窗口时长（1–720，默认 24）"
+                  value={paceVal}
+                  min={1}
+                  max={720}
+                  ok={paceOk}
+                  onChange={(v) => set('paceWindowHours', v)}
+                />
+              </div>
+            )}
           </div>
 
           <div className="grid gap-4 sm:grid-cols-2">
@@ -797,9 +914,18 @@ function UnifiedModelsCard() {
   const q = useUnifiedModelsConfig()
   const save = useSaveUnifiedModels()
   const [draft, setDraft] = useState<UnifiedModelsConfig | null>(null)
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const baselineRef = useRef('')
 
   useEffect(() => {
-    if (q.data) setDraft(q.data)
+    if (!q.data) return
+    const nextJson = JSON.stringify(q.data)
+    const prevBase = baselineRef.current
+    baselineRef.current = nextJson
+    const cur = draftRef.current
+    const curJson = cur ? JSON.stringify(cur) : null
+    if (cur === null || curJson === prevBase || curJson === nextJson) setDraft(q.data)
   }, [q.data])
 
   const normalizedDraft = useMemo(() => (draft ? normalizeDraftConfig(draft) : null), [draft])
@@ -852,7 +978,7 @@ function UnifiedModelsCard() {
   }
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<GitBranch strokeWidth={1.75} />}
         title="统一模型映射（出口感知别名）"
@@ -867,6 +993,7 @@ function UnifiedModelsCard() {
               )}
               <Button
                 size="sm"
+                variant="outline"
                 disabled={!dirty || !!validationError || save.isPending}
                 onClick={() => normalizedDraft && save.mutate(normalizedDraft)}
               >
@@ -897,16 +1024,16 @@ function UnifiedModelsCard() {
           )}
         </div>
       ) : (
-        <div className="space-y-4 px-5 pb-5">
-          <div className="flex items-center justify-between gap-3 rounded-xl border px-4 py-3">
+        <div className="min-w-0 space-y-4 px-4 pb-5 sm:px-5">
+          <div className="flex items-start justify-between gap-3 rounded-xl border px-3.5 py-3 sm:items-center sm:px-4">
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 text-[13px] font-medium">
+              <div className="flex flex-wrap items-center gap-2 text-[13px] font-medium">
                 <span>启用统一模型映射</span>
                 <Badge tone={draft.enabled ? 'success' : 'neutral'} dot>
                   {draft.enabled ? `已启用 · ${fmtInt(draft.rules.length)} 条规则` : '未启用'}
                 </Badge>
               </div>
-              <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed">
+              <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words">
                 开启后，客户端请求 <code className="font-mono">model</code> 填统一别名即可跨国内/国际可用出口无缝路由。
               </div>
             </div>
@@ -914,6 +1041,7 @@ function UnifiedModelsCard() {
               label="启用统一模型映射"
               checked={draft.enabled}
               onCheckedChange={(enabled) => setDraft((prev) => (prev ? { ...prev, enabled } : prev))}
+              className="mt-0.5 sm:mt-0"
             />
           </div>
 
@@ -998,7 +1126,7 @@ function UnifiedModelsCard() {
                 </div>
               ))}
 
-              <div className="flex items-center justify-between pt-1">
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
                 <Button variant="outline" size="sm" onClick={addRule}>
                   <Plus strokeWidth={1.75} /> 添加映射规则
                 </Button>
@@ -1014,12 +1142,21 @@ function UnifiedModelsCard() {
 
 // ── 3. 自动化与防封：定时福利错峰排程与续期 ──
 
-function AutomationScheduleCard() {
+function AutomationScheduleCard({ actionVariant }: ActionProps) {
   const q = useRoutingConfig()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
+  const formRef = useRef(form)
+  formRef.current = form
+  const baselineRef = useRef('')
   useEffect(() => {
-    if (q.data) setForm(q.data)
+    if (!q.data) return
+    const nextJson = JSON.stringify(q.data)
+    const prevBase = baselineRef.current
+    baselineRef.current = nextJson
+    const cur = formRef.current
+    const curJson = cur ? JSON.stringify(cur) : null
+    if (cur === null || curJson === prevBase || curJson === nextJson) setForm(q.data)
   }, [q.data])
 
   const dirty =
@@ -1032,7 +1169,7 @@ function AutomationScheduleCard() {
   const set = <K extends keyof RoutingConfig>(k: K, v: RoutingConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<CalendarClock strokeWidth={1.75} />}
         title="自动化任务与错峰排程"
@@ -1046,6 +1183,7 @@ function AutomationScheduleCard() {
                 </Button>
               )}
               <Button
+                variant={actionVariant}
                 size="sm"
                 disabled={!dirty || save.isPending}
                 onClick={() =>
@@ -1116,6 +1254,7 @@ function NumField({
   onChange: (v: number) => void
 }) {
   const id = `num-${label}`
+  const hintId = `${id}-hint`
   const decimal = step === 'any' || !Number.isInteger(step)
   return (
     <div className="min-w-0">
@@ -1132,22 +1271,23 @@ function NumField({
         max={max}
         value={Number.isNaN(value) ? '' : value}
         onChange={(e) => onChange(e.target.value === '' ? Number.NaN : Number(e.target.value))}
-        className={cn('tabular w-32', !ok && 'border-danger focus-visible:border-danger')}
+        className={cn('tabular w-full font-sans tabular-nums sm:w-36', !ok && 'border-danger focus-visible:border-danger')}
         aria-invalid={!ok}
+        aria-describedby={hintId}
       />
-      <div className={cn('mt-1 text-[11.5px] leading-relaxed', ok ? 'text-muted-foreground' : 'text-danger')}>{hint}</div>
+      <div id={hintId} className={cn('mt-1 text-[11.5px] leading-relaxed break-words', ok ? 'text-muted-foreground' : 'text-danger')}>{hint}</div>
     </div>
   )
 }
 
 function ToggleRow({ title, desc, checked, onChange }: { title: string; desc: string; checked: boolean; onChange: (v: boolean) => void }) {
   return (
-    <div className="flex items-center gap-4 px-4 py-3">
+    <div className="flex items-start justify-between gap-3 px-3.5 py-3 sm:items-center sm:gap-4 sm:px-4">
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium">{title}</div>
-        <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words">{desc}</div>
+        <div className="text-[13px] leading-snug font-medium break-words">{title}</div>
+        <div className="text-muted-foreground mt-1 text-xs leading-relaxed break-words [overflow-wrap:anywhere]">{desc}</div>
       </div>
-      <Switch label={title} checked={checked} onCheckedChange={onChange} />
+      <Switch label={title} checked={checked} onCheckedChange={onChange} className="mt-0.5 sm:mt-0" />
     </div>
   )
 }
@@ -1161,8 +1301,17 @@ function SafetyCard() {
   const q = useSafetyConfig()
   const save = useSaveSafety()
   const [form, setForm] = useState<SafetyConfig | null>(null)
+  const formRef = useRef(form)
+  formRef.current = form
+  const baselineRef = useRef('')
   useEffect(() => {
-    if (q.data) setForm(q.data)
+    if (!q.data) return
+    const nextJson = JSON.stringify(q.data)
+    const prevBase = baselineRef.current
+    baselineRef.current = nextJson
+    const cur = formRef.current
+    const curJson = cur ? JSON.stringify(cur) : null
+    if (cur === null || curJson === prevBase || curJson === nextJson) setForm(q.data)
   }, [q.data])
   const dirty = !!form && !!q.data && JSON.stringify(form) !== JSON.stringify(q.data)
   const set = <K extends keyof SafetyConfig>(k: K, v: SafetyConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
@@ -1175,7 +1324,7 @@ function SafetyCard() {
   const allOk = ctxOk && windowOk && pctOk && qpsOk && jitterOk
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<ShieldCog strokeWidth={1.75} />}
         title="防封与风控规避"
@@ -1188,7 +1337,7 @@ function SafetyCard() {
                   还原
                 </Button>
               )}
-              <Button size="sm" disabled={!dirty || !allOk || save.isPending} onClick={() => form && save.mutate(form)}>
+              <Button variant="outline" size="sm" disabled={!dirty || !allOk || save.isPending} onClick={() => form && save.mutate(form)}>
                 {save.isPending ? '保存中…' : '保存'}
               </Button>
             </>
@@ -1300,16 +1449,26 @@ function SafetyCard() {
 
 // ── 4. 安全与跨域：数据面 CORS ──
 
-function CorsCard() {
+function CorsCard({ actionVariant }: ActionProps) {
   const q = useCorsConfig()
   const save = useSaveCorsConfig()
   const [enabled, setEnabled] = useState(false)
   const [originsText, setOriginsText] = useState('')
+  const latestRef = useRef({ enabled, originsText })
+  latestRef.current = { enabled, originsText }
+  const baselineRef = useRef({ enabled: false, origins: '', initialized: false })
 
   useEffect(() => {
-    if (q.data) {
+    if (!q.data) return
+    const nextOrigins = q.data.origins.join(', ')
+    const prevBase = baselineRef.current
+    baselineRef.current = { enabled: q.data.enabled, origins: nextOrigins, initialized: true }
+    const cur = latestRef.current
+    const wasDirty =
+      prevBase.initialized && (cur.enabled !== prevBase.enabled || cur.originsText !== prevBase.origins)
+    if (!prevBase.initialized || !wasDirty || (cur.enabled === q.data.enabled && cur.originsText === nextOrigins)) {
       setEnabled(q.data.enabled)
-      setOriginsText(q.data.origins.join(', '))
+      setOriginsText(nextOrigins)
     }
   }, [q.data])
 
@@ -1317,7 +1476,7 @@ function CorsCard() {
   const dirty = !!q.data && (enabled !== q.data.enabled || originsText.trim() !== baselineOrigins.trim())
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<Globe strokeWidth={1.75} />}
         title="数据面跨域（CORS）"
@@ -1325,6 +1484,7 @@ function CorsCard() {
         action={
           q.data && dirty ? (
             <Button
+              variant={actionVariant}
               size="sm"
               disabled={save.isPending}
               onClick={() => save.mutate({ enabled, origins: originsText })}
@@ -1353,6 +1513,7 @@ function CorsCard() {
               <Input
                 value={originsText}
                 onChange={(e) => setOriginsText(e.target.value)}
+                aria-label="允许跨域的来源"
                 placeholder="例如：https://app.example.com, http://localhost:3000 或 *"
                 className="font-mono text-[12.5px]"
               />
@@ -1360,7 +1521,7 @@ function CorsCard() {
             {q.data.source === 'runtime' && (
               <button
                 type="button"
-                className="text-muted-foreground hover:text-foreground cursor-pointer text-xs underline decoration-dotted"
+                className="text-muted-foreground hover:text-foreground cursor-pointer text-left text-xs break-words [overflow-wrap:anywhere] underline decoration-dotted"
                 disabled={save.isPending}
                 onClick={() => save.mutate({ resetToEnv: true })}
               >
@@ -1387,7 +1548,7 @@ function LocksCard() {
   const hidden = (providers.data?.providers.length ?? 0) - list.length
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head
         icon={<Lock strokeWidth={1.75} />}
         title="永久积分锁"
@@ -1411,17 +1572,21 @@ function LocksCard() {
             {list.map((p) => {
               const on = !!locks.data[p.id]
               return (
-                <div key={p.id} className="flex items-center gap-3 px-3.5 py-2.5">
+                <div key={p.id} className="flex min-w-0 items-center gap-2.5 px-3.5 py-2.5 sm:gap-3">
                   <ProviderAvatar id={p.id} name={p.name} size="sm" />
                   <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] font-medium">{p.name}</div>
-                    <div className="text-muted-foreground text-[11.5px]">
+                    <div className="min-w-0 truncate text-[13px] font-medium" title={p.name}>{p.name}</div>
+                    <div className="text-muted-foreground text-[11.5px] leading-snug break-words">
                       {on
                         ? '已锁定，永久积分受保护（0 倍率免费模型豁免）'
                         : '未锁定，可能消耗永久积分'}
                     </div>
                   </div>
-                  {on && <Badge tone="success" dot>已锁</Badge>}
+                  {on && (
+                    <Badge tone="success" dot className="shrink-0">
+                      已锁
+                    </Badge>
+                  )}
                   <Switch
                     label={`${p.name} 永久积分锁`}
                     checked={on}
@@ -1464,18 +1629,18 @@ function StatusCard() {
   const cooling = (c?.cooling ?? 0) + (c?.modelExempt ?? 0)
 
   return (
-    <Card>
+    <Card className="min-w-0 overflow-hidden">
       <Head icon={<Gauge strokeWidth={1.75} />} title="运行状态与维护" desc="实时观测池内账号健康度、出口 IP 拦截状态与冷却清理。" />
-      <div className="space-y-3 px-5 pb-5">
-        <div className="grid grid-cols-3 divide-x rounded-xl border">
+      <div className="min-w-0 space-y-3 px-4 pb-5 sm:px-5">
+        <div className="grid min-w-0 grid-cols-3 divide-x rounded-xl border">
           {[
             ['账号', c?.total],
             ['可用', c?.healthy],
             ['已存凭据', creds.data],
           ].map(([k, v]) => (
-            <div key={k as string} className="min-w-0 px-3.5 py-2.5">
+            <div key={k as string} className="min-w-0 px-2.5 py-2.5 sm:px-3.5">
               <div className="text-muted-foreground truncate text-xs">{k}</div>
-              <div className="tabular mt-0.5 font-sans text-lg font-semibold tracking-tight tabular-nums">
+              <div className="tabular mt-0.5 truncate font-sans text-lg font-semibold tracking-tight tabular-nums">
                 {v === undefined ? '—' : fmtInt(v as number)}
               </div>
             </div>
@@ -1564,13 +1729,15 @@ function StatusCard() {
 
 function Row({ icon, title, desc, action }: { icon: ReactNode; title: string; desc: string; action?: ReactNode }) {
   return (
-    <div className="flex items-center gap-3 rounded-xl border px-3.5 py-3">
-      <span className="shrink-0 [&_svg]:size-4">{icon}</span>
-      <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium">{title}</div>
-        <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words">{desc}</div>
+    <div className="flex flex-col gap-2.5 rounded-xl border px-3.5 py-3 sm:flex-row sm:items-center sm:gap-3">
+      <div className="flex min-w-0 flex-1 items-start gap-3 sm:items-center">
+        <span className="mt-0.5 shrink-0 sm:mt-0 [&_svg]:size-4">{icon}</span>
+        <div className="min-w-0 flex-1">
+          <div className="text-[13px] font-medium break-words">{title}</div>
+          <div className="text-muted-foreground mt-0.5 text-xs leading-relaxed break-words [overflow-wrap:anywhere]">{desc}</div>
+        </div>
       </div>
-      {action}
+      {action && <div className="flex shrink-0 justify-end sm:justify-start">{action}</div>}
     </div>
   )
 }
