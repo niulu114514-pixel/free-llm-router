@@ -32,6 +32,8 @@ export interface RoutingConfig {
   aggregatePriority?: Record<string, string[]>
   aggregateCustomGroups?: CustomAggregateGroup[]
   aggregateHiddenGroups?: string[]
+  intlToCnFailover?: boolean
+  cnFailoverProviders?: string[]
 }
 
 export interface AggregateCandidateInfo {
@@ -102,8 +104,8 @@ function unwrapUnifiedModelsConfig(raw: UnifiedModelsConfig | { config?: Unified
 export function useUnifiedModelsConfig() {
   return useQuery({
     queryKey: ['unified-models'],
-    queryFn: () =>
-      api<{ ok?: boolean; config?: UnifiedModelsConfig } | UnifiedModelsConfig>('/admin/config/unified-models').then(
+    queryFn: ({ signal }) =>
+      api<{ ok?: boolean; config?: UnifiedModelsConfig } | UnifiedModelsConfig>('/admin/config/unified-models', { signal }).then(
         unwrapUnifiedModelsConfig,
       ),
     staleTime: 60_000,
@@ -268,8 +270,8 @@ function unwrapGatewayMiddleware(raw: Partial<GatewayMiddlewareResponse>): Gatew
 export function useGatewayMiddlewareConfig() {
   return useQuery({
     queryKey: ['gateway-middleware'],
-    queryFn: () =>
-      api<Partial<GatewayMiddlewareResponse>>('/admin/config/gateway-middleware').then(unwrapGatewayMiddleware),
+    queryFn: ({ signal }) =>
+      api<Partial<GatewayMiddlewareResponse>>('/admin/config/gateway-middleware', { signal }).then(unwrapGatewayMiddleware),
     staleTime: 30_000,
   })
 }
@@ -313,7 +315,7 @@ export function useClearSwapStats() {
 export function useRoutingConfig() {
   return useQuery({
     queryKey: ['routing'],
-    queryFn: () => api<{ config: RoutingConfig }>('/admin/config/routing').then((r) => r.config),
+    queryFn: ({ signal }) => api<{ config: RoutingConfig }>('/admin/config/routing', { signal }).then((r) => r.config),
     staleTime: 60_000,
   })
 }
@@ -338,7 +340,7 @@ export function useAggregateOverview(enabled = true) {
   return useQuery({
     queryKey: ['aggregate-overview'],
     enabled,
-    queryFn: () => api<AggregateOverview>('/admin/models/aggregate'),
+    queryFn: ({ signal }) => api<AggregateOverview>('/admin/models/aggregate', { signal }),
     staleTime: 60_000,
   })
 }
@@ -351,6 +353,7 @@ export function useAggregateOverview(enabled = true) {
  * 那是本项目反复吃过亏的 `parseInt(x) || 默认值` 同型缺陷。
  */
 export interface SafetyConfig {
+  limitChat: boolean
   sessionTrace: boolean
   /** 模型级冷却总开关。关掉 = 既不写入也不拦截模型级冷却（账号级维度不受影响）。 */
   modelCooldownEnabled: boolean
@@ -364,7 +367,7 @@ export interface SafetyConfig {
 export function useSafetyConfig() {
   return useQuery({
     queryKey: ['safety'],
-    queryFn: () => api<{ config: SafetyConfig }>('/admin/config/safety').then((r) => r.config),
+    queryFn: ({ signal }) => api<{ config: SafetyConfig }>('/admin/config/safety', { signal }).then((r) => r.config),
     staleTime: 60_000,
   })
 }
@@ -378,7 +381,7 @@ export function useSaveSafety() {
       // 否则用户看到的仍是自己填的那个数，会以为没保存成功。
       qc.setQueryData(['safety'], cfg)
       toast.success('防封配置已保存', {
-        description: '国内版和国际版分片都已生效，表单已回填后端实际生效的值。',
+        description: '表单已回填保存结果。国内版保守模式只限制国内版 Buddy。',
       })
     },
     onError: (e) => toast.error('保存失败', { description: e.message }),
@@ -396,7 +399,7 @@ export interface CorsConfig {
 export function useCorsConfig() {
   return useQuery({
     queryKey: ['cors-config'],
-    queryFn: () => api<{ config: CorsConfig }>('/admin/config/cors').then((r) => r.config),
+    queryFn: ({ signal }) => api<{ config: CorsConfig }>('/admin/config/cors', { signal }).then((r) => r.config),
     staleTime: 60_000,
   })
 }
@@ -422,7 +425,7 @@ export function useSaveCorsConfig() {
 export function usePermanentLocks() {
   return useQuery({
     queryKey: ['perm-locks'],
-    queryFn: () => api<{ locks: Record<string, boolean> }>('/admin/permanent-locks').then((r) => r.locks),
+    queryFn: ({ signal }) => api<{ locks: Record<string, boolean> }>('/admin/permanent-locks', { signal }).then((r) => r.locks),
   })
 }
 
@@ -438,6 +441,36 @@ export function useSetPermanentLock() {
   })
 }
 
+interface SessionDeadCircuit {
+  active: boolean
+  until: number
+  recentUids: number
+  threshold: number
+  windowMs: number
+  unsupported?: boolean
+}
+
+export function useBuddyCircuit() {
+  const qc = useQueryClient()
+  const queryKey = ['session-dead-circuit', 'cn', 'buddy']
+  const path = '/admin/session-dead-circuit'
+  const query = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => api<SessionDeadCircuit>(path + '/status?realm=cn&provider=buddy', { signal }),
+    refetchInterval: (q) => q.state.data?.active
+      ? Math.max(1000, Math.min(15_000, q.state.data.until - Date.now())) : 30_000,
+  })
+  const clear = useMutation({
+    mutationFn: () => api(path + '/clear', { json: { realm: 'cn', provider: 'buddy' } }),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey })
+      toast.success('已解除国内版会话熔断')
+    },
+    onError: (e) => toast.error('操作失败', { description: e.message }),
+  })
+  return { query, clear }
+}
+
 export interface WafStatus {
   realm: Realm
   active: boolean
@@ -451,14 +484,14 @@ export interface WafStatus {
 export function useWaf() {
   return useQuery({
     queryKey: ['waf'],
-    queryFn: async () => {
-      const out: WafStatus[] = []
-      for (const realm of REALMS)
-        out.push({
-          ...(await api<Omit<WafStatus, 'realm'>>(`/admin/waf?realm=${realm}`)),
+    queryFn: async ({ signal }) => {
+      const parts = await Promise.all(
+        REALMS.map(async (realm) => ({
+          ...(await api<Omit<WafStatus, 'realm'>>(`/admin/waf?realm=${realm}`, { signal })),
           realm,
-        })
-      return out
+        })),
+      )
+      return parts
     },
     refetchInterval: 60_000,
   })
@@ -564,10 +597,28 @@ export function useClearCooldowns() {
 export function useCredentialCount() {
   return useQuery({
     queryKey: ['credentials'],
-    queryFn: async () => {
-      let n = 0
-      for (const realm of REALMS) n += (await api<{ count: number }>(`/admin/credentials?realm=${realm}`)).count
-      return n
+    queryFn: async ({ signal }) => {
+      // 并行拉取双分片凭据与池内账号，按 uid 去重求交集，避免单库 Node 部署下双分片重复计数 2 倍
+      const [accParts, credParts] = await Promise.all([
+        Promise.all(REALMS.map((realm) => api<{ accounts: { uid: string }[] }>(`/admin/accounts?realm=${realm}`, { signal }))),
+        Promise.all(REALMS.map((realm) => api<{ count?: number; uids?: string[] }>(`/admin/credentials?realm=${realm}`, { signal }))),
+      ])
+      const poolUids = new Set<string>()
+      for (const p of accParts) for (const a of p.accounts ?? []) poolUids.add(a.uid)
+      const credUids = new Set<string>()
+      let hasUidList = false
+      for (const c of credParts) {
+        if (Array.isArray(c.uids)) {
+          hasUidList = true
+          for (const uid of c.uids) credUids.add(uid)
+        }
+      }
+      if (!hasUidList) {
+        return Math.max(0, ...credParts.map((c) => c.count ?? 0))
+      }
+      let matched = 0
+      for (const uid of credUids) if (poolUids.has(uid)) matched++
+      return matched
     },
     staleTime: 60_000,
   })
@@ -667,9 +718,10 @@ export function useAccountSafety(uid: string | null, realm: string) {
   return useQuery({
     queryKey: ['account-safety', realm, uid],
     enabled: uid !== null && uid !== '',
-    queryFn: () =>
+    queryFn: ({ signal }) =>
       api<AccountSafetyResponse>(
         `/admin/accounts/safety?uid=${encodeURIComponent(uid ?? '')}&realm=${encodeURIComponent(realm)}`,
+        { signal },
       ),
     staleTime: 0,
   })

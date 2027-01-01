@@ -1,5 +1,7 @@
 import {
   Activity,
+  ArrowDown,
+  ArrowUp,
   CalendarClock,
   Check,
   Coins,
@@ -44,6 +46,7 @@ import {
   type Strategy,
   type UnifiedModelRule,
   type UnifiedModelsConfig,
+  useBuddyCircuit,
   useClearCooldowns,
   useClearWaf,
   useCorsConfig,
@@ -164,7 +167,7 @@ export function ConfigPage() {
       {
         id: 'safety-antiban',
         group: 'automation',
-        keywords: '防封 风控规避 会话链 sessionTrace b3 x-conversation 模型级冷却 modelCooldownEnabled 单请求消息数上限 上下文裁剪 maxContextMessages 消耗熔断 burnRate qps 限速 随机抖动 rateJitterMs',
+        keywords: '防封 风控规避 国内版保守模式 账号限额 RPM 会话链 sessionTrace b3 x-conversation 模型级冷却 modelCooldownEnabled 单请求消息数上限 上下文裁剪 maxContextMessages 消耗熔断 burnRate qps 限速 随机抖动 rateJitterMs',
         content: <SafetyCard />,
       },
       {
@@ -188,7 +191,7 @@ export function ConfigPage() {
       {
         id: 'runtime-status',
         group: 'status',
-        keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY',
+        keywords: '运行状态 维护 waf 出口 ip 拦截 解除 冷却 清空 解冻 凭据 加密 备份 迁移 CREDENTIAL_KEY WorkBuddy 国内版 12153 熔断 会话吊销',
         content: <StatusCard />,
       },
     ],
@@ -230,7 +233,7 @@ export function ConfigPage() {
               onChange={(e) => setSearch(e.target.value)}
               placeholder="搜索配置项（如 跨域、映射、续写、错峰、锁…）"
               aria-label="搜索配置项"
-              className="h-9 pr-8 pl-9 text-[13px]"
+              className="h-9 pr-8 pl-9 text-base sm:text-[13px]"
             />
             {isSearching && (
               <button
@@ -654,6 +657,7 @@ function parseFallbackMap(text: string): Record<string, string[]> {
 
 function RoutingCard({ actionVariant }: ActionProps) {
   const q = useRoutingConfig()
+  const providersQ = useProviders()
   const save = useSaveRouting()
   const [form, setForm] = useState<RoutingConfig | null>(null)
   const [fallbackText, setFallbackText] = useState('')
@@ -681,6 +685,20 @@ function RoutingCard({ actionVariant }: ActionProps) {
   const fallbackMapDirty =
     !!q.data && JSON.stringify(parsedFallbackMap) !== JSON.stringify(q.data.modelFallbackMap ?? {})
 
+  const cnFailoverList = form?.cnFailoverProviders ?? ['workbuddy']
+  const baseCnFailoverList = q.data?.cnFailoverProviders ?? ['workbuddy']
+  const cnFailoverDirty =
+    !!q.data && JSON.stringify(cnFailoverList) !== JSON.stringify(baseCnFailoverList)
+  const selectableFailoverProviders = useMemo(() => {
+    const all = providersQ.data?.providers ?? []
+    return all.filter((p) => p.id !== 'buddy' && p.capabilities.chat)
+  }, [providersQ.data])
+  const providerNameMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of providersQ.data?.providers ?? []) map.set(p.id, p.name)
+    return map
+  }, [providersQ.data])
+
   const dirty =
     !!form &&
     !!q.data &&
@@ -691,7 +709,8 @@ function RoutingCard({ actionVariant }: ActionProps) {
       form.softCooldownSeconds !== q.data.softCooldownSeconds ||
       Boolean(form.autoContinuation) !== Boolean(q.data.autoContinuation) ||
       Boolean(form.modelFallbackEnabled) !== Boolean(q.data.modelFallbackEnabled) ||
-      fallbackMapDirty)
+      fallbackMapDirty ||
+      cnFailoverDirty)
 
   const set = <K extends keyof RoutingConfig>(k: K, v: RoutingConfig[K]) => setForm((f) => (f ? { ...f, [k]: v } : f))
   const retriesOk = !!form && Number.isInteger(form.maxRetries) && form.maxRetries >= 0 && form.maxRetries <= 10
@@ -742,6 +761,7 @@ function RoutingCard({ actionVariant }: ActionProps) {
                     autoContinuation: form.autoContinuation === true,
                     modelFallbackEnabled: form.modelFallbackEnabled === true,
                     modelFallbackMap: parsedFallbackMap,
+                    cnFailoverProviders: cnFailoverList,
                   })
                 }
               >
@@ -857,6 +877,127 @@ function RoutingCard({ actionVariant }: ActionProps) {
                 </div>
               </div>
             )}
+          </div>
+
+          <div className="min-w-0 space-y-3 rounded-xl border p-3.5 sm:p-4">
+            <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
+              <div className="flex min-w-0 flex-wrap items-center gap-2 text-[13px] font-medium">
+                <span>国内版（Buddy）跨渠道容灾目标</span>
+                <Badge tone={cnFailoverList.length > 0 ? 'success' : 'neutral'} dot>
+                  {cnFailoverList.length > 0 ? `已选 ${fmtInt(cnFailoverList.length)} 家 · 按序兜底` : '已关闭'}
+                </Badge>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => set('cnFailoverProviders', ['workbuddy'])}
+                >
+                  恢复默认
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={cnFailoverList.length === 0}
+                  onClick={() => set('cnFailoverProviders', [])}
+                >
+                  关闭容灾
+                </Button>
+              </div>
+            </div>
+
+            {cnFailoverList.length === 0 ? (
+              <div className="text-muted-foreground rounded-lg border border-dashed px-3 py-2.5 text-xs leading-relaxed">
+                已关闭自动跨渠道容灾。国内版 Buddy 不可用或触发 12153 止损熔断时将直接返回报错，不会切换到其他供应商。
+              </div>
+            ) : (
+              <div className="divide-y rounded-lg border">
+                {cnFailoverList.map((id, idx) => (
+                  <div key={id} className="flex min-w-0 items-center gap-2 px-3 py-2">
+                    <span className="text-muted-foreground w-5 shrink-0 text-center font-sans text-xs font-medium tabular-nums">
+                      {idx + 1}
+                    </span>
+                    <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-1.5">
+                      <span className="text-[13px] font-medium">{providerNameMap.get(id) ?? id}</span>
+                      <span className="text-muted-foreground font-mono text-[11.5px]">{id}</span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`上移 ${id}`}
+                        disabled={idx === 0}
+                        onClick={() => {
+                          const next = [...cnFailoverList]
+                          const tmp = next[idx - 1]!
+                          next[idx - 1] = next[idx]!
+                          next[idx] = tmp
+                          set('cnFailoverProviders', next)
+                        }}
+                      >
+                        <ArrowUp strokeWidth={1.75} />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`下移 ${id}`}
+                        disabled={idx === cnFailoverList.length - 1}
+                        onClick={() => {
+                          const next = [...cnFailoverList]
+                          const tmp = next[idx + 1]!
+                          next[idx + 1] = next[idx]!
+                          next[idx] = tmp
+                          set('cnFailoverProviders', next)
+                        }}
+                      >
+                        <ArrowDown strokeWidth={1.75} />
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`移除 ${id}`}
+                        onClick={() => set('cnFailoverProviders', cnFailoverList.filter((item) => item !== id))}
+                      >
+                        <X strokeWidth={1.75} />
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {selectableFailoverProviders.some((p) => !cnFailoverList.includes(p.id)) && (
+              <div className="space-y-1.5">
+                <div className="text-muted-foreground text-[11.5px]">点击添加备用供应商：</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {selectableFailoverProviders
+                    .filter((p) => !cnFailoverList.includes(p.id))
+                    .map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => set('cnFailoverProviders', [...cnFailoverList, p.id])}
+                        className="hover:bg-muted/70 inline-flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-xs transition active:scale-[0.98]"
+                      >
+                        <Plus className="text-muted-foreground size-3 shrink-0" strokeWidth={1.75} />
+                        <span>{p.name}</span>
+                        <span className="text-muted-foreground font-mono text-[11px]">{p.id}</span>
+                      </button>
+                    ))}
+                </div>
+              </div>
+            )}
+
+            <p className="text-muted-foreground text-[11.5px] leading-relaxed break-words">
+              当国内版 Buddy 不可用、限流或触发 12153 止损熔断时，按上方优先级顺序自动切流到已启用且存在健康账号的备用渠道（自动跳过处于熔断期、未匹配模型或受子密钥白名单限制的目标）；清空列表即关闭容灾。
+            </p>
           </div>
         </div>
       )}
@@ -1332,6 +1473,28 @@ function SafetyCard() {
         action={
           form && (
             <>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setForm((f) =>
+                    f
+                      ? {
+                          ...f,
+                          sessionTrace: true,
+                          modelCooldownEnabled: true,
+                          rateLimitQps: 0.1,
+                          rateJitterMs: 1500,
+                        }
+                      : f,
+                  )
+                  toast.info('已填入国内版保守预设（0.1 QPS ≈ 6 RPM · 1500ms 抖动），确认后点击保存生效')
+                }}
+              >
+                <ShieldCheck strokeWidth={1.75} />
+                应用国内版保守预设
+              </Button>
               {dirty && (
                 <Button variant="ghost" size="sm" onClick={() => q.data && setForm(q.data)}>
                   还原
@@ -1377,6 +1540,12 @@ function SafetyCard() {
               desc="关掉 = 不再发 b3 三件套，请求失去可串联的链路特征；x-conversation-* 那 5 个是必需头（缺了上游直接回 11‑128），仍照发。"
               checked={form.sessionTrace}
               onChange={(v) => set('sessionTrace', v)}
+            />
+            <ToggleRow
+              title="国内版保守模式（单号硬上限）"
+              desc="单账号每分钟最多派发 6 次对话，含重试。超额时直调返回 429，聚合与统一模型继续尝试其他渠道。每轮保活和预热各限一个账号，每分钟最多启动一个定时计划。"
+              checked={form.limitChat}
+              onChange={(v) => set('limitChat', v)}
             />
             <ToggleRow
               title="模型级冷却（某个模型失败后暂时拉黑它）"
@@ -1441,6 +1610,9 @@ function SafetyCard() {
               onChange={(v) => set('rateJitterMs', v)}
             />
           </div>
+          <p className="text-muted-foreground rounded-lg border border-black/[0.06] bg-black/[0.02] px-3.5 py-2.5 text-xs leading-relaxed dark:border-white/[0.07] dark:bg-white/[0.02]">
+            止损熔断保护：任意渠道在 5 分钟内连续 2 个不同健康账号触发 12153 会话吊销时，网关自动激活 2 分钟止损熔断保护剩余账号（国内版 buddy 将按已配置的跨渠道容灾目标自动切流；若关闭容灾则直接返回 503）。
+          </p>
         </div>
       )}
     </Card>
@@ -1623,7 +1795,13 @@ function StatusCard() {
   const creds = useCredentialCount()
   const clearWaf = useClearWaf()
   const clearCd = useClearCooldowns()
-  const [confirm, setConfirm] = useState(false)
+  const { query, clear: clearCircuit } = useBuddyCircuit()
+  const gate = query.isError || query.data?.unsupported ? undefined : query.data
+  // 记录正在确认的这次熔断。自动恢复或新一轮熔断后，旧确认不再生效。
+  const [confirm, setConfirm] = useState<'cooldowns' | number | null>(null)
+  const circuit = typeof confirm === 'number'
+  const close = () => setConfirm(null)
+  const clear = circuit ? clearCircuit : clearCd
   const blocked = waf.data?.filter((w) => w.active) ?? []
   const c = pool.data
   const cooling = (c?.cooling ?? 0) + (c?.modelExempt ?? 0)
@@ -1652,6 +1830,16 @@ function StatusCard() {
             有 {fmtInt(c.total - creds.data)} 个账号没有存下凭据，网关用不了它们，需要重新登录或导入。
           </div>
         )}
+        <Row
+          icon={!gate ? <ShieldCog className="text-muted-foreground" />
+            : gate.active ? <ShieldAlert className="text-danger" /> : <ShieldCheck className="text-success" />}
+          title={gate?.active ? 'WorkBuddy 国内版已暂停派发（12153）' : 'WorkBuddy 国内版会话保护（12153）'}
+          desc={!gate ? (query.isLoading ? '正在读取保护状态…' : '暂时无法读取保护状态。')
+            : gate.active ? `多个账号的会话被吊销，预计 ${fmtDateTime(gate.until)} 自动恢复。`
+            : `近 ${gate.windowMs / MS_PER_MINUTE} 分钟内有 ${gate.recentUids} 个账号被吊销。达到 ${gate.threshold} 个时暂停选号和续期 2 分钟。`}
+          action={gate?.active ? <Button variant="outline" size="sm" onClick={() => setConfirm(gate.until)}>解除熔断</Button>
+            : !gate && !query.isLoading && <Button variant="outline" size="sm" onClick={() => query.refetch()}>重试</Button>}
+        />
         {blocked.length ? (
           <div className="border-danger/30 bg-danger/[0.06] rounded-xl border px-3.5 py-3">
             <div className="text-danger flex items-center gap-2 text-[13px] font-medium">
@@ -1684,7 +1872,7 @@ function StatusCard() {
           title={cooling ? `${fmtInt(cooling)} 个账号在冷却 / 限流` : '没有账号在冷却'}
           desc="冷却到期会自动恢复；确认上游已恢复可以手动全部清空。"
           action={
-            <Button size="sm" variant="outline" disabled={!cooling || clearCd.isPending} onClick={() => setConfirm(true)}>
+            <Button size="sm" variant="outline" disabled={!cooling || clearCd.isPending} onClick={() => setConfirm('cooldowns')}>
               全部清空
             </Button>
           }
@@ -1701,24 +1889,23 @@ function StatusCard() {
         />
       </div>
       <Dialog
-        open={confirm}
-        onOpenChange={setConfirm}
-        title="清空全部冷却？"
-        description="所有账号立刻回到可选状态。如果上游仍在限流，它们会很快再次进入冷却。"
+        open={confirm === 'cooldowns' || (circuit && !!gate?.active && gate.until === confirm)}
+        onOpenChange={close}
+        title={circuit ? '提前恢复国内版派发？' : '清空全部冷却？'}
+        description={circuit ? '恢复选号和续期。已吊销的账号仍需重新登录，其他冷却保持不变。'
+          : '所有账号立刻回到可选状态。如果上游仍在限流，它们会很快再次进入冷却。'}
         footer={
           <>
-            <Button variant="outline" onClick={() => setConfirm(false)}>
-              取消
-            </Button>
-            <Button
-              onClick={() =>
-                clearCd.mutate(undefined, {
-                  onSuccess: () => setConfirm(false),
-                })
+            <Button variant="outline" onClick={close}>取消</Button>
+            <Button disabled={clear.isPending} onClick={() => {
+              if (circuit && confirm <= Date.now()) {
+                close()
+                void query.refetch()
+              } else {
+                clear.mutate(undefined, { onSuccess: close })
               }
-              disabled={clearCd.isPending}
-            >
-              清空
+            }}>
+              {circuit ? '解除熔断' : '清空'}
             </Button>
           </>
         }

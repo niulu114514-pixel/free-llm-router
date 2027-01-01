@@ -443,7 +443,7 @@ apply('src/gateway/server.ts',
 apply('src/gateway/server.ts',
 """  }
 
-  // 逐个候选试。**只在「还没输出内容就失败」时换下一个**。""",
+  return dispatchChatCandidates(`聚合模型「${model}」`, ranked, c => c.provider, (c) => {""",
 """  }
   if (rankedRaw.length === 0 && routed.length > 0) {
     console.warn(
@@ -452,7 +452,7 @@ apply('src/gateway/server.ts',
     )
   }
 
-  // 逐个候选试。**只在「还没输出内容就失败」时换下一个**。""", label='聚合退回告警')
+  return dispatchChatCandidates(`聚合模型「${model}」`, ranked, c => c.provider, (c) => {""", label='聚合退回告警')
 
 apply('src/gateway/server.ts',
 """/**
@@ -573,7 +573,7 @@ apply('src/gateway/server.ts',
                       credits?: number
                       points_consumed?: number
                     } | null
-                  }""", label='流式 usage 类型')
+                  }""", label='流式 usage 类型', optional=True)
 
 apply('src/gateway/server.ts',
 """                    const rawC = u.credit ?? u.credits

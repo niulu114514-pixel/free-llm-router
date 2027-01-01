@@ -74,9 +74,13 @@ apply('src/pool/AccountPoolDO.ts',
 # ── 3. state.ts：slowUntil 字段 + 默认值 + 归一化 + 选号两趟 ──
 apply('src/pool/state.ts',
 """  lastSuccess: number
+  /** 最近一次实际扣费的时刻，免费请求不推进此时间。 */
+  lastChargeAt?: number
   lastErr: number
   /** 最近一次签到成功的 UTC+8 日期（`YYYY-MM-DD`）。 */""",
 """  lastSuccess: number
+  /** 最近一次实际扣费的时刻，免费请求不推进此时间。 */
+  lastChargeAt?: number
   lastErr: number
   /**
    * 「最近很慢」的标记截止时刻（epoch ms，0 = 没标记）。

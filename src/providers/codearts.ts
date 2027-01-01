@@ -398,13 +398,15 @@ function readString(source: Record<string, unknown>, key: string): string {
   return ''
 }
 
-/** 从 JSON 安全读取数字（兼容字符串形态的数字；取不到返回 0）。 */
-function readNumber(source: Record<string, unknown>, key: string): number {
-  const value = source[key]
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && value.trim().length > 0) {
-    const parsed = Number(value)
-    if (Number.isFinite(parsed)) return parsed
+/** 按优先级取首个有效数字，包含数字字符串和零。 */
+function readNumber(source: Record<string, unknown>, ...keys: string[]): number {
+  for (const key of keys) {
+    const value = source[key]
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'string' && value.trim().length > 0) {
+      const parsed = Number(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
   }
   return 0
 }
@@ -1380,7 +1382,12 @@ export function prepareCodeArtsChatBody(
     }
   }
 
-  const out: Record<string, unknown> = { ...rawBody, stream: true, tool_stream: true }
+  const out: Record<string, unknown> = {
+    ...rawBody,
+    stream: true,
+    tool_stream: true,
+    ...(rawBody.stream_options === undefined ? { stream_options: { include_usage: true } } : {}),
+  }
   const contextWindow = resolveCodeArtsContextWindow(model)
   if (contextWindow > 0) {
     const estimatedInput = estimateCodeArtsInputTokens(rawBody)
@@ -1437,6 +1444,38 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
  * - 携带 `maas_type: benefit` 撞 `InferHub.APIG.0101.404` 时摘头重签原地重发；
  * - 遇 HTTP >= 500 退避 2s（测试可注入短延时）原地重试最多 1 次。
  */
+const FIRST_FRAME_TIMEOUT_MS = 120_000
+
+/** 仅在等待响应头阶段生效的首帧超时守卫；拿到响应头即撤除定时器，避免截断长流。 */
+function withFirstFrameTimeout(
+  label: string,
+  clientSignal: AbortSignal,
+  send: (signal: AbortSignal) => Promise<Response>,
+): Promise<Response> {
+  const controller = new AbortController()
+  const onClientAbort = (): void => controller.abort(clientSignal.reason)
+  if (clientSignal.aborted) controller.abort(clientSignal.reason)
+  else clientSignal.addEventListener('abort', onClientAbort, { once: true })
+  const timer = setTimeout(() => {
+    const timeout = new Error(
+      `${label} 首帧超时：${Math.round(FIRST_FRAME_TIMEOUT_MS / 1000)} 秒内没有收到响应头`
+      + '（上游不响应或连接半开，已中止本次请求）。',
+    )
+    timeout.name = 'TimeoutError'
+    controller.abort(timeout)
+  }, FIRST_FRAME_TIMEOUT_MS)
+  let gotResponse = false
+  return send(controller.signal)
+    .then((response) => {
+      gotResponse = true
+      return response
+    })
+    .finally(() => {
+      clearTimeout(timer)
+      if (!gotResponse) clientSignal.removeEventListener('abort', onClientAbort)
+    })
+}
+
 async function chat(credential: ProviderCredential, request: ChatRequest): Promise<Response> {
   const body = prepareCodeArtsChatBody(request.model, request.body)
   const payload = new TextEncoder().encode(JSON.stringify(body))
@@ -1463,8 +1502,11 @@ async function chat(credential: ProviderCredential, request: ChatRequest): Promi
     headers.set('lang', 'en')
 
     try {
-      return await fetch(url, { method: 'POST', headers, body: payload, signal: request.signal })
+      return await withFirstFrameTimeout('CodeArts', request.signal, (signal) =>
+        fetch(url, { method: 'POST', headers, body: payload, signal }),
+      )
     } catch (error) {
+      if (error instanceof Error && error.name === 'TimeoutError') throw error
       throw new ProviderError({
         provider: 'codearts',
         message: `CodeArts 请求失败（网络层）：${error instanceof Error ? error.message : String(error)}`,
@@ -1807,12 +1849,8 @@ export function extractCodeArtsBalance(data: Record<string, unknown>, now = Date
       const status = readString(rec, 'status').toUpperCase()
       if (status === 'EXPIRED' || status === 'DISABLED' || status === 'INVALID') continue
 
-      const remain =
-        readNumber(rec, 'package_credit_remain') ||
-        readNumber(rec, 'remain_amount') ||
-        readNumber(rec, 'remain') ||
-        readNumber(rec, 'balance') ||
-        readNumber(rec, 'amount')
+      // 已用完的包剩余为 0，只有缺少有效剩余字段时才回退到面额。
+      const remain = readNumber(rec, 'package_credit_remain', 'remain_amount', 'remain', 'balance', 'amount')
       const totalAmt = readNumber(rec, 'package_credit_amount') || readNumber(rec, 'total') || remain
       const expiry = readRecordExpiryMs(rec)
       // 已过期的历史包不计入可用或临期

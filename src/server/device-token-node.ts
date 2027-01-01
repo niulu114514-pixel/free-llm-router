@@ -17,29 +17,66 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { parseEnabled, type Env } from '../env.js'
+import { parseEnabled, resolveDeviceTokenMaxAgeSeconds, type Env } from '../env.js'
 import {
   DEVICE_TOKEN_MAX_LEN,
   DEVICE_TOKEN_STALE_MS,
+  classifyDeviceTokenAutoError,
   clearDeviceToken,
   configureDeviceTokenEnv,
   isValidDeviceToken,
   pushDeviceToken,
   registerDeviceTokenAutoController,
   registerDeviceTokenFileReader,
+  registerDeviceTokenHostInfo,
   type DeviceTokenAutoStatus,
   type DeviceTokenFileReadResult,
+  type DeviceTokenHostRuntime,
 } from '../upstream/device-token.js'
 import { CLIENT_VERSION } from '../upstream/headers.js'
+import { isRunningInDocker } from './self-update-node.js'
 
 const FILE_CACHE_TTL_MS = 5_000
-const FILE_MAX_BYTES = 8 * 1024
+const FILE_CACHE_MAX_ENTRIES = 256
+const FILE_MAX_BYTES = 68 * 1024
+const CHILD_OUT_MAX_BYTES = 128 * 1024
 const AUTO_REFRESH_INTERVAL_MS = 4 * 60 * 1000
 const AUTO_RETRY_INTERVAL_MS = 60 * 1000
 const AUTO_TOKEN_TTL_SECONDS = 15 * 60
 const AUTO_CHILD_TIMEOUT_MS = 20_000
 const DEFAULT_TURING_CHANNEL = 109144
 const DEFAULT_TURING_PRODUCT = 'WorkBuddy'
+const DOMESTIC_TURING_CHANNELS = new Set([109144, 109137])
+const OVERSEAS_TURING_CHANNELS = new Set([400111, 400101])
+
+/** 读取官方 `turing-sdk-variant.json` 声明的变体名（`domestic` / `overseas`），不存在或无效返回 `undefined`。 */
+export function readTuringSdkVariant(sdkDir: string): string | undefined {
+  if (!sdkDir) return undefined
+  const variantPath = path.join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json')
+  try {
+    if (!fs.existsSync(variantPath)) return undefined
+    const parsed = JSON.parse(fs.readFileSync(variantPath, 'utf8')) as { variant?: unknown }
+    if (typeof parsed?.variant === 'string' && parsed.variant.trim() !== '') {
+      return parsed.variant.trim().toLowerCase()
+    }
+  } catch {
+    // 忽略损坏的变体元数据文件
+  }
+  return undefined
+}
+
+/** 校验 SDK 变体与渠道号是否匹配，防止国内/海外 SDK 错配。 */
+export function validateTuringSdkVariant(sdkDir: string, channel: number): { ok: true; variant?: string } | { ok: false; error: string } {
+  const variant = readTuringSdkVariant(sdkDir)
+  if (!variant) return { ok: true }
+  if (variant === 'overseas' && DOMESTIC_TURING_CHANNELS.has(channel)) {
+    return { ok: false, error: `SDK 变体错配：检测到 overseas SDK，拒绝搭配国内渠道号 ${channel}` }
+  }
+  if (variant === 'domestic' && OVERSEAS_TURING_CHANNELS.has(channel)) {
+    return { ok: false, error: `SDK 变体错配：检测到 domestic SDK，拒绝搭配海外渠道号 ${channel}` }
+  }
+  return { ok: true, variant }
+}
 
 /** 在目录内查找可用 SDK 入口（兼容带 `index.cjs` 与仅含 `build/Release/turing_sdk.node` 两种布局）。 */
 export function findTuringSdkEntry(sdkDir: string): string | undefined {
@@ -70,7 +107,10 @@ function detectWindowsWorkBuddySdkDir(): string | undefined {
   }
   candidates.push('D:\\WorkBuddy\\resources\\app.asar.unpacked\\native\\turing-sdk')
   for (const dir of candidates) {
-    if (findTuringSdkEntry(dir)) return dir
+    if (findTuringSdkEntry(dir)) {
+      if (readTuringSdkVariant(dir) === 'overseas') continue
+      return dir
+    }
   }
   return undefined
 }
@@ -100,13 +140,32 @@ function buildFetchScript(outJsonPath?: string, argOffset = 1): string {
     '  const native = path.join(sdkDir, "build", "Release", "turing_sdk.node");',
     '  const entry = fs.existsSync(shim) ? shim : (fs.existsSync(native) ? native : "");',
     '  if (!entry) { emit({ ok: false, error: "missing turing-sdk entry" }); process.exit(1); }',
+    '  const variantPath = path.join(sdkDir, "build", "Release", "turing-sdk-variant.json");',
+    '  if (fs.existsSync(variantPath)) {',
+    '    try {',
+    '      const vObj = JSON.parse(fs.readFileSync(variantPath, "utf8"));',
+    '      const variant = typeof vObj?.variant === "string" ? vObj.variant.trim().toLowerCase() : "";',
+    '      if (variant === "overseas" && (channel === 109144 || channel === 109137)) {',
+    '        emit({ ok: false, error: "SDK variant mismatch: overseas SDK cannot use domestic channel " + channel }); process.exit(1);',
+    '      }',
+    '      if (variant === "domestic" && (channel === 400111 || channel === 400101)) {',
+    '        emit({ ok: false, error: "SDK variant mismatch: domestic SDK cannot use overseas channel " + channel }); process.exit(1);',
+    '      }',
+    '    } catch {}',
+    '  }',
     '  const binding = require(entry);',
     '  if (typeof binding.isSupported === "function" && !binding.isSupported()) {',
     '    const why = typeof binding.getLoadError === "function" ? binding.getLoadError() : "unsupported";',
     '    emit({ ok: false, error: String(why) }); process.exit(1);',
     '  }',
-    '  binding.configure(channel, product, version);',
-    '  const token = await binding.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: false, includesDeviceInfo: true, timeoutMs });',
+    '  binding.configure(channel, product, version, false);',
+    '  const pump = setInterval(() => {}, 50);',
+    '  let token;',
+    '  try {',
+    '    token = await binding.fetchDeviceToken({ usingCachedMessage: true, includesOutdatedMessage: true, includesDeviceInfo: true, timeoutMs });',
+    '  } finally {',
+    '    clearInterval(pump);',
+    '  }',
     '  const clean = typeof token === "string" ? token.trim() : "";',
     '  if (!clean) { emit({ ok: false, error: "empty token" }); process.exit(1); }',
     '  emit({ ok: true, token: clean });',
@@ -128,46 +187,50 @@ function isInsideRoot(rootPath: string, candidatePath: string): boolean {
   return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)
 }
 
-/** 创建带 5 秒缓存的 `DEVICE_TOKEN_FILE` 文件/按号目录热读器。 */
+/** 创建带 5 秒缓存（上限 256 条）的 `DEVICE_TOKEN_FILE` 文件/按号目录热读器。 */
 export function createFileReader(filePath: string) {
   const cache = new Map<string, { at: number; result: DeviceTokenFileReadResult }>()
-  const readOne = (uid?: string): DeviceTokenFileReadResult => {
-    const forceReload = uid === '__flr_force_reload__'
-    if (forceReload) {
-      cache.clear()
-      return { configured: true }
+  const cacheSet = (key: string, value: { at: number; result: DeviceTokenFileReadResult }): void => {
+    if (cache.has(key)) {
+      cache.delete(key)
+    } else if (cache.size >= FILE_CACHE_MAX_ENTRIES) {
+      const oldest = cache.keys().next().value
+      if (oldest !== undefined) cache.delete(oldest)
     }
+    cache.set(key, value)
+  }
+  const readOne = (uid?: string): DeviceTokenFileReadResult => {
     const now = Date.now()
-    const key = uid?.trim() || '__default__'
+    const key = uid?.trim() ?? ''
     const hit = cache.get(key)
     if (hit && now - hit.at < FILE_CACHE_TTL_MS) return hit.result
 
     let resolvedPath = filePath
-    let result: DeviceTokenFileReadResult = { configured: true, sourcePath: filePath }
+    let result: DeviceTokenFileReadResult = { configured: true }
     try {
       const st = fs.statSync(filePath)
       if (st.isDirectory()) {
-        const trimmedUid = uid?.trim() ?? ''
-        if (trimmedUid !== '' && !SAFE_UID_PATTERN.test(trimmedUid)) {
-          result = { configured: true, sourcePath: filePath, error: '按号 uid 非法，拒绝读取令牌文件' }
-          cache.set(key, { at: now, result })
+        if (key !== '' && !SAFE_UID_PATTERN.test(key)) {
+          result = { configured: true, error: '按号 uid 非法，拒绝读取令牌文件' }
+          cacheSet(key, { at: now, result })
           return result
         }
-        const candidates = trimmedUid !== ''
-          ? [path.join(filePath, `${trimmedUid}.txt`), path.join(filePath, trimmedUid)]
+        const candidates = key !== ''
+          ? [path.join(filePath, `${key}.txt`), path.join(filePath, key)]
           : [path.join(filePath, 'default.txt')]
         const found = candidates.find((p) => {
           if (!isInsideRoot(filePath, p)) return false
           try {
             fs.lstatSync(p)
             return true
-          } catch {
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
             return false
           }
         })
         if (!found) {
-          result = { configured: true, sourcePath: filePath, error: trimmedUid !== '' ? `缺少按号令牌文件` : '' }
-          cache.set(key, { at: now, result })
+          result = { configured: true, error: key !== '' ? `缺少按号令牌文件` : '' }
+          cacheSet(key, { at: now, result })
           return result
         }
         resolvedPath = found
@@ -175,23 +238,21 @@ export function createFileReader(filePath: string) {
       // ⚠️ 用 lstat 而非 stat：符号链接可被指向目录外任意文件，必须显式拒绝。
       const fst = fs.lstatSync(resolvedPath)
       if (fst.isSymbolicLink()) {
-        result = { configured: true, sourcePath: resolvedPath, error: '令牌文件不允许是符号链接' }
+        result = { configured: true, error: '令牌文件不允许是符号链接' }
       } else if (!fst.isFile()) {
-        result = { configured: true, sourcePath: resolvedPath, error: '令牌路径不是普通文件' }
+        result = { configured: true, error: '令牌路径不是普通文件' }
       } else if (fst.size > FILE_MAX_BYTES) {
-        result = { configured: true, sourcePath: resolvedPath, error: `令牌文件过大（${fst.size} B > ${FILE_MAX_BYTES} B）` }
+        result = { configured: true, error: `令牌文件过大（${fst.size} B > ${FILE_MAX_BYTES} B）` }
       } else {
-        const raw = fs.readFileSync(resolvedPath, 'utf8').replace(/^\uFEFF/, '').trim()
-        const firstLine = raw.split(/\r?\n/)[0]?.trim() ?? ''
-        if (!firstLine) {
-          result = { configured: true, sourcePath: resolvedPath, error: '令牌文件为空' }
-        } else if (!isValidDeviceToken(firstLine) || firstLine.length > DEVICE_TOKEN_MAX_LEN) {
-          result = { configured: true, sourcePath: resolvedPath, error: '令牌格式非法（需为 <=4096 字节单行可见 ASCII）' }
+        const raw = fs.readFileSync(resolvedPath, 'utf8').trim()
+        if (!raw) {
+          result = { configured: true, error: '令牌文件为空' }
+        } else if (!isValidDeviceToken(raw)) {
+          result = { configured: true, error: `令牌格式非法（需为 <=${DEVICE_TOKEN_MAX_LEN} 字节单行可见 ASCII）` }
         } else {
           result = {
             configured: true,
-            sourcePath: resolvedPath,
-            token: firstLine,
+            token: raw,
             updatedAt: fst.mtimeMs,
             stale: now - fst.mtimeMs > DEVICE_TOKEN_STALE_MS,
           }
@@ -200,14 +261,13 @@ export function createFileReader(filePath: string) {
     } catch (err) {
       result = {
         configured: true,
-        sourcePath: resolvedPath,
-        error: err instanceof Error ? err.message : String(err),
+        error: (err as NodeJS.ErrnoException).code ?? '文件读取失败',
       }
     }
-    cache.set(key, { at: now, result })
+    cacheSet(key, { at: now, result })
     return result
   }
-  return readOne
+  return Object.assign(readOne, { clearCache: () => cache.clear() })
 }
 
 export interface NodeDeviceTokenRuntime {
@@ -217,11 +277,25 @@ export interface NodeDeviceTokenRuntime {
   dispose: () => void
 }
 
+/** 识别当前 Node 网关宿主机运行形态，供管理面板按平台适配设备令牌引导与状态展示。 */
+export function detectDeviceTokenHostRuntime(): DeviceTokenHostRuntime {
+  const hint = process.env.FLR_RUNTIME_HINT?.trim().toLowerCase()
+  if (hint === 'android-chroot') return 'android-chroot'
+  if (process.platform === 'win32') return 'windows'
+  if (process.platform === 'darwin') return 'macos'
+  if (isRunningInDocker()) return 'docker'
+  if (Boolean(process.env.ANDROID_ROOT) || fs.existsSync('/system/build.prop')) {
+    return 'android-chroot'
+  }
+  return 'linux'
+}
+
 /** 启动 Node.js 侧设备令牌运行时（文件热读 + Windows/Wine 自动刷票器）。 */
 export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime {
   configureDeviceTokenEnv({
-    staticToken: env.DEVICE_TOKEN,
+    staticToken: env.DEVICE_TOKEN ?? '',
     intlEnabled: parseEnabled(env.DEVICE_TOKEN_INTL, false),
+    maxAgeSeconds: resolveDeviceTokenMaxAgeSeconds(env),
   })
 
   const filePath = env.DEVICE_TOKEN_FILE?.trim() || ''
@@ -234,7 +308,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   const autoFlag = parseEnabled(env.DEVICE_TOKEN_AUTO, true)
   const explicitSdkDir = env.DEVICE_TOKEN_SDK_DIR?.trim() || ''
   const customNode = env.DEVICE_TOKEN_NODE?.trim() || ''
-  const autoSdkDir =
+  let autoSdkDir: string | undefined =
     !autoFlag
       ? undefined
       : explicitSdkDir
@@ -242,6 +316,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
         : !filePath
           ? detectWindowsWorkBuddySdkDir()
           : undefined
+  const canWinAutoDetect = process.platform === 'win32' && autoFlag && !explicitSdkDir && !filePath
 
   let timer: ReturnType<typeof setTimeout> | undefined
   let activeChild: ChildProcess | undefined
@@ -260,7 +335,6 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   const autoStatus: DeviceTokenAutoStatus = {
     enabled: Boolean(autoSdkDir),
     mode,
-    ...(autoSdkDir ? { sdkDir: autoSdkDir } : {}),
     lastAttemptAt: 0,
     lastSuccessAt: 0,
     nextAttemptAt: 0,
@@ -278,17 +352,43 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
   }
 
   const runOnce = async (): Promise<boolean> => {
-    if (disposed || !autoSdkDir) return false
+    if (disposed) return false
+    if (canWinAutoDetect) {
+      if (!autoSdkDir || !findTuringSdkEntry(autoSdkDir)) {
+        const detected = detectWindowsWorkBuddySdkDir()
+        if (!detected) {
+          autoSdkDir = undefined
+          autoStatus.enabled = false
+          autoStatus.mode = 'off'
+          autoStatus.nextAttemptAt = 0
+          autoStatus.lastError = ''
+          if (timer) {
+            clearTimeout(timer)
+            timer = undefined
+          }
+          return false
+        }
+        autoSdkDir = detected
+        autoStatus.enabled = true
+        autoStatus.mode = 'win-local'
+      }
+    }
+    if (!autoSdkDir) return false
     if (inflight) return inflight
 
+    const sdkDir = autoSdkDir
     inflight = (async () => {
       autoStatus.lastAttemptAt = Date.now()
       let tempDir = ''
       let tempScript = ''
       let tempOut = ''
       try {
-        if (!findTuringSdkEntry(autoSdkDir)) {
-          throw new Error(`SDK 目录缺少入口文件: ${autoSdkDir}`)
+        if (!findTuringSdkEntry(sdkDir)) {
+          throw new Error('SDK 目录缺少入口文件')
+        }
+        const variantCheck = validateTuringSdkVariant(sdkDir, DEFAULT_TURING_CHANNEL)
+        if (!variantCheck.ok) {
+          throw new Error(variantCheck.error)
         }
         const rawJson = await new Promise<string>((resolve, reject) => {
           let cmd = customNode || process.execPath
@@ -317,7 +417,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
             args = [
               customNode,
               toWinePath(tempScript),
-              toWinePath(autoSdkDir),
+              toWinePath(sdkDir),
               String(DEFAULT_TURING_CHANNEL),
               DEFAULT_TURING_PRODUCT,
               CLIENT_VERSION,
@@ -331,7 +431,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
             args = [
               '-e',
               buildFetchScript(),
-              autoSdkDir,
+              sdkDir,
               String(DEFAULT_TURING_CHANNEL),
               DEFAULT_TURING_PRODUCT,
               CLIENT_VERSION,
@@ -359,7 +459,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
           killTimer.unref?.()
 
           child.stdout?.on('data', (chunk: Buffer) => {
-            if (stdout.length < 16_384) stdout += chunk.toString('utf8')
+            if (stdout.length < CHILD_OUT_MAX_BYTES) stdout += chunk.toString('utf8')
           })
           child.stderr?.on('data', (chunk: Buffer) => {
             if (stderr.length < 2_048) stderr += chunk.toString('utf8')
@@ -376,7 +476,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
               // 读取 Wine 结果文件前同样校验：必须是普通文件（拒绝符号链接）且大小受限。
               try {
                 const outStat = fs.lstatSync(tempOut)
-                if (outStat.isFile() && !outStat.isSymbolicLink() && outStat.size <= 64 * 1024) {
+                if (outStat.isFile() && !outStat.isSymbolicLink() && outStat.size <= CHILD_OUT_MAX_BYTES) {
                   const fileOut = fs.readFileSync(tempOut, 'utf8')
                   if (fileOut.trim()) {
                     resolve(fileOut.trim())
@@ -395,6 +495,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
           })
         })
 
+        if (disposed) return false
         const parsed = JSON.parse(rawJson) as { ok?: boolean; token?: string; error?: string }
         if (!parsed.ok || !parsed.token) {
           throw new Error(parsed.error || 'SDK 未返回有效令牌')
@@ -412,7 +513,29 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
         return true
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err)
-        autoStatus.lastError = msg.slice(0, 200)
+        // Windows 自动探测模式下若原目录失效，允许重新探测或回落未就绪状态，避免永久锁死旧路径
+        if (canWinAutoDetect) {
+          const redetected = detectWindowsWorkBuddySdkDir()
+          if (!redetected) {
+            autoSdkDir = undefined
+            autoStatus.enabled = false
+            autoStatus.mode = 'off'
+            autoStatus.nextAttemptAt = 0
+            autoStatus.lastError = ''
+            if (timer) {
+              clearTimeout(timer)
+              timer = undefined
+            }
+            return false
+          }
+          if (redetected !== autoSdkDir) {
+            autoSdkDir = redetected
+            autoStatus.enabled = true
+            autoStatus.mode = 'win-local'
+          }
+        }
+        // 不在定时器的长期状态中保存子进程的异常原文。
+        autoStatus.lastError = classifyDeviceTokenAutoError(msg)
         scheduleNext(AUTO_RETRY_INTERVAL_MS)
         return false
       } finally {
@@ -430,31 +553,44 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
     return inflight
   }
 
-  if (autoSdkDir) {
+  if (autoSdkDir || canWinAutoDetect) {
     registerDeviceTokenAutoController({
       getStatus: () => ({ ...autoStatus }),
       triggerRefresh: runOnce,
     })
-    // 启动立即后台取第一枚令牌（不阻塞 HTTP 监听）
-    void runOnce()
+    if (autoSdkDir) {
+      // 启动立即后台取第一枚令牌（不阻塞 HTTP 监听）
+      void runOnce()
+    }
   } else {
     registerDeviceTokenAutoController(undefined)
   }
 
+  const hostRuntime = detectDeviceTokenHostRuntime()
+  registerDeviceTokenHostInfo(() => ({
+    runtime: hostRuntime,
+    canAutoDetectWin: canWinAutoDetect,
+    sdkDetected: Boolean(autoSdkDir),
+  }))
+
   const label = filePath
-    ? `文件热读 (${filePath})${autoSdkDir ? ` + 自动供给 (${mode})` : ''}`
+    ? `文件热读${autoSdkDir ? ` + 自动供给 (${mode})` : ''}`
     : autoSdkDir
       ? mode === 'win-local'
-        ? '本机 WorkBuddy 自动探测'
+        ? '本机国服 WorkBuddy 自动探测'
         : `内置自动供给 (${mode})`
       : env.DEVICE_TOKEN?.trim()
         ? '静态环境变量'
-        : '未配置（可在面板推送或配置 DEVICE_TOKEN_FILE）'
+        : canWinAutoDetect
+          ? '未检测到国服 WorkBuddy（安装 www.workbuddy.cn 客户端即可免配置自动刷票，无需打开/登录）'
+          : '未配置（可在面板推送或配置 DEVICE_TOKEN_FILE）'
 
   return {
     label,
     dispose: () => {
+      if (disposed) return
       disposed = true
+      configureDeviceTokenEnv({ staticToken: '', intlEnabled: false, maxAgeSeconds: 0 })
       if (timer) {
         clearTimeout(timer)
         timer = undefined
@@ -469,6 +605,7 @@ export function installNodeDeviceTokenRuntime(env: Env): NodeDeviceTokenRuntime 
       }
       registerDeviceTokenFileReader(undefined)
       registerDeviceTokenAutoController(undefined)
+      registerDeviceTokenHostInfo(undefined)
       clearDeviceToken({ all: true })
     },
   }

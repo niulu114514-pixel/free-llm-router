@@ -5,6 +5,7 @@
  */
 
 import { resolveUpstream, type Env } from '../env.js'
+import { resolveEffectiveCredits } from '../pool/expiry.js'
 import { isActive, type AccountState } from '../pool/state.js'
 import { DEFAULT_PROVIDER } from '../providers/index.js'
 import { catalogHeaders } from '../upstream/headers.js'
@@ -113,9 +114,11 @@ export async function pickCredential(
     .sort((a, b) => {
       if (a.tier !== b.tier) return a.tier - b.tier
       if (a.tier === 0) {
-        const expDiff = (b.account.creditsExpiring ?? 0) - (a.account.creditsExpiring ?? 0)
+        const effA = resolveEffectiveCredits(a.account, now)
+        const effB = resolveEffectiveCredits(b.account, now)
+        const expDiff = effB.expiring - effA.expiring
         if (expDiff !== 0) return expDiff
-        const credDiff = (b.account.credits ?? 0) - (a.account.credits ?? 0)
+        const credDiff = effB.credits - effA.credits
         if (credDiff !== 0) return credDiff
       }
       return a.index - b.index
@@ -300,11 +303,19 @@ export const NON_CHAT_MODEL_IDS: ReadonlySet<string> = new Set([
   'kling-video-v3',
 ])
 
-/** 已知非对话模型的 ID 前缀黑名单（补全/内部路由占位模型）。 */
+/** 已知非对话模型的 ID 前缀黑名单（补全/内部路由占位及图像/视频媒体模型）。 */
 export const NON_CHAT_MODEL_PREFIXES: readonly string[] = [
   'codewise-',
   'completion-',
   'default-',
+  'minimax-video-',
+  'kling-video-',
+  'pixverse-video-',
+  'hy-image-',
+  'hunyuan-image-',
+  'minimax-image-',
+  'kling-image-',
+  'custom-model-happywan',
 ]
 
 /** 已知非对话模型的 ID 后缀黑名单（图像与代码补全模型）。 */
@@ -357,6 +368,7 @@ export function isNonChatModel(raw: string | Record<string, unknown>): boolean {
   // 仅丢 `-x` 内部实验变体，明确保留 `-sg` 区域变体
   if (lower.endsWith('-x')) return true
   if (typeof raw !== 'string') {
+    if (raw.videoGeneration === true || raw.imageGeneration === true) return true
     for (const tag of collectModelTags(raw)) {
       if (MEDIA_TAGS.has(tag)) return true
     }

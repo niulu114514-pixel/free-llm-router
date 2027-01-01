@@ -61,7 +61,17 @@ import {
   useToggleAccount,
 } from '@/lib/queries'
 import { toast } from 'sonner'
-import { accountStatus, fmtRemaining, recoveryText, STATUS_META, type AccountStatus } from '@/lib/status'
+import {
+  accountStatus,
+  effectiveAvailableCredits,
+  effectiveExpiringCredits,
+  fmtRemaining,
+  isExpiringAlreadyExpired,
+  isStandardCreditAccount,
+  recoveryText,
+  STATUS_META,
+  type AccountStatus,
+} from '@/lib/status'
 import type { Account, PinMode, Provider, Realm } from '@/lib/types'
 import { cn, fmtInt, fmtRelative } from '@/lib/utils'
 import { AddAccountDialog } from './AddAccountDialog'
@@ -270,18 +280,21 @@ export function ProvidersPage() {
   const withAccounts = activeProviders.length
   const providerList = showEmpty ? sortSeed : activeProviders
 
-  const totalExpiring = useMemo(
-    () => (accounts.data ?? []).reduce((sum, a) => sum + (a.creditsExpiring ?? 0), 0),
-    [accounts.data],
-  )
-  const earliestExpiryTs = useMemo(
-    () =>
-      (accounts.data ?? []).reduce((min, a) => {
-        if (!a.creditsEarliestExpiry || a.creditsEarliestExpiry <= Date.now()) return min
-        return min === 0 ? a.creditsEarliestExpiry : Math.min(min, a.creditsEarliestExpiry)
-      }, 0),
-    [accounts.data],
-  )
+  const { totalExpiring, earliestExpiryTs } = useMemo(() => {
+    const now = Date.now()
+    let total = 0
+    let earliest = 0
+    for (const a of accounts.data ?? []) {
+      // 停用、待重登、非标准 credit 单位及已过期的临时额度不计入「临期积分总计」
+      if (a.disabled || a.needsRelogin || !isStandardCreditAccount(a)) continue
+      const exp = effectiveExpiringCredits(a, now)
+      if (exp <= 0) continue
+      total += exp
+      const ts = a.creditsEarliestExpiry ?? 0
+      if (ts > now) earliest = earliest === 0 ? ts : Math.min(earliest, ts)
+    }
+    return { totalExpiring: total, earliestExpiryTs: earliest }
+  }, [accounts.data])
 
   return (
     <>
@@ -406,7 +419,7 @@ export function ProvidersPage() {
                   onChange={(e) => setQ(e.target.value)}
                   aria-label="搜索昵称、UID 或供应商"
                   placeholder="搜索昵称 / UID / 供应商"
-                  className="h-8 pl-8 text-[13px]"
+                  className="h-8 pl-8 text-[16px] sm:text-[13px]"
                 />
               </div>
               <Segmented<Filter>
@@ -607,7 +620,8 @@ export function ProvidersPage() {
               providerList.map((p) => {
                 const list = byProvider.get(p.id) ?? []
                 const ok = list.filter((a) => accountStatus(a) === 'ok').length
-                const sumCredits = list.reduce((s, a) => s + Math.max(0, a.credits || 0), 0)
+                const now = Date.now()
+                const sumCredits = list.reduce((s, a) => s + effectiveAvailableCredits(a, now), 0)
                 const pin = pins.data?.find((x) => x.provider === p.id)
                 const balanceTip = providerBalanceHint(p)
                 return (
@@ -831,6 +845,8 @@ export function AccountsTable({
   const [confirm, setConfirm] = useState<Account | null>(null)
   /** 正在编辑防封设置的账号（null = 弹窗关闭）。 */
   const [safetyFor, setSafetyFor] = useState<Account | null>(null)
+  /** 正在查看逐日过期积分明细的账号（null = 弹窗关闭）。 */
+  const [expiryFor, setExpiryFor] = useState<Account | null>(null)
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set())
   /** 点击积分表头 `?` 展开/收起余额口径说明（照顾移动端无法 hover title 的场景）。 */
@@ -871,13 +887,16 @@ export function AccountsTable({
         if (lb.length !== la.length) return lb.length - la.length
         return ka.localeCompare(kb)
       })
-      .map(([id, items]) => ({
-        id,
-        name: providerName ? providerName(id) : id,
-        items,
-        ok: items.filter((a) => accountStatus(a) === 'ok').length,
-        credits: items.reduce((sum, a) => sum + (Number.isFinite(a.credits) ? a.credits : 0), 0),
-      }))
+      .map(([id, items]) => {
+        const now = Date.now()
+        return {
+          id,
+          name: providerName ? providerName(id) : id,
+          items,
+          ok: items.filter((a) => accountStatus(a) === 'ok').length,
+          credits: items.reduce((sum, a) => sum + effectiveAvailableCredits(a, now), 0),
+        }
+      })
   }, [groupByProvider, rows, providerOrder, providerName])
 
   // 分组视图下已由分组头明确标出供应商，不再重复渲染供应商列，省出横向空间
@@ -1143,7 +1162,7 @@ export function AccountsTable({
                 <TD>
                   <div className="flex max-w-48 min-w-0 items-center gap-1.5 font-medium">
                     <span className="min-w-0 truncate" title={a.nickname}>{a.nickname || '未命名'}</span>
-                    {mode && <PinBadge mode={mode} />}
+                    {mode && <PinBadge mode={mode} onClear={() => pinTo(a, null)} clearing={setPin.isPending} />}
                   </div>
                   <div className="flex items-center gap-2">
                     <div
@@ -1160,9 +1179,11 @@ export function AccountsTable({
                       title="探测该账号当前是否可用（会真实打一次上游，消耗极少配额）"
                       className="text-muted-foreground hover:text-foreground shrink-0 cursor-pointer text-[11px] underline decoration-dotted transition-opacity sm:opacity-0 sm:group-hover:opacity-100 sm:focus-visible:opacity-100"
                       onClick={() => probe.mutate({ uid: a.uid, realm: a.realm })}
-                      disabled={probe.isPending}
+                      disabled={probe.isPending && probe.variables?.uid === a.uid && probe.variables?.realm === a.realm}
                     >
-                      {probe.isPending ? '探测中…' : '探测'}
+                      {probe.isPending && probe.variables?.uid === a.uid && probe.variables?.realm === a.realm
+                        ? '探测中…'
+                        : '探测'}
                     </button>
                   </div>
                 </TD>
@@ -1236,6 +1257,14 @@ export function AccountsTable({
                   const prov = providerMap.get(a.provider)
                   const canBalance = prov ? prov.capabilities.balance : true
                   const tip = providerBalanceHint(prov)
+                  const now = Date.now()
+                  const expiredTemp = isExpiringAlreadyExpired(a, now)
+                  const availCredits = effectiveAvailableCredits(a, now)
+                  const effExpiring = effectiveExpiringCredits(a, now)
+                  const isRefreshingRow =
+                    balance.isPending &&
+                    balance.variables?.uid === a.uid &&
+                    balance.variables?.realm === a.realm
                   if (!canBalance) {
                     return (
                       <TD className="text-right whitespace-nowrap" title={tip}>
@@ -1244,21 +1273,23 @@ export function AccountsTable({
                       </TD>
                     )
                   }
-                  if (a.credits <= 0) {
+                  if (availCredits <= 0) {
                     return (
                       <TD className="text-right whitespace-nowrap" title={tip}>
                         <div className="text-muted-foreground font-sans font-medium tabular-nums">0</div>
                         <div className="mt-0.5 flex items-center justify-end gap-1.5 text-[10.5px] font-normal whitespace-nowrap">
-                          <span className="text-muted-foreground">无额度或未刷新</span>
+                          <span className="text-muted-foreground">
+                            {expiredTemp ? '已忽略过期临时额度' : '无额度或未刷新'}
+                          </span>
                           {!a.disabled && (
                             <button
                               type="button"
-                              disabled={balance.isPending}
+                              disabled={isRefreshingRow}
                               onClick={() => balance.mutate(a)}
                               className="text-primary hover:underline cursor-pointer disabled:opacity-50"
                               title="立即从上游刷新该账号余额"
                             >
-                              刷新
+                              {isRefreshingRow ? '刷新中…' : '刷新'}
                             </button>
                           )}
                         </div>
@@ -1267,22 +1298,46 @@ export function AccountsTable({
                   }
                   return (
                     <TD className="tabular text-right whitespace-nowrap" title={tip}>
-                      <div className="font-sans font-medium text-foreground tabular-nums">{fmtInt(a.credits)}</div>
-                      {(a.creditsExpiring ?? 0) > 0 ? (
+                      <div className="font-sans font-medium text-foreground tabular-nums">{fmtInt(availCredits)}</div>
+                      {expiredTemp ? (
                         <div
-                          className="mt-0.5 flex items-center justify-end gap-1 text-[11px] font-normal whitespace-nowrap text-amber-500"
-                          title={a.creditsEarliestExpiry ? `最早到期时刻：${new Date(a.creditsEarliestExpiry).toLocaleString()}` : ''}
+                          className="text-muted-foreground mt-0.5 text-[10.5px] font-normal whitespace-nowrap"
+                          title={a.creditsEarliestExpiry ? `原临时额度 ${fmtInt(a.creditsExpiring ?? 0)} 已于 ${new Date(a.creditsEarliestExpiry).toLocaleString()} 过期，已实时剔除` : '已实时剔除过期临时额度'}
                         >
-                          <span className="font-sans tabular-nums">临期 {fmtInt(a.creditsExpiring ?? 0)}</span>
-                          {a.creditsEarliestExpiry && a.creditsEarliestExpiry > Date.now() && (
-                            <span className="text-[10px] whitespace-nowrap text-muted-foreground">
-                              · {fmtRelative(a.creditsEarliestExpiry)}到期
-                            </span>
-                          )}
+                          已忽略过期临时额度
                         </div>
-                      ) : (
-                        <div className="mt-0.5 text-[10.5px] font-normal whitespace-nowrap text-muted-foreground">常规额度</div>
-                      )}
+                      ) : (() => {
+                        const futureTimed = Math.min(
+                          availCredits,
+                          (a.timedBuckets ?? []).reduce((s, b) => s + (b.expiry > now && b.amount > 0 ? b.amount : 0), 0),
+                        )
+                        if (effExpiring > 0 || futureTimed > 0) {
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => setExpiryFor(a)}
+                              className="ml-auto mt-0.5 flex cursor-pointer items-center justify-end gap-1 text-[11px] font-normal whitespace-nowrap text-amber-600 transition hover:underline dark:text-amber-500"
+                              title="点击查看该账号全部限时包的逐日到期明细"
+                            >
+                              {effExpiring > 0 ? (
+                                <>
+                                  <span className="font-sans tabular-nums">临期 {fmtInt(effExpiring)}</span>
+                                  {a.creditsEarliestExpiry && a.creditsEarliestExpiry > now && (
+                                    <span className="text-muted-foreground text-[10px] whitespace-nowrap">
+                                      · {fmtRelative(a.creditsEarliestExpiry, now)}到期
+                                    </span>
+                                  )}
+                                </>
+                              ) : (
+                                <span className="font-sans tabular-nums">
+                                  限时 {fmtInt(futureTimed)} · 明细
+                                </span>
+                              )}
+                            </button>
+                          )
+                        }
+                        return <div className="mt-0.5 text-[10.5px] font-normal whitespace-nowrap text-muted-foreground">常规额度</div>
+                      })()}
                     </TD>
                   )
                 })()}
@@ -1301,13 +1356,21 @@ export function AccountsTable({
                     </MenuTrigger>
                     <MenuContent className="min-w-56">
                       <MenuLabel>指定账号</MenuLabel>
-                      <MenuItem active={mode === 'only'} onSelect={() => pinTo(a, 'only')}>
+                      <MenuItem active={mode === 'only'} onSelect={() => pinTo(a, mode === 'only' ? null : 'only')}>
                         <Pin strokeWidth={1.75} />
-                        <PinOption title="只用这个账号" desc="不可用时直接报错，不换号" checked={mode === 'only'} />
+                        <PinOption
+                          title="只用这个账号"
+                          desc={mode === 'only' ? '再次点击取消，恢复自动选号' : '不可用时直接报错，不换号'}
+                          checked={mode === 'only'}
+                        />
                       </MenuItem>
-                      <MenuItem active={mode === 'prefer'} onSelect={() => pinTo(a, 'prefer')}>
+                      <MenuItem active={mode === 'prefer'} onSelect={() => pinTo(a, mode === 'prefer' ? null : 'prefer')}>
                         <Star strokeWidth={1.75} />
-                        <PinOption title="优先用这个账号" desc="不可用时自动换号" checked={mode === 'prefer'} />
+                        <PinOption
+                          title="优先用这个账号"
+                          desc={mode === 'prefer' ? '再次点击取消，恢复自动选号' : '不可用时自动换号'}
+                          checked={mode === 'prefer'}
+                        />
                       </MenuItem>
                       {mode && (
                         <MenuItem onSelect={() => pinTo(a, null)}>
@@ -1453,7 +1516,82 @@ export function AccountsTable({
       </Dialog>
 
       <AccountSafetyDialog account={safetyFor} onClose={() => setSafetyFor(null)} />
+      <AccountExpiryDialog account={expiryFor} onClose={() => setExpiryFor(null)} />
     </>
+  )
+}
+
+/** 单个账号全部限时包的逐日到期明细弹窗（按 UTC+8 自然日汇总）。 */
+function AccountExpiryDialog({ account, onClose }: { account: Account | null; onClose: () => void }) {
+  const rows = useMemo(() => {
+    if (!account) return []
+    const now = Date.now()
+    const CST_OFFSET = 8 * 3_600_000
+    const DAY_MS = 86_400_000
+    const fmtDay = (ms: number) => new Date(ms + CST_OFFSET).toISOString().slice(0, 10)
+    const today = fmtDay(now)
+    const todayStartMs = Date.parse(`${today}T00:00:00+08:00`)
+    const source =
+      Array.isArray(account.timedBuckets) && account.timedBuckets.length > 0
+        ? account.timedBuckets
+        : account.expiryBuckets ?? []
+    const sorted = [...source]
+      .filter((b) => Number.isFinite(b.expiry) && b.expiry > now && Number.isFinite(b.amount) && b.amount > 0)
+      .sort((a, b) => a.expiry - b.expiry)
+    let cap = effectiveAvailableCredits(account, now)
+    const byDay = new Map<string, number>()
+    for (const b of sorted) {
+      if (cap <= 0) break
+      const take = Math.min(b.amount, cap)
+      cap = Math.round((cap - take) * 1e6) / 1e6
+      const day = fmtDay(b.expiry)
+      byDay.set(day, Math.round(((byDay.get(day) ?? 0) + take) * 1e6) / 1e6)
+    }
+    return [...byDay.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([day, amount]) => {
+        const daysLeft = Math.max(0, Math.round((Date.parse(`${day}T00:00:00+08:00`) - todayStartMs) / DAY_MS))
+        return { day, daysLeft, amount }
+      })
+  }, [account])
+
+  const total = rows.reduce((s, r) => s + r.amount, 0)
+
+  return (
+    <Dialog
+      open={account !== null}
+      onOpenChange={(o) => !o && onClose()}
+      title={account ? `${account.nickname || account.uid} · 限时积分到期明细` : '限时积分到期明细'}
+      description="按 UTC+8 自然日汇总该账号全部未过期限时包（已排除 >366 天永久包，受当前有效余额封顶）。"
+    >
+      <div className="space-y-2">
+        {rows.length === 0 ? (
+          <div className="text-muted-foreground py-6 text-center text-xs">
+            当前没有可显示的未过期限时包明细
+          </div>
+        ) : (
+          <div className="divide-y rounded-lg border">
+            {rows.map((r) => (
+              <div key={r.day} className="flex items-center justify-between gap-3 px-3.5 py-2.5 text-xs">
+                <div className="flex items-center gap-2">
+                  <span className="font-sans font-medium tabular-nums">{r.day}</span>
+                  <Badge tone={r.daysLeft <= 1 ? 'danger' : r.daysLeft <= 7 ? 'warning' : 'neutral'} className="h-[18px] px-1.5 text-[10.5px]">
+                    {r.daysLeft <= 0 ? '今天到期' : r.daysLeft === 1 ? '明天到期' : `${r.daysLeft} 天后`}
+                  </Badge>
+                </div>
+                <span className="font-sans text-[13px] font-semibold tabular-nums">{fmtInt(r.amount)}</span>
+              </div>
+            ))}
+          </div>
+        )}
+        {rows.length > 0 && (
+          <div className="text-muted-foreground flex items-center justify-between px-1 pt-1 text-xs">
+            <span>共 {fmtInt(rows.length)} 个到期日</span>
+            <span className="text-foreground font-sans font-semibold tabular-nums">合计 {fmtInt(total)}</span>
+          </div>
+        )}
+      </div>
+    </Dialog>
   )
 }
 

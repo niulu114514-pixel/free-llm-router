@@ -44,6 +44,14 @@
  */
 
 import { BURN_SAMPLE_LIMIT, type BalanceSample } from './burn-rate.js'
+import {
+  type BalanceUnit,
+  type ExpiryBucket,
+  MAX_TIMED_BUCKETS,
+  normalizeExpiryRounding,
+  resolveEffectiveCredits,
+  round6,
+} from './expiry.js'
 
 /** 冷却种类。`hard` 是余额耗尽（到次日 04:00），`soft` 是可恢复的限流。 */
 export type CoolKind = '' | 'soft' | 'hard'
@@ -168,6 +176,8 @@ export interface AccountState {
   until: number
   /** 冷却种类。 */
   coolKind: CoolKind
+  /** 本次硬冷却尚未收到后续余额写入时的起点，按落盘顺序在下一次刷新时移除。 */
+  hardBalancePendingSince?: number
   /** 连续软冷却次数，驱动指数退避。`NoteSuccess` 清零。 */
   softStreak: number
   /** 模型级冷却表。 */
@@ -234,6 +244,8 @@ export interface AccountState {
   successCount: number
   errTotal: number
   lastSuccess: number
+  /** 最近一次实际扣费的时刻，免费请求不推进此时间。 */
+  lastChargeAt?: number
   lastErr: number
   /**
    * 「最近很慢」的标记截止时刻（epoch ms，0 = 没标记）。
@@ -264,10 +276,26 @@ export interface AccountState {
 
   // ── 积分快照 ──
   credits: number
+  /** 倒流批次的完整展示观测，与用于调度、扣费和解冻的主余额分开保存。 */
+  displayBalance?: {
+    credits: number
+    creditsExpiring: number
+    creditsEarliestExpiry: number
+    balanceUnit: BalanceUnit
+    expiryBuckets: ExpiryBucket[]
+  }
   /** 快过期积分子集（`credits` 的子集）。 */
   creditsExpiring: number
   /** 最早到期时刻（epoch ms）。 */
   creditsEarliestExpiry: number
+  /** 余额统计与展示口径单位（如 credit / token / percent / usd）。 */
+  balanceUnit?: BalanceUnit
+  /** 有效到期批次桶（按到期时刻升序，最多 8 桶），供跨到期时刻未刷新时实时扣减过期临时额度。 */
+  expiryBuckets?: ExpiryBucket[]
+  /** 全量限时包到期批次桶（8~366 天同样保留，最多 90 桶），仅供按天过期日历展示，不参与 7 天调度。 */
+  timedBuckets?: ExpiryBucket[]
+  /** CodeArts 原始申报额中由首批承担的舍入差，独立于正额批次。 */
+  expiryRounding?: ExpiryBucket
   /**
    * 最近 {@link BURN_SAMPLE_LIMIT} 次余额采样（升序，末位最新）。
    *
@@ -327,6 +355,8 @@ export interface AccountState {
   nonRenewable?: boolean
   /** refresh token 明确遭遇 `invalid_grant` / `revoked`（多端并发刷新或异地重登导致）。 */
   refreshRevoked?: boolean
+  /** 续期响应属于另一账号，必须人工重登。不能计为上游吊销。 */
+  refreshIdentityMismatch?: boolean
   /** 最近一次持久化鉴权/续期失败诊断原文（上限 500 字符，成功刷新或请求恢复后清零）。 */
   lastAuthError?: string
   /** 最近一次持久化鉴权/续期失败时刻（epoch ms）。 */
@@ -343,6 +373,11 @@ export interface AccountState {
   refreshFailSameStreak?: number
   /** `ceiling` 策略的独立周期高水位基线（不随 6 条采样窗口滚出而失忆）。 */
   ceilingPeakCredits?: number
+  /** 峰值中仍可自然到期的余额。空数组表示已知无临期，缺省表示旧版未记录。 */
+  ceilingPeakExpiryBuckets?: ExpiryBucket[]
+  ceilingPeakExpiryRounding?: ExpiryBucket
+  /** 复活或重置水位的时刻，恢复峰值批次时不得引用此前的余额快照。 */
+  ceilingPeakResetAt?: number
 }
 
 /**
@@ -451,11 +486,53 @@ function normalizeSamples(raw: unknown): BalanceSample[] {
     if (typeof s.credits !== 'number' || !Number.isFinite(s.credits)) continue
     if (s.at < previous) ordered = false
     previous = s.at
-    out.push({ at: s.at, credits: s.credits })
+    const sample: BalanceSample = { at: s.at, credits: s.credits }
+    if (Array.isArray(s.expiryBuckets)) sample.expiryBuckets = normalizeExpiryBuckets(s.expiryBuckets) ?? []
+    const rounding = normalizeExpiryRounding(s.expiryRounding)
+    if (rounding) sample.expiryRounding = rounding
+    out.push(sample)
   }
   // 升序：判定依赖「窗口内首/尾」，顺序不可信就必须先排好。
   if (!ordered) out.sort((a, b) => a.at - b.at)
   return out.length > BURN_SAMPLE_LIMIT ? out.slice(-BURN_SAMPLE_LIMIT) : out
+}
+
+/** 归一到期批次桶：丢弃非有限/非正值，按到期时刻升序并截断至指定上限。 */
+function normalizeExpiryBuckets(raw: unknown, maxBuckets = 8): ExpiryBucket[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const out: ExpiryBucket[] = []
+  for (const item of raw) {
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const b = item as Record<string, unknown>
+    if (typeof b.expiry !== 'number' || !Number.isFinite(b.expiry) || Math.trunc(b.expiry) <= 0) continue
+    if (typeof b.amount !== 'number' || !Number.isFinite(b.amount) || b.amount <= 0) continue
+    out.push({
+      expiry: Math.trunc(b.expiry),
+      amount: round6(b.amount),
+    })
+  }
+  if (out.length === 0) return undefined
+  out.sort((a, b) => a.expiry - b.expiry)
+  return out.length > maxBuckets ? out.slice(0, maxBuckets) : out
+}
+
+function parseBalanceUnit(raw: unknown): BalanceUnit | undefined {
+  if (raw === 'credit' || raw === 'token' || raw === 'percent' || raw === 'usd') return raw
+  return undefined
+}
+
+function normalizeDisplayBalance(raw: unknown): AccountState['displayBalance'] {
+  if (!raw || typeof raw !== 'object') return undefined
+  const b = raw as Record<string, unknown>
+  const balanceUnit = parseBalanceUnit(b.balanceUnit)
+  if (!balanceUnit || typeof b.credits !== 'number' || !Number.isFinite(b.credits) ||
+      typeof b.creditsExpiring !== 'number' || !Number.isFinite(b.creditsExpiring) ||
+      typeof b.creditsEarliestExpiry !== 'number' || !Number.isFinite(b.creditsEarliestExpiry)) return undefined
+  return {
+    credits: round6(b.credits), creditsExpiring: round6(b.creditsExpiring),
+    creditsEarliestExpiry: Math.max(0, Math.trunc(b.creditsEarliestExpiry)),
+    balanceUnit, expiryBuckets: normalizeExpiryBuckets(b.expiryBuckets) ?? [],
+  }
 }
 
 /**
@@ -470,7 +547,7 @@ function normalizeSamples(raw: unknown): BalanceSample[] {
  * 故每次从存储读出都过一遍这里，显式补默认值。
  * 这与本项目「不静默接受坏数据」的纪律一致：宁可在这里补，也不要在业务逻辑里猜。
  */
-export function normalizeAccountState(raw: unknown): AccountState | undefined {
+export function normalizeAccountState(raw: unknown, storedRealm?: string): AccountState | undefined {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return undefined
   const o = raw as Record<string, unknown>
   const uid = typeof o.uid === 'string' ? o.uid : ''
@@ -479,7 +556,8 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
   const base = createAccountState({
     uid,
     nickname: typeof o.nickname === 'string' ? o.nickname : '',
-    realm: typeof o.realm === 'string' ? o.realm : 'cn',
+    // 旧 JSON 可能缺少或误存分片，读库时以复合主键中的分片为准。
+    realm: typeof storedRealm === 'string' && storedRealm !== '' ? storedRealm : (typeof o.realm === 'string' ? o.realm : 'cn'),
     // ⚠️ 缺省供应商为国内版默认供应商 buddy
     provider: typeof o.provider === 'string' && o.provider !== '' ? o.provider : 'buddy',
   })
@@ -490,6 +568,9 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
   const bool = (k: string, d: boolean): boolean => (typeof o[k] === 'boolean' ? (o[k] as boolean) : d)
   const obj = <T>(k: string, d: T): T =>
     o[k] !== null && typeof o[k] === 'object' && !Array.isArray(o[k]) ? (o[k] as T) : d
+  const displayBalance = normalizeDisplayBalance(o.displayBalance)
+  const expiryRounding = normalizeExpiryRounding(o.expiryRounding)
+  const ceilingPeakExpiryRounding = normalizeExpiryRounding(o.ceilingPeakExpiryRounding)
 
   return {
     ...base,
@@ -497,6 +578,8 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     reason: str('reason', base.reason),
     until: num('until', base.until),
     coolKind: str('coolKind', base.coolKind) as AccountState['coolKind'],
+    ...(o.coolKind === 'hard' && typeof o.hardBalancePendingSince === 'number' && Number.isFinite(o.hardBalancePendingSince)
+      ? { hardBalancePendingSince: o.hardBalancePendingSince } : {}),
     softStreak: num('softStreak', base.softStreak),
     modelCooldowns: obj('modelCooldowns', base.modelCooldowns),
     modelConfirm: obj('modelConfirm', base.modelConfirm),
@@ -515,15 +598,23 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
     successCount: num('successCount', base.successCount),
     errTotal: num('errTotal', base.errTotal),
     lastSuccess: num('lastSuccess', base.lastSuccess),
+    ...(typeof o.lastChargeAt === 'number' && Number.isFinite(o.lastChargeAt) ? { lastChargeAt: o.lastChargeAt } : {}),
     lastErr: num('lastErr', base.lastErr),
     // ⚠️ 必须显式列出（本函数逐字段重建）：漏了它，`noteSlow` 写进去的标记读回来就没了
     slowUntil: num('slowUntil', base.slowUntil ?? 0),
     lastCheckinDay: str('lastCheckinDay', base.lastCheckinDay),
     tokenUsage: obj('tokenUsage', base.tokenUsage),
     modelCosts: obj('modelCosts', base.modelCosts),
-    credits: num('credits', base.credits),
+    // 兼容仅拆出可信数值的旧记录，原单位和到期桶均属于该数值。
+    credits: num('settledCredits', num('credits', base.credits)),
+    ...(displayBalance ? { displayBalance } : {}),
+    ...(expiryRounding ? { expiryRounding } : {}),
+    ...(ceilingPeakExpiryRounding ? { ceilingPeakExpiryRounding } : {}),
     creditsExpiring: num('creditsExpiring', base.creditsExpiring),
     creditsEarliestExpiry: num('creditsEarliestExpiry', base.creditsEarliestExpiry),
+    ...(parseBalanceUnit(o.balanceUnit) !== undefined ? { balanceUnit: parseBalanceUnit(o.balanceUnit)! } : {}),
+    ...(normalizeExpiryBuckets(o.expiryBuckets) !== undefined ? { expiryBuckets: normalizeExpiryBuckets(o.expiryBuckets)! } : {}),
+    ...(normalizeExpiryBuckets(o.timedBuckets, MAX_TIMED_BUCKETS) !== undefined ? { timedBuckets: normalizeExpiryBuckets(o.timedBuckets, MAX_TIMED_BUCKETS)! } : {}),
     // ⚠️ 旧数据（升级前）没有该字段 ⇒ `[]`。补空是**必须**的：`undefined` 会让
     // `appendBalanceSample` 的展开抛 `TypeError`（整个余额刷新路径 500）。
     samples: normalizeSamples(o.samples),
@@ -552,6 +643,7 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
       : {}),
     ...(o.nonRenewable === true ? { nonRenewable: true } : {}),
     ...(o.refreshRevoked === true ? { refreshRevoked: true } : {}),
+    ...(o.refreshIdentityMismatch === true ? { refreshIdentityMismatch: true } : {}),
     ...(typeof o.lastManualCheckinDay === 'string' && o.lastManualCheckinDay.trim() !== ''
       ? { lastManualCheckinDay: o.lastManualCheckinDay.trim() }
       : {}),
@@ -587,6 +679,12 @@ export function normalizeAccountState(raw: unknown): AccountState | undefined {
       : {}),
     ...(typeof o.ceilingPeakCredits === 'number' && Number.isFinite(o.ceilingPeakCredits) && o.ceilingPeakCredits >= 0
       ? { ceilingPeakCredits: o.ceilingPeakCredits }
+      : {}),
+    ...(Array.isArray(o.ceilingPeakExpiryBuckets)
+      ? { ceilingPeakExpiryBuckets: normalizeExpiryBuckets(o.ceilingPeakExpiryBuckets) ?? [] }
+      : {}),
+    ...(typeof o.ceilingPeakResetAt === 'number' && Number.isFinite(o.ceilingPeakResetAt)
+      ? { ceilingPeakResetAt: Math.trunc(o.ceilingPeakResetAt) }
       : {}),
   }
 }
@@ -796,6 +894,7 @@ export interface AccountDiagnosis {
     breaker: DimensionView
     degrade: DimensionView
     restricted: DimensionView
+    refreshBackoff: DimensionView
   }
   counters: {
     fails: number
@@ -849,6 +948,11 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
   const breaker = dimensionOf(state.breakerUntil, now, '连续失败熔断')
   const degrade = dimensionOf(state.degradeUntil, now, '连续业务失败降权')
   const restricted = dimensionOf(state.restrictedUntil, now, '上游标记账号受限（11140）')
+  const refreshBackoffReason =
+    state.refreshBackoffKind === 'post_refresh_401'
+      ? '刚续期后偶发 401 退避中'
+      : '非吊销续期失败退避中'
+  const refreshBackoff = dimensionOf(state.refreshBackoffUntil ?? 0, now, refreshBackoffReason)
 
   const modelCooldowns: ModelDimensionView[] = Object.entries(state.modelCooldowns)
     .map(([model, mc]) => {
@@ -872,6 +976,7 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
   if (breaker.active) blockedBy.push('breaker')
   if (degrade.active) blockedBy.push('degrade')
   if (restricted.active) blockedBy.push('restricted')
+  if (refreshBackoff.active) blockedBy.push('refresh_backoff')
 
   /**
    * `healthy` 直接复用 `healthy()`。
@@ -899,6 +1004,12 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
   if (breaker.active) candidates.push({ label: `连续失败熔断中，还剩 ${humanizeMs(breaker.remainingMs)}`, ms: breaker.remainingMs })
   if (degrade.active) candidates.push({ label: `降权中，还剩 ${humanizeMs(degrade.remainingMs)}`, ms: degrade.remainingMs })
   if (restricted.active) candidates.push({ label: `上游标记账号受限，还剩 ${humanizeMs(restricted.remainingMs)}`, ms: restricted.remainingMs })
+  if (refreshBackoff.active) {
+    candidates.push({
+      label: `${refreshBackoffReason}，还剩 ${humanizeMs(refreshBackoff.remainingMs)}`,
+      ms: refreshBackoff.remainingMs,
+    })
+  }
 
   const activeModels = modelCooldowns.filter((m) => m.active && !m.auditOnly)
   if (activeModels.length > 0) {
@@ -930,6 +1041,7 @@ export function diagnoseAccount(state: AccountState, now: number): AccountDiagno
       breaker,
       degrade,
       restricted,
+      refreshBackoff,
     },
     counters: {
       fails: state.fails,
@@ -1035,8 +1147,9 @@ export function candidateBlock(
     return 'unhealthy'
   }
   if (free) return undefined
-  if (rules.expiringStrict === true && !(state.creditsExpiring > 0 && state.creditsEarliestExpiry > now)) return 'expired'
-  if (rules.permanentLocks?.[state.provider ?? 'buddy'] === true && state.credits > 0 && state.creditsExpiring === 0) {
+  const eff = resolveEffectiveCredits(state, now)
+  if (rules.expiringStrict === true && !(eff.expiring > 0 && eff.earliestExpiry > now)) return 'expired'
+  if (rules.permanentLocks?.[state.provider ?? 'buddy'] === true && eff.credits > 0 && eff.expiring === 0) {
     return 'locked'
   }
   return undefined
@@ -1390,5 +1503,111 @@ export function stepRestrictionGate(
     justTriggered: false,
     threshold,
     holdMs: 0,
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// `12153` 短窗连续多号会话吊销止损熔断门（按 provider 隔离，保护剩余健康号）
+// ═══════════════════════════════════════════════════════════════════════════
+
+/** `12153` 止损熔断观测滑动窗口（5 分钟）。 */
+export const SESSION_DEAD_CIRCUIT_WINDOW_MS = 5 * 60_000
+/** 窗口内触发止损熔断所需的不同健康账号数（2 个）。 */
+export const SESSION_DEAD_CIRCUIT_THRESHOLD = 2
+/** 止损熔断暂停派发时长（2 分钟，激活期内不续期）。 */
+export const SESSION_DEAD_CIRCUIT_HOLD_MS = 2 * 60_000
+
+export interface SessionDeadCircuitEntry {
+  until: number
+  hits: Record<string, number>
+  lastTriggeredAt: number
+}
+
+export type SessionDeadCircuitMap = Record<string, SessionDeadCircuitEntry>
+
+/** 归一单个 provider 的 `12153` 熔断条目，按 `now` 自动剔除窗外 `hits`。 */
+export function normalizeSessionDeadCircuitEntry(raw: unknown, now?: number): SessionDeadCircuitEntry {
+  const o = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  const until = typeof o.until === 'number' && Number.isFinite(o.until) && o.until > 0 ? o.until : 0
+  const lastTriggeredAt =
+    typeof o.lastTriggeredAt === 'number' && Number.isFinite(o.lastTriggeredAt) && o.lastTriggeredAt > 0
+      ? o.lastTriggeredAt
+      : 0
+  const hits: Record<string, number> = {}
+  if (o.hits !== null && typeof o.hits === 'object' && !Array.isArray(o.hits)) {
+    for (const [k, v] of Object.entries(o.hits as Record<string, unknown>)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) {
+        if (now === undefined || now - v <= SESSION_DEAD_CIRCUIT_WINDOW_MS) {
+          hits[k] = v
+        }
+      }
+    }
+  }
+  return { until, hits, lastTriggeredAt }
+}
+
+/** 归一整个 `sessionDeadCircuit` 映射表。 */
+export function normalizeSessionDeadCircuitMap(raw: unknown, now?: number): SessionDeadCircuitMap {
+  const out: SessionDeadCircuitMap = {}
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return out
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const cleanKey = key.trim().toLowerCase()
+    if (cleanKey === '') continue
+    out[cleanKey] = normalizeSessionDeadCircuitEntry(val, now)
+  }
+  return out
+}
+
+/**
+ * 推进一次指定 provider 的 `12153` 吊销止损熔断状态机（纯函数）。
+ *
+ * - 激活期内（`gate.until > now`）：不续期、不新增 `hits`；
+ * - 5 分钟窗内累计 2 个不同健康账号触发 → 激活 2 分钟止损熔断并清空 `hits`。
+ */
+export function stepSessionDeadCircuit(
+  prev: SessionDeadCircuitEntry | undefined,
+  uid: string,
+  now: number,
+): {
+  next: SessionDeadCircuitEntry
+  active: boolean
+  justTriggered: boolean
+  retryAfterSec: number
+  recentUids: number
+} {
+  const gate = normalizeSessionDeadCircuitEntry(prev, now)
+  if (gate.until > now) {
+    return {
+      next: gate,
+      active: true,
+      justTriggered: false,
+      retryAfterSec: Math.max(1, Math.ceil((gate.until - now) / 1000)),
+      recentUids: Object.keys(gate.hits).length,
+    }
+  }
+
+  gate.hits[uid] = now
+  const recentUids = Object.keys(gate.hits).length
+  if (recentUids >= SESSION_DEAD_CIRCUIT_THRESHOLD) {
+    const next: SessionDeadCircuitEntry = {
+      until: now + SESSION_DEAD_CIRCUIT_HOLD_MS,
+      hits: {},
+      lastTriggeredAt: now,
+    }
+    return {
+      next,
+      active: true,
+      justTriggered: true,
+      retryAfterSec: Math.ceil(SESSION_DEAD_CIRCUIT_HOLD_MS / 1000),
+      recentUids: 0,
+    }
+  }
+
+  return {
+    next: gate,
+    active: false,
+    justTriggered: false,
+    retryAfterSec: 0,
+    recentUids,
   }
 }

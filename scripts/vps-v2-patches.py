@@ -215,8 +215,8 @@ apply('web/src/pages/UsagePage.tsx',
 
 # ── 3. 日志：一次取 2000 + 分批渲染 ──
 apply('web/src/lib/queries.ts',
-"""      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=500`, { signal })).logs)""",
-"""      for (const realm of REALMS) all.push(...(await api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=2000`, { signal })).logs)""",
+"""        REALMS.map((realm) => api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=500`, { signal })),""",
+"""        REALMS.map((realm) => api<{ logs: LogEntry[] }>(`/admin/logs?realm=${realm}&limit=2000`, { signal })),""",
       label='日志取数')
 
 apply('web/src/pages/LogsPage.tsx',

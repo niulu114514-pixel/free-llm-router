@@ -36,6 +36,8 @@ export interface Env {
   UPSTREAM_CHAT_BASE?: string
   UPSTREAM_BILLING_BASE?: string
   UPSTREAM_WEB_BASE?: string
+  /** 国内代理出口的匿名标识，Node 启动时计算。Workers 默认使用一个逻辑出口。 */
+  BUDDY_CN_EGRESS_ID?: string
 
   /** 国际版每日活跃打卡用的模型（默认 `deepseek-v4.1-flash`，见 `upstream/webagent.ts`）。 */
   WORKBUDDY_DAILY_CHAT_MODEL?: string
@@ -118,6 +120,8 @@ export interface Env {
   DEVICE_TOKEN_SDK_DIR?: string
   DEVICE_TOKEN_NODE?: string
   DEVICE_TOKEN_AUTO?: string
+  /** 动态设备令牌硬过期秒数上限（如 `300` = 5 分钟；`0` 或未设表示不启用硬作废）。 */
+  DEVICE_TOKEN_MAX_AGE_SECONDS?: string
 
   /** 自带更新（Self-Update）运行时控制与可选签名验签（见 `gateway/self-update.ts`）。 */
   SELF_UPDATE_ENABLED?: string
@@ -375,6 +379,17 @@ export function resolveAutoContinuation(env: Env): boolean {
   return parseEnabled(env.AUTO_CONTINUATION, false)
 }
 
+// workerd 会逐项校验入口导出，数字会导致整个 Worker 无法加载。调度默认值只从本模块导出。
+/** 单轮非紧急保活的账号数上限。 */
+export const KEEPALIVE_MAX_PER_RUN = 3
+/** 定时保活逐号错峰间隔。 */
+export const KEEPALIVE_STAGGER_MIN_MS = 15_000
+export const KEEPALIVE_STAGGER_MAX_MS = 25_000
+/** 临近过期时的逐号续期间隔。 */
+export const URGENT_REFRESH_GAP_MS = 3_000
+/** 同一站点跨轮保活的最小间隔。 */
+export const KEEPALIVE_SITE_TURN_GAP_MS = 5 * 60_000
+
 /** Node 启动后延迟多久触发首次温和余额预热（20 秒，避开启动瞬态高峰）。 */
 export const WARM_START_DELAY_MS = 20_000
 
@@ -387,4 +402,15 @@ export const WARM_START_GAP_MS = 2_000
 /** 从 `Env` 解析启动余额温和预热开关（默认 `true` 开启，`0/false/off/no` 关闭）。 */
 export function resolveWarmStartBalance(env: Pick<Env, 'WARM_START_BALANCE'>): boolean {
   return parseEnabled(env.WARM_START_BALANCE, true)
+}
+
+/** 解析 `DEVICE_TOKEN_MAX_AGE_SECONDS`（合法范围 `0..86400`，未设或非法返回 `0` = 关闭硬作废）。 */
+export function parseDeviceTokenMaxAgeSeconds(raw: string | undefined): number {
+  return resolveDeviceTokenMaxAgeSeconds({ DEVICE_TOKEN_MAX_AGE_SECONDS: raw }) ?? 0
+}
+
+/** 运行时区分未设置与显式误配。后者应停发动态记录并在面板提示。 */
+export function resolveDeviceTokenMaxAgeSeconds(env: Pick<Env, 'DEVICE_TOKEN_MAX_AGE_SECONDS'>): number | null {
+  const raw = env.DEVICE_TOKEN_MAX_AGE_SECONDS?.trim()
+  return raw ? parseInteger(raw, 0, 86_400) ?? null : 0
 }

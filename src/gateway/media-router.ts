@@ -17,37 +17,50 @@
 
 import type { Env } from '../env.js'
 import type { AccountPoolDO } from '../pool/AccountPoolDO.js'
+import { resolveEffectiveCredits } from '../pool/expiry.js'
 import { isActive, type AccountState } from '../pool/state.js'
 import { DEFAULT_PROVIDER, findProvider } from '../providers/index.js'
-import { bindBuddy, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
+import { bindBuddy, confirmedBuddyFailure, recordRevokedCredential, WORKBUDDY_INTL, workbuddyProvider } from '../providers/buddy.js'
 import type { Provider, ProviderCredential } from '../providers/types.js'
 import { modelAllowed, type ApiKeyRecord } from '../store/apikeys.js'
-import { isRefreshRevokedError } from '../upstream/auth.js'
+import { isRefreshRevokedError, refreshWithSingleflight } from '../upstream/auth.js'
 import { classify, UpstreamError } from '../upstream/client.js'
 import {
   bytesToBase64,
   CN_IMAGE_EDIT_MODEL,
   CN_IMAGE_MODEL,
+  CN_IMAGE_V3_MODEL,
+  CN_VIDEO_MODEL,
   defaultImageModelForRealm,
+  defaultVideoModelForRealm,
   editImage,
+  FetchTargetError,
   generateImage,
   getVideoTask,
   imageModelRealm,
   ImageRequestError,
   INTl_IMAGE_MODEL,
   INTl_VIDEO_MODEL,
+  isTrustedCosHttpsUrl,
+  looksLikeLocalImagePath,
   mediaCapable,
+  normalizeEditImageInputs,
   normalizeImageCount,
   normalizeImageSize,
   parseImageEditMultipart,
   parseImageModelPrefix,
+  parseVideoModelPrefix,
+  sniffImageMime,
   submitVideo,
+  TRUSTED_COS_SUFFIXES,
+  videoModelRealm,
   webFetch,
   webSearch,
   type FetchResult,
   type GeneratedImageItem,
   type ImageGenResult,
   type ImageRealm,
+  type MediaRealm,
   type SearchResult,
   type VideoSubmitResult,
   type VideoTaskResult,
@@ -80,30 +93,22 @@ import {
 import { settleSubkeyUsage } from './authz.js'
 import { BodyTooLargeError, MAX_REQUEST_BYTES, readBytesCapped, readJsonCapped } from './body.js'
 import { json, jsonError } from './http.js'
-import { recordLog } from './server.js'
+import { recordLog, sessionDeadCircuitResponse } from './server.js'
 
 export const DEFAULT_TASK_LEDGER_MAX = 2048
 export const DEFAULT_TASK_TTL_MS = 24 * 60 * 60 * 1000
 export const MAX_MEDIA_ATTEMPTS_PER_REALM = 4
-export const MAX_PROBE_ACCOUNTS = 8
+export const MAX_PROBE_ACCOUNTS = 16
+export const MAX_PROBE_TOTAL_ACCOUNTS = 24
 export const DEFAULT_TASK_POLL_INTERVAL_MS = 3_000
 export const MAX_WAIT_TIMEOUT_SECONDS = 600
 
-/** 腾讯云 COS 媒体产物直链允许代理的域名后缀白名单（严格后缀匹配防 SSRF）。 */
-export const ALLOWED_MEDIA_PROXY_SUFFIXES = ['.myqcloud.com', '.tencentcos.cn'] as const
+/** 腾讯云 COS 媒体产物直链允许代理的域名后缀白名单（与 `media.ts` 同源）。 */
+export const ALLOWED_MEDIA_PROXY_SUFFIXES = TRUSTED_COS_SUFFIXES
 
-/** 校验媒体代理下载的目标 URL 是否属于受信任的腾讯云 COS 产物域名（仅允许 https）。 */
+/** 校验媒体代理下载的目标 URL 是否属于受信任的腾讯云 COS 产物域名（仅允许 https 默认 443 端口）。 */
 export function isAllowedMediaProxyUrl(rawUrl: string): boolean {
-  try {
-    const u = new URL(rawUrl)
-    if (u.protocol !== 'https:') return false
-    if (u.username !== '' || u.password !== '') return false
-    const host = u.hostname.toLowerCase()
-    if (host === '') return false
-    return ALLOWED_MEDIA_PROXY_SUFFIXES.some((suffix) => host.endsWith(suffix))
-  } catch {
-    return false
-  }
+  return isTrustedCosHttpsUrl(rawUrl)
 }
 
 /**
@@ -145,6 +150,10 @@ export interface TaskOwnership {
   realm: 'cn' | 'global'
   providerId: string
   model: string
+  /** 提交该任务的子密钥 ID（主密钥为空，用于防止跨子密钥越权查询任务产物）。 */
+  subkeyId?: string
+  /** 视频任务所属会话 ID（供轮询沿用同一 X-Conversation-ID 保持官方客户端链路一致）。 */
+  conversationId?: string
   createdAt: number
   lastAccessedAt: number
   /** 任务终态积分是否已结算记账（幂等锁，确保同一任务最多记账一次）。 */
@@ -243,6 +252,8 @@ export class MediaTaskLedger {
     realm: 'cn' | 'global'
     providerId: string
     model: string
+    subkeyId?: string
+    conversationId?: string
     now?: number
     billed?: boolean
     credit?: number
@@ -250,6 +261,8 @@ export class MediaTaskLedger {
     const now = input.now ?? Date.now()
     const key = this.keyOf(input.kind, input.taskId)
     const existing = this.entries.get(key)
+    const subkeyId = input.subkeyId ?? existing?.subkeyId
+    const conversationId = input.conversationId ?? existing?.conversationId
     const record: TaskOwnership = {
       kind: input.kind,
       taskId: input.taskId,
@@ -257,6 +270,8 @@ export class MediaTaskLedger {
       realm: input.realm,
       providerId: input.providerId,
       model: input.model || existing?.model || '',
+      ...(subkeyId !== undefined && subkeyId !== '' ? { subkeyId } : {}),
+      ...(conversationId !== undefined && conversationId !== '' ? { conversationId } : {}),
       createdAt: existing?.createdAt ?? now,
       lastAccessedAt: now,
       billed: existing?.billed === true || input.billed === true,
@@ -434,6 +449,7 @@ export async function selectMediaCandidates(
   } = {},
 ): Promise<AccountState[]> {
   const now = options.now ?? Date.now()
+  if (providerId === 'buddy' && await pool.buddyPausedUntil?.(now)) return []
   const accounts = await pool.listAccounts(realm, now)
   const exclude = options.exclude
 
@@ -460,10 +476,13 @@ export async function selectMediaCandidates(
     }))
     .filter(({ account }) => {
       if ((account.provider ?? DEFAULT_PROVIDER) !== providerId) return false
-      if (exclude?.has(account.uid)) return false
+      if (exclude?.has(account.uid) || exclude?.has(`${realm}:${account.uid}`)) return false
       if (!isHealthyCandidate(account, now)) return false
-      if (permLocked && (account.credits ?? 0) > 0 && (account.creditsExpiring ?? 0) <= 0) {
-        return false
+      if (permLocked) {
+        const eff = resolveEffectiveCredits(account, now)
+        if (eff.credits > 0 && eff.expiring <= 0) {
+          return false
+        }
       }
       return true
     })
@@ -480,9 +499,11 @@ export async function selectMediaCandidates(
       if (a.recent !== b.recent) return a.recent ? 1 : -1
       if (a.belowMin !== b.belowMin) return a.belowMin ? 1 : -1
       if (a.tier === 0) {
-        const expDiff = (b.account.creditsExpiring ?? 0) - (a.account.creditsExpiring ?? 0)
+        const effA = resolveEffectiveCredits(a.account, now)
+        const effB = resolveEffectiveCredits(b.account, now)
+        const expDiff = effB.expiring - effA.expiring
         if (expDiff !== 0) return expDiff
-        const credDiff = (b.account.credits ?? 0) - (a.account.credits ?? 0)
+        const credDiff = effB.credits - effA.credits
         if (credDiff !== 0) return credDiff
       }
       return a.index - b.index
@@ -519,10 +540,10 @@ function normalizePoolCredential(
 function resolveProviderForRefresh(providerId: string, env: Env): Provider | undefined {
   const found = findProvider(providerId)
   if (found !== undefined) {
-    return providerId === DEFAULT_PROVIDER ? bindBuddy(env) : found
+    return providerId === DEFAULT_PROVIDER ? bindBuddy(env, { forRetry: true }) : found
   }
   if (providerId === WORKBUDDY_INTL.id) return workbuddyProvider
-  if (providerId === DEFAULT_PROVIDER) return bindBuddy(env)
+  if (providerId === DEFAULT_PROVIDER) return bindBuddy(env, { forRetry: true })
   return undefined
 }
 
@@ -537,6 +558,7 @@ function isAuthFailure(error: unknown): boolean {
 }
 
 function isClientBadRequest(error: unknown): boolean {
+  if (error instanceof ImageRequestError) return true
   if (error instanceof UpstreamError) {
     if (
       error.kind === 'bad_request'
@@ -593,7 +615,12 @@ function applyAccountPenaltyIfNeeded(
   model?: string,
 ): void {
   if (typeof pool.applyFailure !== 'function') return
-  if (error instanceof ThreeDNoCredentialError || isClientBadRequest(error) || isFetchEdgeFault(error)) return
+  if (
+    error instanceof ThreeDNoCredentialError
+    || error instanceof FetchTargetError
+    || isClientBadRequest(error)
+    || isFetchEdgeFault(error)
+  ) return
 
   let kind: 'soft' | 'hard' | 'breaker' | 'session_dead' | 'restricted' | 'model' | undefined
   let reason = redactThreeDSecrets(error instanceof Error ? error.message : String(error)).slice(0, 160)
@@ -602,6 +629,10 @@ function applyAccountPenaltyIfNeeded(
   if (error instanceof UpstreamError) {
     switch (error.kind) {
       case 'network':
+      case 'channel_blocked':
+        break
+      case 'auth_error':
+        kind = 'soft'
         break
       case 'credit_exhausted':
         kind = 'hard'
@@ -630,6 +661,7 @@ function applyAccountPenaltyIfNeeded(
         break
       default:
         if (error.httpStatus === 402) kind = 'hard'
+        else if (error.httpStatus === 401) kind = 'soft'
         else if (error.httpStatus === 429) {
           if (model) {
             kind = 'model'
@@ -681,6 +713,7 @@ export type RefreshFn = (
 /** 单次媒体调用预估成本（只用于选号时把明显不够的号排后，不用于报价）。 */
 export const MEDIA_IMAGE_MIN_CREDITS_CN = 6
 export const MEDIA_IMAGE_MIN_CREDITS_GLOBAL = 0.3
+export const MEDIA_VIDEO_MIN_CREDITS = 15
 
 /** 最近被媒体请求选中的账号（按 isolate 内存记录，用于并发时摊开，避免全打同一个号）。 */
 const recentMediaPicks = new Map<string, number>()
@@ -743,11 +776,71 @@ async function defaultRefreshCredential(
   providerId: string,
   credential: ProviderCredential,
   env: Env,
+  uid?: string,
+  realm?: string,
 ): Promise<ProviderCredential | undefined> {
   if (!credential.refreshToken) return undefined
   const provider = resolveProviderForRefresh(providerId, env)
   if (provider?.refresh === undefined) return undefined
-  return await provider.refresh(credential, AbortSignal.timeout(25_000))
+  return await refreshWithSingleflight(
+    provider,
+    uid ?? credential.uid,
+    credential,
+    AbortSignal.timeout(25_000),
+    realm,
+  )
+}
+
+async function runRefresh(
+  doRefresh: RefreshFn,
+  providerId: string,
+  uid: string,
+  credential: ProviderCredential,
+  env: Env,
+  realm: string,
+): Promise<ProviderCredential | undefined> {
+  if (doRefresh === defaultRefreshCredential) {
+    return await defaultRefreshCredential(providerId, credential, env, uid, realm)
+  }
+  return await doRefresh(providerId, credential, env)
+}
+
+class MediaCircuitError extends UpstreamError {
+  constructor(readonly provider: string, readonly until: number) {
+    super({ kind: 'session_dead', httpStatus: 503, detail: 'session_dead_circuit_open',
+      message: `渠道「${provider}」连续多个账号触发 12153 会话吊销，已启动止损熔断` })
+  }
+}
+
+type MediaFailureSource = 'refresh' | 'business'
+
+/** 国内版业务响应只认结构化 12153 吊销，避免把历史诊断当成本次续期失败。 */
+async function recordMediaRevocation(
+  account: SelectedMediaAccount,
+  error: unknown,
+  source: MediaFailureSource = 'business',
+): Promise<boolean> {
+  const { pool, uid, providerId, credential } = account
+  const revoked = providerId === 'buddy' && source === 'business'
+    ? confirmedBuddyFailure(error)
+    : isRefreshRevokedError(error)
+  if (!revoked || typeof pool.markNeedsRelogin !== 'function') return false
+  const gate = await recordRevokedCredential(pool, providerId || DEFAULT_PROVIDER, uid, error, credential)
+  if (gate?.active) throw new MediaCircuitError(providerId, gate.until)
+  return true
+}
+
+/** 查询指定 `(pool, providerId)` 是否处于 `12153` 止损熔断期。 */
+async function checkMediaCircuitOpen(
+  pool: DurableObjectStub<AccountPoolDO>,
+  providerId: string,
+  now: number,
+): Promise<{ active: boolean; until: number; retryAfterSec: number } | undefined> {
+  const probe = pool as {
+    sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean; until: number; retryAfterSec: number }>
+  }
+  if (typeof probe.sessionDeadCircuitStatus !== 'function') return undefined
+  return await probe.sessionDeadCircuitStatus(providerId || DEFAULT_PROVIDER, now).catch(() => undefined)
 }
 
 /**
@@ -773,6 +866,11 @@ export async function executeMediaWithFailover<T>(
 
   for (const target of targets) {
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(target.realm))
+    const circuit = await checkMediaCircuitOpen(pool, target.providerId, now)
+    if (circuit?.active) {
+      lastError = new MediaCircuitError(target.providerId, circuit.until)
+      continue
+    }
     const candidates = await selectMediaCandidates(pool, target.realm, target.providerId, {
       now,
       requireCredits: options.requireCredits,
@@ -785,6 +883,11 @@ export async function executeMediaWithFailover<T>(
     let realmAttempts = 0
     for (const candidate of candidates) {
       if (realmAttempts >= maxPerRealm) break
+      const until = target.providerId === 'buddy' && await pool.buddyPausedUntil?.()
+      if (until) {
+        lastError = new MediaCircuitError(target.providerId, until)
+        break
+      }
       const triedKey = `${target.realm}:${candidate.uid}`
       if (tried.has(triedKey)) continue
       tried.add(triedKey)
@@ -805,12 +908,13 @@ export async function executeMediaWithFailover<T>(
       }
       options.onAttempt?.(activeAccount)
 
+      const attemptStartedAt = Date.now()
       try {
         const value = await fn(activeAccount)
         const creditCost = options.extractCredit?.(value)
         if (typeof pool.noteSuccess === 'function') {
           const t = pool
-            .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost)
+            .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost, true, attemptStartedAt)
             .catch(() => {})
           if (options.ctx !== undefined) options.ctx.waitUntil(t)
           else void t
@@ -820,9 +924,24 @@ export async function executeMediaWithFailover<T>(
         let finalError: unknown = firstError
 
         // 遇到 401 鉴权失败：先走 provider.refresh 刷新并回写池凭据，在当前账号重试一次
-        if (isAuthFailure(firstError)) {
+        if (target.providerId === 'buddy' && confirmedBuddyFailure(firstError)) {
           try {
-            const refreshed = await doRefresh(target.providerId, cred, env)
+            await recordMediaRevocation(activeAccount, firstError)
+          } catch (circuitErr) {
+            if (circuitErr instanceof MediaCircuitError) {
+              lastError = circuitErr
+              break
+            }
+            throw circuitErr
+          }
+          lastError = firstError
+          continue
+        }
+        if (isAuthFailure(firstError)) {
+          let source: MediaFailureSource = 'refresh'
+          try {
+            const refreshed = await runRefresh(doRefresh, target.providerId, candidate.uid, cred, env, target.realm)
+            source = 'business'
             if (
               refreshed !== undefined &&
               refreshed.accessToken !== '' &&
@@ -837,7 +956,7 @@ export async function executeMediaWithFailover<T>(
               const creditCost = options.extractCredit?.(retryValue)
               if (typeof pool.noteSuccess === 'function') {
                 const t = pool
-                  .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost)
+                  .noteSuccess(candidate.uid, Date.now(), undefined, options.modelForStats, creditCost, true, attemptStartedAt)
                   .catch(() => {})
                 if (options.ctx !== undefined) options.ctx.waitUntil(t)
                 else void t
@@ -845,9 +964,17 @@ export async function executeMediaWithFailover<T>(
               return { value: retryValue, account: activeAccount, attempts: totalAttempts }
             }
           } catch (refreshOrRetryErr) {
-            if (isRefreshRevokedError(refreshOrRetryErr) && typeof pool.markNeedsRelogin === 'function') {
-              const reason = refreshOrRetryErr instanceof Error ? refreshOrRetryErr.message : String(refreshOrRetryErr)
-              await pool.markNeedsRelogin(candidate.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+            try {
+              if (await recordMediaRevocation(activeAccount, refreshOrRetryErr, source)) {
+                lastError = refreshOrRetryErr
+                continue
+              }
+            } catch (circuitErr) {
+              if (circuitErr instanceof MediaCircuitError) {
+                lastError = circuitErr
+                break
+              }
+              throw circuitErr
             }
             finalError = refreshOrRetryErr
           }
@@ -881,6 +1008,13 @@ export async function executeMediaWithFailover<T>(
 
         lastError = finalError
         applyAccountPenaltyIfNeeded(pool, candidate.uid, finalError, Date.now(), options.ctx, options.modelForStats)
+        // 11140（账号异常限制）与 11128（渠道指纹拒绝）：绝不在同一请求内换号连坐或刷穿全池
+        if (
+          finalError instanceof UpstreamError
+          && (finalError.kind === 'request_illegal' || finalError.kind === 'channel_blocked')
+        ) {
+          throw finalError
+        }
       }
     }
   }
@@ -1005,8 +1139,17 @@ export async function resolveImageTarget(
   edit: boolean,
 ): Promise<ResolvedImageTarget> {
   const parsed = parseImageModelPrefix(requestedModel ?? '')
-  const explicit = requestedRealm === 'cn' || requestedRealm === 'global' ? requestedRealm : undefined
+  const explicit = normalizeExplicitRealm(requestedRealm)
   const known = imageModelRealm(parsed.model)
+  // 当调用方显式指定 realm 时，严禁被专属模型静默改写到另一分片
+  if (explicit !== undefined) {
+    const lockedRealm = parsed.realm ?? known
+    if (lockedRealm !== undefined && lockedRealm !== explicit) {
+      throw new ImageRequestError(
+        `模型「${parsed.model}」仅支持${lockedRealm === 'cn' ? '国内版' : '国际版'}线路，与当前指定的 realm=${explicit} 冲突`,
+      )
+    }
+  }
   let realm: ImageRealm
   if (parsed.realm !== undefined) realm = parsed.realm
   else if (known !== undefined) realm = known
@@ -1016,8 +1159,8 @@ export async function resolveImageTarget(
   let model = parsed.model
   if (model === '') {
     model = defaultImageModelForRealm(realm, edit)
-  } else if (edit && realm === 'cn' && model === CN_IMAGE_MODEL) {
-    // 国内版改图模型与文生图模型不同；客户端只选 hunyuan-image-alpha 时自动映射。
+  } else if (edit && realm === 'cn' && (model === CN_IMAGE_MODEL || model === CN_IMAGE_V3_MODEL)) {
+    // 国内版改图模型与文生图模型不同；客户端选 hunyuan-image-alpha 或 hunyuan-image-v3.0-art 时自动映射。
     model = CN_IMAGE_EDIT_MODEL
   }
   return {
@@ -1064,6 +1207,8 @@ async function callSingleOwnerWithRefresh<T>(
   refreshImpl: RefreshFn = defaultRefreshCredential,
 ): Promise<{ value: T; account: SelectedMediaAccount }> {
   const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(owner.realm))
+  const until = owner.providerId === 'buddy' && await pool.buddyPausedUntil?.()
+  if (until) throw new MediaCircuitError(owner.providerId, until)
   const rawCred = await pool.getCredential(owner.uid)
   const cred = normalizePoolCredential(rawCred, owner.uid, owner.providerId, owner.realm)
   if (cred === undefined) {
@@ -1082,15 +1227,16 @@ async function callSingleOwnerWithRefresh<T>(
     const value = await fn(account)
     return { value, account }
   } catch (error) {
+    if (owner.providerId === 'buddy' && confirmedBuddyFailure(error)) {
+      await recordMediaRevocation(account, error)
+      throw error
+    }
     if (isAuthFailure(error)) {
       let refreshed: ProviderCredential | undefined
       try {
-        refreshed = await refreshImpl(owner.providerId, cred, env)
+        refreshed = await runRefresh(refreshImpl, owner.providerId, owner.uid, cred, env, owner.realm)
       } catch (refreshErr) {
-        if (isRefreshRevokedError(refreshErr) && typeof pool.markNeedsRelogin === 'function') {
-          const reason = refreshErr instanceof Error ? refreshErr.message : String(refreshErr)
-          await pool.markNeedsRelogin(owner.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
-        }
+        await recordMediaRevocation(account, refreshErr, 'refresh')
         refreshed = undefined
       }
       if (
@@ -1102,8 +1248,12 @@ async function callSingleOwnerWithRefresh<T>(
           await pool.putCredential(owner.uid, refreshed, Date.now())
         }
         account = { ...account, credential: refreshed }
-        const retryVal = await fn(account)
-        return { value: retryVal, account }
+        try {
+          return { value: await fn(account), account }
+        } catch (retryErr) {
+          await recordMediaRevocation(account, retryErr)
+          throw retryErr
+        }
       }
     }
     throw error
@@ -1120,14 +1270,27 @@ async function probeAndAdoptTask<T>(
   fn: (account: SelectedMediaAccount) => Promise<T>,
   refreshImpl: RefreshFn = defaultRefreshCredential,
 ): Promise<{ value: T; account: SelectedMediaAccount }> {
-  let probed = 0
+  let totalProbed = 0
+  let paused: MediaCircuitError | undefined
   let sawThreeDNoCred: ThreeDNoCredentialError | undefined
 
   for (const target of targets) {
+    if (totalProbed >= MAX_PROBE_TOTAL_ACCOUNTS) break
+    let realmProbed = 0
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(target.realm))
+    const circuit = await checkMediaCircuitOpen(pool, target.providerId, Date.now())
+    if (circuit?.active) {
+      paused = new MediaCircuitError(target.providerId, circuit.until)
+      continue
+    }
     const accounts = await pool.listAccounts(target.realm, Date.now())
     for (const acc of accounts) {
-      if (probed >= MAX_PROBE_ACCOUNTS) break
+      if (realmProbed >= MAX_PROBE_ACCOUNTS || totalProbed >= MAX_PROBE_TOTAL_ACCOUNTS) break
+      const until = target.providerId === 'buddy' && await pool.buddyPausedUntil?.()
+      if (until) {
+        paused = new MediaCircuitError(target.providerId, until)
+        break
+      }
       if (acc.disabled || acc.needsRelogin === true) continue
       if ((acc.provider ?? DEFAULT_PROVIDER) !== target.providerId) continue
 
@@ -1135,7 +1298,8 @@ async function probeAndAdoptTask<T>(
       const cred = normalizePoolCredential(rawCred, acc.uid, target.providerId, target.realm)
       if (cred === undefined) continue
 
-      probed += 1
+      realmProbed += 1
+      totalProbed += 1
       let selected: SelectedMediaAccount = {
         uid: acc.uid,
         realm: target.realm,
@@ -1157,9 +1321,23 @@ async function probeAndAdoptTask<T>(
         return { value, account: selected }
       } catch (firstErr) {
         let err: unknown = firstErr
-        if (isAuthFailure(firstErr)) {
+        if (target.providerId === 'buddy' && confirmedBuddyFailure(firstErr)) {
           try {
-            const refreshed = await refreshImpl(target.providerId, cred, env)
+            await recordMediaRevocation(selected, firstErr)
+          } catch (circuitErr) {
+            if (circuitErr instanceof MediaCircuitError) {
+              paused = circuitErr
+              break
+            }
+            throw circuitErr
+          }
+          continue
+        }
+        if (isAuthFailure(firstErr)) {
+          let source: MediaFailureSource = 'refresh'
+          try {
+            const refreshed = await runRefresh(refreshImpl, target.providerId, acc.uid, cred, env, target.realm)
+            source = 'business'
             if (
               refreshed !== undefined &&
               refreshed.accessToken !== '' &&
@@ -1180,12 +1358,17 @@ async function probeAndAdoptTask<T>(
               })
               return { value: retryVal, account: selected }
             }
-          } catch (retryErr) {
-            if (isRefreshRevokedError(retryErr) && typeof pool.markNeedsRelogin === 'function') {
-              const reason = retryErr instanceof Error ? retryErr.message : String(retryErr)
-              await pool.markNeedsRelogin(acc.uid, reason, Date.now(), { nonRenewable: true, refreshRevoked: true }).catch(() => false)
+          } catch (refreshOrRetryErr) {
+            try {
+              await recordMediaRevocation(selected, refreshOrRetryErr, source)
+            } catch (circuitErr) {
+              if (circuitErr instanceof MediaCircuitError) {
+                paused = circuitErr
+                break
+              }
+              throw circuitErr
             }
-            err = retryErr
+            err = refreshOrRetryErr
           }
         }
 
@@ -1203,7 +1386,8 @@ async function probeAndAdoptTask<T>(
     }
   }
 
-  if (sawThreeDNoCred !== undefined && probed > 0) {
+  if (paused) throw paused
+  if (sawThreeDNoCred !== undefined && totalProbed > 0) {
     throw sawThreeDNoCred
   }
   throw new TaskNotFoundError(kind === '3d' ? ' 3D ' : '视频', taskId)
@@ -1236,6 +1420,20 @@ export interface MediaExecutionHooks {
   ctx?: ExecutionContext
   signal?: AbortSignal
   logType?: 'api' | 'mcp'
+  /** 调用方子密钥 ID（主密钥不传），用于绑定异步任务归属。 */
+  subkeyId?: string
+  /** 解析出真实生效 `(realm, model)` 后的二次白名单校验钩子。 */
+  modelGuard?: (realm: MediaRealm, model: string) => Response | undefined
+}
+
+export class MediaModelForbiddenError extends Error {
+  readonly response: Response
+
+  constructor(response: Response, message = '该 API Key 无权使用目标线路或模型') {
+    super(message)
+    this.name = 'MediaModelForbiddenError'
+    this.response = response
+  }
 }
 
 export interface MediaImageCommonInput {
@@ -1263,11 +1461,72 @@ export interface MediaImageEditInput extends MediaImageCommonInput {
   inputFidelity?: string
 }
 
-function imageAccountContext(acc: SelectedMediaAccount): {
+export interface ResolvedVideoTarget {
+  realm: MediaRealm
+  providerId: string
+  model: string
+  bareModel: string
+  targets: RealmTarget[]
+}
+
+function normalizeExplicitRealm(raw: string | null | undefined): MediaRealm | undefined {
+  const s = (raw ?? '').trim().toLowerCase()
+  if (s === 'cn' || s === 'global') return s
+  return undefined
+}
+
+export async function resolveVideoTargets(
+  env: Env,
+  explicitRealm: string | null | undefined,
+  requestedModel: string | undefined,
+): Promise<ResolvedVideoTarget> {
+  const parsed = parseVideoModelPrefix(requestedModel ?? '')
+  const explicit = normalizeExplicitRealm(explicitRealm)
+  const known = videoModelRealm(parsed.model)
+  if (explicit !== undefined) {
+    const lockedRealm = parsed.realm ?? known
+    if (lockedRealm !== undefined && lockedRealm !== explicit) {
+      throw new ImageRequestError(
+        `视频模型「${parsed.model}」仅支持${lockedRealm === 'cn' ? '国内版' : '国际版'}线路，与当前指定的 realm=${explicit} 冲突`,
+      )
+    }
+  }
+  let realm: MediaRealm
+  let targets: RealmTarget[]
+  if (parsed.realm !== undefined) {
+    realm = parsed.realm
+    targets = [{ realm, providerId: realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id }]
+  } else if (known !== undefined) {
+    realm = known
+    targets = [{ realm, providerId: realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id }]
+  } else if (explicit !== undefined) {
+    realm = explicit
+    targets = [{ realm, providerId: realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id }]
+  } else {
+    const preferred = await resolveDefaultMediaRealm(env)
+    realm = preferred === 'cn' ? 'cn' : 'global'
+    targets = buildDualRealmTargets(realm)
+  }
+  const bareModel = parsed.model
+  const model = bareModel || defaultVideoModelForRealm(realm)
+  return {
+    realm,
+    providerId: realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id,
+    model,
+    bareModel,
+    targets,
+  }
+}
+
+function imageAccountContext(
+  acc: SelectedMediaAccount,
+  signal?: AbortSignal,
+): {
   uid: string
   accessToken: string
   realm: string
   enterpriseId?: string
+  signal?: AbortSignal
 } {
   const enterpriseId = acc.credential.extras?.enterpriseId
   return {
@@ -1275,6 +1534,7 @@ function imageAccountContext(acc: SelectedMediaAccount): {
     accessToken: acc.credential.accessToken,
     realm: acc.realm,
     ...(enterpriseId !== undefined && enterpriseId !== '' ? { enterpriseId } : {}),
+    ...(signal !== undefined ? { signal } : {}),
   }
 }
 
@@ -1282,7 +1542,7 @@ export async function runMediaImageGeneration(
   env: Env,
   input: MediaImageCommonInput,
   hooks: MediaExecutionHooks = {},
-): Promise<{ result: ImageGenResult; uid: string }> {
+): Promise<{ result: ImageGenResult; uid: string; realm: MediaRealm }> {
   const startedAt = Date.now()
   const realm: ImageRealm = input.realm ?? 'global'
   const providerId = input.providerId ?? (realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id)
@@ -1294,7 +1554,7 @@ export async function runMediaImageGeneration(
     const { value, account } = await executeMediaWithFailover(
       env,
       [{ realm, providerId }],
-      (acc) => generateImage(imageAccountContext(acc), env, input),
+      (acc) => generateImage(imageAccountContext(acc, hooks.signal), env, input),
       {
         requireCredits: true,
         minCredits: realm === 'cn' ? MEDIA_IMAGE_MIN_CREDITS_CN : MEDIA_IMAGE_MIN_CREDITS_GLOBAL,
@@ -1320,7 +1580,7 @@ export async function runMediaImageGeneration(
       credit: value.credit,
       ctx: hooks.ctx,
     })
-    return { result: value, uid: account.uid }
+    return { result: value, uid: account.uid, realm: account.realm }
   } catch (error) {
     const status = error instanceof NoAvailableMediaAccountError ? 503 : isClientBadRequest(error) ? 400 : 502
     recordMediaAudit({
@@ -1343,7 +1603,7 @@ export async function runMediaImageEdit(
   env: Env,
   input: MediaImageEditInput,
   hooks: MediaExecutionHooks = {},
-): Promise<{ result: ImageGenResult; uid: string }> {
+): Promise<{ result: ImageGenResult; uid: string; realm: MediaRealm }> {
   const startedAt = Date.now()
   const realm: ImageRealm = input.realm ?? 'global'
   const providerId = input.providerId ?? (realm === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id)
@@ -1352,10 +1612,18 @@ export async function runMediaImageEdit(
   let lastAccount: SelectedMediaAccount | undefined
 
   try {
+    // 选号前串行把 http(s) URL 安全拉取并按魔数转码为 data URL，同时强制总解码字节上限（20 MiB）
+    const rawImages = Array.isArray(input.image) ? input.image : [input.image]
+    const normalized = await normalizeEditImageInputs(rawImages, input.mask, hooks.signal)
+    const preparedInput: MediaImageEditInput = {
+      ...input,
+      image: normalized.images,
+      ...(normalized.mask === undefined ? {} : { mask: normalized.mask }),
+    }
     const { value, account } = await executeMediaWithFailover(
       env,
       [{ realm, providerId }],
-      (acc) => editImage(imageAccountContext(acc), env, input),
+      (acc) => editImage(imageAccountContext(acc, hooks.signal), env, preparedInput),
       {
         requireCredits: true,
         minCredits: realm === 'cn' ? MEDIA_IMAGE_MIN_CREDITS_CN : MEDIA_IMAGE_MIN_CREDITS_GLOBAL,
@@ -1381,7 +1649,7 @@ export async function runMediaImageEdit(
       credit: value.credit,
       ctx: hooks.ctx,
     })
-    return { result: value, uid: account.uid }
+    return { result: value, uid: account.uid, realm: account.realm }
   } catch (error) {
     const status = error instanceof NoAvailableMediaAccountError ? 503 : isClientBadRequest(error) ? 400 : 502
     recordMediaAudit({
@@ -1400,11 +1668,16 @@ export async function runMediaImageEdit(
   }
 }
 
+function isVideoRiskControlFailure(task: VideoTaskResult | undefined): boolean {
+  return task?.status === 'failed' && /risk control|moderation|content policy|safety system/i.test(task.error ?? '')
+}
+
 export async function runMediaVideoSubmit(
   env: Env,
   input: {
     prompt: string
     model?: string
+    realm?: string | null
     seconds?: number
     aspectRatio?: string
     resolution?: string
@@ -1417,17 +1690,36 @@ export async function runMediaVideoSubmit(
     wait?: boolean
     timeoutSeconds?: number
   },
-  hooks: MediaExecutionHooks = {},
+  hooks: MediaExecutionHooks & { explicitRealm?: string | null } = {},
 ): Promise<{
   submitted: VideoSubmitResult
   completedTask?: VideoTaskResult
   uid: string
+  realm: MediaRealm
   model: string
 }> {
   const startedAt = Date.now()
-  const modelName = (input.model ?? '').trim() || INTl_VIDEO_MODEL
+  const resolved = await resolveVideoTargets(env, hooks.explicitRealm ?? input.realm, input.model)
+  let targets = resolved.targets
+  if (hooks.modelGuard !== undefined) {
+    let firstDenied: Response | undefined
+    targets = resolved.targets.filter((t) => {
+      const candidateModel = resolved.bareModel || defaultVideoModelForRealm(t.realm)
+      const denied = hooks.modelGuard!(t.realm, candidateModel)
+      if (denied !== undefined && firstDenied === undefined) firstDenied = denied
+      return denied === undefined
+    })
+    if (targets.length === 0) {
+      throw new MediaModelForbiddenError(
+        firstDenied ?? jsonError(403, '该 API Key 无权使用目标视频线路或模型', 'permission_error'),
+      )
+    }
+  }
+  const effectiveDefaultRealm = targets[0]?.realm ?? resolved.realm
+  const modelName = resolved.bareModel || defaultVideoModelForRealm(effectiveDefaultRealm)
   const ledger = hooks.ledger ?? mediaTaskLedger
-  const globalPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName('global'))
+  const primaryPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(effectiveDefaultRealm))
+  const conversationId = crypto.randomUUID()
   let lastAccount: SelectedMediaAccount | undefined
 
   let submitted: VideoSubmitResult
@@ -1435,10 +1727,27 @@ export async function runMediaVideoSubmit(
   try {
     const res = await executeMediaWithFailover(
       env,
-      [{ realm: 'global', providerId: WORKBUDDY_INTL.id }],
-      (acc) => submitVideo({ uid: acc.uid, accessToken: acc.credential.accessToken }, env, input),
+      targets,
+      (acc) => {
+        const enterpriseId = acc.credential.extras?.enterpriseId || acc.credential.extras?.enterprise_id
+        const accModel = resolved.bareModel || defaultVideoModelForRealm(acc.realm)
+        return submitVideo(
+          {
+            uid: acc.uid,
+            accessToken: acc.credential.accessToken,
+            realm: acc.realm,
+            conversationId,
+            ...(enterpriseId ? { enterpriseId } : {}),
+            ...(hooks.signal ? { signal: hooks.signal } : {}),
+          },
+          env,
+          { ...input, model: accModel },
+        )
+      },
       {
         requireCredits: true,
+        minCredits: MEDIA_VIDEO_MIN_CREDITS,
+        spread: true,
         modelForStats: modelName,
         treat4xxAsBadRequest: true,
         onAttempt: (acc) => {
@@ -1454,9 +1763,9 @@ export async function runMediaVideoSubmit(
     const status = error instanceof NoAvailableMediaAccountError ? 503 : isClientBadRequest(error) ? 400 : 502
     recordMediaAudit({
       env,
-      pool: lastAccount?.pool ?? globalPool,
+      pool: lastAccount?.pool ?? primaryPool,
       uid: lastAccount?.uid ?? 'unassigned',
-      providerId: lastAccount?.providerId ?? WORKBUDDY_INTL.id,
+      providerId: lastAccount?.providerId ?? resolved.providerId,
       model: hooks.logType === 'mcp' ? 'mcp:generate_video' : modelName,
       status,
       startedAt,
@@ -1467,13 +1776,16 @@ export async function runMediaVideoSubmit(
     throw error
   }
 
+  let effectiveModel = resolved.bareModel || defaultVideoModelForRealm(account.realm)
   ledger.register({
     kind: 'video',
     taskId: submitted.taskId,
     uid: account.uid,
     realm: account.realm,
     providerId: account.providerId,
-    model: modelName,
+    model: effectiveModel,
+    conversationId,
+    ...(hooks.subkeyId ? { subkeyId: hooks.subkeyId } : {}),
   })
 
   if (!input.wait) {
@@ -1483,13 +1795,13 @@ export async function runMediaVideoSubmit(
       pool: account.pool,
       uid: account.uid,
       providerId: account.providerId,
-      model: hooks.logType === 'mcp' ? 'mcp:generate_video' : modelName,
+      model: hooks.logType === 'mcp' ? 'mcp:generate_video' : effectiveModel,
       status: 200,
       startedAt,
       logType: hooks.logType,
       ctx: hooks.ctx,
     })
-    return { submitted, uid: account.uid, model: modelName }
+    return { submitted, uid: account.uid, realm: account.realm, model: effectiveModel }
   }
 
   const timeoutSec = typeof input.timeoutSeconds === 'number' && input.timeoutSeconds > 0
@@ -1498,72 +1810,185 @@ export async function runMediaVideoSubmit(
   const deadline = Date.now() + timeoutSec * 1000
   const pollInterval = hooks.pollIntervalMs ?? DEFAULT_TASK_POLL_INTERVAL_MS
 
-  let latestTask: VideoTaskResult | undefined
-  while (Date.now() < deadline) {
-    if (hooks.signal?.aborted) {
-      throw hooks.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+  const pollUntilDone = async (taskId: string): Promise<VideoTaskResult | undefined> => {
+    const firstDelay = hooks.pollIntervalMs !== undefined ? Math.min(1500, pollInterval) : 1500
+    if (firstDelay > 0 && Date.now() + firstDelay <= deadline) {
+      await sleepWithAbort(firstDelay, hooks.signal)
     }
-    const queried = await runMediaVideoQuery(env, submitted.taskId, {
-      ...hooks,
-      ledger,
-      // 轮询子步由外层合并或按完成结算，不在每次中间轮询刷屏重复 usage
-      skipAuditLog: true,
-    })
-    latestTask = queried.task
-    if (latestTask.status === 'completed' || latestTask.status === 'failed') {
-      break
+    let current: VideoTaskResult | undefined
+    while (Date.now() < deadline) {
+      if (hooks.signal?.aborted) {
+        throw hooks.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      }
+      const queried = await runMediaVideoQuery(env, taskId, {
+        ...hooks,
+        ledger,
+        // 轮询子步由外层合并或按完成结算，不在每次中间轮询刷屏重复 usage
+        skipAuditLog: true,
+      })
+      current = queried.task
+      if (current.status === 'completed' || current.status === 'failed') {
+        break
+      }
+      if (Date.now() + pollInterval > deadline) break
+      await sleepWithAbort(pollInterval, hooks.signal)
     }
-    if (Date.now() + pollInterval > deadline) break
-    await sleepWithAbort(pollInterval, hooks.signal)
+    return current
   }
 
+  let latestTask = await pollUntilDone(submitted.taskId)
+
+  // wait=true 且调用方未锁定模型时，若首引擎（如可灵 v3）因内容风控拒绝（失败不扣积分），在真实开通的双域引擎间自动互为回退
+  if (resolved.bareModel === '' && isVideoRiskControlFailure(latestTask)) {
+    const fallbackChain: Array<{ model: string; targetRealms: RealmTarget[] }> = []
+    if (effectiveModel !== CN_VIDEO_MODEL) {
+      fallbackChain.push({ model: CN_VIDEO_MODEL, targetRealms: targets })
+    } else {
+      fallbackChain.push({ model: INTl_VIDEO_MODEL, targetRealms: targets })
+    }
+    for (const fb of fallbackChain) {
+      if (hooks.signal?.aborted) {
+        throw hooks.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      }
+      if (Date.now() + 15_000 >= deadline) break
+      const allowedTargets = hooks.modelGuard === undefined
+        ? fb.targetRealms
+        : fb.targetRealms.filter((t) => hooks.modelGuard!(t.realm, fb.model) === undefined)
+      if (allowedTargets.length === 0) continue
+
+      const fbConvId = crypto.randomUUID()
+      let fbRes: FailoverSuccess<VideoSubmitResult>
+      try {
+        fbRes = await executeMediaWithFailover(
+          env,
+          allowedTargets,
+          (acc) => {
+            const enterpriseId = acc.credential.extras?.enterpriseId || acc.credential.extras?.enterprise_id
+            return submitVideo(
+              {
+                uid: acc.uid,
+                accessToken: acc.credential.accessToken,
+                realm: acc.realm,
+                conversationId: fbConvId,
+                ...(enterpriseId ? { enterpriseId } : {}),
+                ...(hooks.signal ? { signal: hooks.signal } : {}),
+              },
+              env,
+              { ...input, model: fb.model },
+            )
+          },
+          {
+            requireCredits: true,
+            minCredits: MEDIA_VIDEO_MIN_CREDITS,
+            spread: true,
+            modelForStats: fb.model,
+            treat4xxAsBadRequest: true,
+            refreshImpl: hooks.refreshImpl,
+            ctx: hooks.ctx,
+          },
+        )
+      } catch (submitErr) {
+        if (hooks.signal?.aborted || submitErr instanceof MediaCircuitError) throw submitErr
+        // 仅在备选引擎建任务失败（未建任务、未扣分）时继续尝试下一个备选引擎
+        continue
+      }
+
+      // 备选引擎一旦建任务成功，立即锁定归属与审计目标；后续轮询异常直接抛出，绝不吞错重复提交下一引擎
+      submitted = fbRes.value
+      account = fbRes.account
+      effectiveModel = fb.model
+      ledger.register({
+        kind: 'video',
+        taskId: submitted.taskId,
+        uid: account.uid,
+        realm: account.realm,
+        providerId: account.providerId,
+        model: effectiveModel,
+        conversationId: fbConvId,
+        ...(hooks.subkeyId ? { subkeyId: hooks.subkeyId } : {}),
+      })
+      latestTask = await pollUntilDone(submitted.taskId)
+      if (!isVideoRiskControlFailure(latestTask)) break
+    }
+  }
+
+  const billedInQuery = latestTask?.status === 'completed' && (latestTask.credit ?? 0) > 0
+  const waitStatus = latestTask?.status === 'failed' ? 502 : latestTask?.status === 'completed' ? 200 : 202
   recordMediaAudit({
     env,
     pool: account.pool,
     uid: account.uid,
     providerId: account.providerId,
-    model: hooks.logType === 'mcp' ? 'mcp:generate_video' : modelName,
-    status: 200,
+    model: hooks.logType === 'mcp' ? 'mcp:generate_video' : effectiveModel,
+    status: waitStatus,
     startedAt,
     logType: hooks.logType,
-    recordUsageEntry: false, // 终态已在 runMediaVideoQuery 内幂等记过或尚未出片
+    recordUsageEntry: !billedInQuery,
+    ...(latestTask?.status === 'failed' && latestTask.error ? { errorText: latestTask.error } : {}),
     ctx: hooks.ctx,
   })
-  return { submitted, completedTask: latestTask, uid: account.uid, model: modelName }
+  return { submitted, completedTask: latestTask, uid: account.uid, realm: account.realm, model: effectiveModel }
 }
 
 export async function runMediaVideoQuery(
   env: Env,
   taskId: string,
-  hooks: MediaExecutionHooks & { skipAuditLog?: boolean } = {},
-): Promise<{ task: VideoTaskResult; uid: string; model: string; newlyBilled: boolean }> {
+  hooks: MediaExecutionHooks & {
+    skipAuditLog?: boolean
+    preferredRealm?: string
+    explicitRealm?: string | null
+  } = {},
+): Promise<{ task: VideoTaskResult; uid: string; realm: MediaRealm; model: string; newlyBilled: boolean }> {
   const startedAt = Date.now()
   const ledger = hooks.ledger ?? mediaTaskLedger
   const owner = ledger.get('video', taskId)
+  const explicit = normalizeExplicitRealm(hooks.explicitRealm)
+  if (owner !== undefined) {
+    if (
+      (owner.subkeyId !== undefined && hooks.subkeyId !== undefined && owner.subkeyId !== hooks.subkeyId)
+      || (explicit !== undefined && owner.realm !== explicit)
+    ) {
+      throw new TaskNotFoundError('视频', taskId)
+    }
+  }
+  const probeTargets: RealmTarget[] = explicit !== undefined
+    ? [{ realm: explicit, providerId: explicit === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id }]
+    : buildDualRealmTargets(hooks.preferredRealm ?? 'global')
+
+  const callQuery = (acc: SelectedMediaAccount): Promise<VideoTaskResult> => {
+    const enterpriseId = acc.credential.extras?.enterpriseId || acc.credential.extras?.enterprise_id
+    return getVideoTask(
+      {
+        uid: acc.uid,
+        accessToken: acc.credential.accessToken,
+        realm: acc.realm,
+        ...(owner?.conversationId ? { conversationId: owner.conversationId } : {}),
+        ...(enterpriseId ? { enterpriseId } : {}),
+        ...(hooks.signal ? { signal: hooks.signal } : {}),
+      },
+      env,
+      taskId,
+    )
+  }
 
   const outcome = await ledger.pollShared('video', taskId, hooks.signal, async () => {
     if (owner !== undefined) {
-      return await callSingleOwnerWithRefresh(
-        env,
-        owner,
-        (acc) => getVideoTask({ uid: acc.uid, accessToken: acc.credential.accessToken }, env, taskId),
-        hooks.refreshImpl,
-      )
+      return await callSingleOwnerWithRefresh(env, owner, callQuery, hooks.refreshImpl)
     }
     return await probeAndAdoptTask(
       env,
       'video',
       taskId,
-      [{ realm: 'global', providerId: WORKBUDDY_INTL.id }],
+      probeTargets,
       ledger,
-      INTl_VIDEO_MODEL,
-      (acc) => getVideoTask({ uid: acc.uid, accessToken: acc.credential.accessToken }, env, taskId),
+      defaultVideoModelForRealm(probeTargets[0]?.realm ?? 'global'),
+      callQuery,
       hooks.refreshImpl,
     )
   })
 
   const activeOwner = ledger.get('video', taskId)
-  const modelName = activeOwner?.model || INTl_VIDEO_MODEL
+  const modelName = activeOwner?.model || defaultVideoModelForRealm(outcome.account.realm)
   let effectiveCredit = outcome.value.credit
   let newlyBilled = false
 
@@ -1573,7 +1998,7 @@ export async function runMediaVideoQuery(
       if (newlyBilled) {
         if (typeof outcome.account.pool.noteSuccess === 'function') {
           const t = outcome.account.pool
-            .noteSuccess(outcome.account.uid, Date.now(), undefined, modelName, effectiveCredit)
+            .noteSuccess(outcome.account.uid, Date.now(), undefined, modelName, effectiveCredit, true, startedAt)
             .catch(() => {})
           if (hooks.ctx !== undefined) hooks.ctx.waitUntil(t)
           else void t
@@ -1618,7 +2043,7 @@ export async function runMediaVideoQuery(
     ...outcome.value,
     credit: effectiveCredit,
   }
-  return { task: finalTask, uid: outcome.account.uid, model: modelName, newlyBilled }
+  return { task: finalTask, uid: outcome.account.uid, realm: outcome.account.realm, model: modelName, newlyBilled }
 }
 
 export function formatThreeDTaskPayload(
@@ -1675,7 +2100,7 @@ export async function runMediaThreeDSubmit(
   const { model } = buildThreeDUpstreamBody(reqBody)
   const ledger = options.ledger ?? mediaTaskLedger
 
-  const explicit = options.explicitRealm ?? (typeof reqBody.realm === 'string' ? reqBody.realm.trim() : '')
+  const explicit = normalizeExplicitRealm(options.explicitRealm ?? (typeof reqBody.realm === 'string' ? reqBody.realm : ''))
   const targets: RealmTarget[] = explicit === 'cn'
     ? [{ realm: 'cn', providerId: DEFAULT_PROVIDER }]
     : explicit === 'global'
@@ -1683,6 +2108,7 @@ export async function runMediaThreeDSubmit(
       : buildDualRealmTargets(options.preferredRealm ?? 'global')
 
   const primaryPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(targets[0]?.realm ?? 'global'))
+  let lastAccount: SelectedMediaAccount | undefined
 
   let state: ThreeDState
   let account: SelectedMediaAccount
@@ -1713,6 +2139,9 @@ export async function runMediaThreeDSubmit(
       {
         requireCredits: true,
         modelForStats: THREE_D_MODEL_ID,
+        onAttempt: (acc) => {
+          lastAccount = acc
+        },
         refreshImpl: options.refreshImpl,
         ctx: options.ctx,
       },
@@ -1728,9 +2157,9 @@ export async function runMediaThreeDSubmit(
           : 502
     recordMediaAudit({
       env,
-      pool: primaryPool,
-      uid: 'unassigned',
-      providerId: targets[0]?.providerId ?? WORKBUDDY_INTL.id,
+      pool: lastAccount?.pool ?? primaryPool,
+      uid: lastAccount?.uid ?? 'unassigned',
+      providerId: lastAccount?.providerId ?? (targets[0]?.providerId ?? WORKBUDDY_INTL.id),
       model: options.logType === 'mcp' ? 'mcp:generate_3d' : `${THREE_D_MODEL_ID}-${model}`,
       status,
       startedAt,
@@ -1749,6 +2178,7 @@ export async function runMediaThreeDSubmit(
       realm: account.realm,
       providerId: account.providerId,
       model,
+      ...(options.subkeyId ? { subkeyId: options.subkeyId } : {}),
     })
   }
 
@@ -1760,7 +2190,7 @@ export async function runMediaThreeDSubmit(
         billedCredit = state.credit
         if (typeof account.pool.noteSuccess === 'function') {
           const t = account.pool
-            .noteSuccess(account.uid, Date.now(), undefined, THREE_D_MODEL_ID, billedCredit)
+            .noteSuccess(account.uid, Date.now(), undefined, THREE_D_MODEL_ID, billedCredit, true, startedAt)
             .catch(() => {})
           if (options.ctx !== undefined) options.ctx.waitUntil(t)
           else void t
@@ -1788,6 +2218,11 @@ export async function runMediaThreeDSubmit(
     : MAX_WAIT_TIMEOUT_SECONDS
   const deadline = Date.now() + timeoutSec * 1000
   const pollInterval = options.pollIntervalMs ?? DEFAULT_TASK_POLL_INTERVAL_MS
+
+  const firstDelay = options.pollIntervalMs !== undefined ? Math.min(1500, pollInterval) : 1500
+  if (firstDelay > 0 && Date.now() + firstDelay <= deadline) {
+    await sleepWithAbort(firstDelay, options.signal)
+  }
 
   let latest = state
   while (Date.now() < deadline) {
@@ -1828,7 +2263,7 @@ export async function runMediaThreeDSubmit(
     status: 202,
     startedAt,
     logType: options.logType,
-    recordUsageEntry: false,
+    recordUsageEntry: true,
     ctx: options.ctx,
   })
   return { state: latest, uid: account.uid, realm: account.realm, model, timedOutWaiting: true }
@@ -1837,10 +2272,11 @@ export async function runMediaThreeDSubmit(
 export async function runMediaThreeDQuery(
   env: Env,
   jobId: string,
-  options: { preferredRealm?: string; skipAuditLog?: boolean } & MediaExecutionHooks = {},
+  options: { preferredRealm?: string; explicitRealm?: string | null; skipAuditLog?: boolean } & MediaExecutionHooks = {},
 ): Promise<{
   state: ThreeDState
   uid: string
+  realm: MediaRealm
   model: string
   newlyBilled: boolean
   cachedCredit?: number
@@ -1848,6 +2284,18 @@ export async function runMediaThreeDQuery(
   const startedAt = Date.now()
   const ledger = options.ledger ?? mediaTaskLedger
   const owner = ledger.get('3d', jobId)
+  const explicit = normalizeExplicitRealm(options.explicitRealm)
+  if (owner !== undefined) {
+    if (
+      (owner.subkeyId !== undefined && options.subkeyId !== undefined && owner.subkeyId !== options.subkeyId)
+      || (explicit !== undefined && owner.realm !== explicit)
+    ) {
+      throw new TaskNotFoundError(' 3D ', jobId)
+    }
+  }
+  const probeTargets: RealmTarget[] = explicit !== undefined
+    ? [{ realm: explicit, providerId: explicit === 'cn' ? DEFAULT_PROVIDER : WORKBUDDY_INTL.id }]
+    : buildDualRealmTargets(options.preferredRealm ?? 'global')
 
   const callQuery = async (acc: SelectedMediaAccount): Promise<ThreeDState> => {
     const enterpriseId = acc.credential.extras?.enterpriseId || acc.credential.extras?.enterprise_id
@@ -1877,7 +2325,7 @@ export async function runMediaThreeDQuery(
       env,
       '3d',
       jobId,
-      buildDualRealmTargets(options.preferredRealm ?? 'global'),
+      probeTargets,
       ledger,
       THREE_D_DEFAULT_MODEL,
       callQuery,
@@ -1894,7 +2342,7 @@ export async function runMediaThreeDQuery(
     if (newlyBilled) {
       if (typeof outcome.account.pool.noteSuccess === 'function') {
         const t = outcome.account.pool
-          .noteSuccess(outcome.account.uid, Date.now(), undefined, THREE_D_MODEL_ID, outcome.value.credit)
+          .noteSuccess(outcome.account.uid, Date.now(), undefined, THREE_D_MODEL_ID, outcome.value.credit, true, startedAt)
           .catch(() => {})
         if (options.ctx !== undefined) options.ctx.waitUntil(t)
         else void t
@@ -1935,6 +2383,7 @@ export async function runMediaThreeDQuery(
   return {
     state: outcome.value,
     uid: outcome.account.uid,
+    realm: outcome.account.realm,
     model,
     newlyBilled,
     ...(cachedCredit === undefined ? {} : { cachedCredit }),
@@ -1945,10 +2394,11 @@ export async function runMediaSearch(
   env: Env,
   input: { query: string; count?: number; maxResults?: number; rerank?: boolean },
   options: { targets?: readonly RealmTarget[] } & MediaExecutionHooks = {},
-): Promise<{ result: SearchResult; uid: string }> {
+): Promise<{ result: SearchResult; uid: string; realm: MediaRealm }> {
   const startedAt = Date.now()
-  const targets = options.targets ?? [{ realm: 'global', providerId: WORKBUDDY_INTL.id }]
+  const targets = options.targets ?? buildDualRealmTargets('global')
   const primaryPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(targets[0]?.realm ?? 'global'))
+  let lastAccount: SelectedMediaAccount | undefined
 
   try {
     const { value, account } = await executeMediaWithFailover(
@@ -1970,6 +2420,9 @@ export async function runMediaSearch(
       {
         requireCredits: false,
         modelForStats: 'web_search',
+        onAttempt: (acc) => {
+          lastAccount = acc
+        },
         refreshImpl: options.refreshImpl,
         ctx: options.ctx,
       },
@@ -1985,14 +2438,14 @@ export async function runMediaSearch(
       logType: options.logType,
       ctx: options.ctx,
     })
-    return { result: value, uid: account.uid }
+    return { result: value, uid: account.uid, realm: account.realm }
   } catch (error) {
     const status = error instanceof NoAvailableMediaAccountError ? 503 : isClientBadRequest(error) ? 400 : 502
     recordMediaAudit({
       env,
-      pool: primaryPool,
-      uid: 'unassigned',
-      providerId: targets[0]?.providerId ?? WORKBUDDY_INTL.id,
+      pool: lastAccount?.pool ?? primaryPool,
+      uid: lastAccount?.uid ?? 'unassigned',
+      providerId: lastAccount?.providerId ?? (targets[0]?.providerId ?? WORKBUDDY_INTL.id),
       model: options.logType === 'mcp' ? 'mcp:web_search' : 'web_search',
       status,
       startedAt,
@@ -2008,9 +2461,9 @@ export async function runMediaFetch(
   env: Env,
   input: { url: string; prompt?: string },
   options: { targets?: readonly RealmTarget[] } & MediaExecutionHooks = {},
-): Promise<{ result: FetchResult; uid: string }> {
+): Promise<{ result: FetchResult; uid: string; realm: MediaRealm }> {
   const startedAt = Date.now()
-  const targets = options.targets ?? [{ realm: 'global', providerId: WORKBUDDY_INTL.id }]
+  const targets = options.targets ?? buildDualRealmTargets('global')
   const primaryPool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(targets[0]?.realm ?? 'global'))
   let lastAccount: SelectedMediaAccount | undefined
 
@@ -2053,7 +2506,7 @@ export async function runMediaFetch(
       logType: options.logType,
       ctx: options.ctx,
     })
-    return { result: value, uid: account.uid }
+    return { result: value, uid: account.uid, realm: account.realm }
   } catch (error) {
     const status = error instanceof NoAvailableMediaAccountError ? 503 : isClientBadRequest(error) ? 400 : 502
     recordMediaAudit({
@@ -2084,7 +2537,7 @@ export async function runMediaSpeech(
   env: Env,
   input: { text: string; voice: string; model?: string },
   options: { targets?: readonly RealmTarget[] } & MediaExecutionHooks = {},
-): Promise<{ pcm: Uint8Array; uid: string; model: string }> {
+): Promise<{ pcm: Uint8Array; uid: string; realm: MediaRealm; model: string }> {
   const startedAt = Date.now()
   const modelName = normalizeAudioModelName(input.model, TTS_DEFAULT_MODEL)
   const targets = options.targets ?? buildDualRealmTargets('cn')
@@ -2105,7 +2558,7 @@ export async function runMediaSpeech(
             ...(enterpriseId ? { enterpriseId } : {}),
           },
           env,
-          { text: input.text, voice: input.voice, signal: options.signal },
+          { text: input.text, voice: input.voice, model: modelName, signal: options.signal },
         )
       },
       {
@@ -2129,7 +2582,7 @@ export async function runMediaSpeech(
       logType: options.logType,
       ctx: options.ctx,
     })
-    return { pcm: value.pcm, uid: account.uid, model: modelName }
+    return { pcm: value.pcm, uid: account.uid, realm: account.realm, model: modelName }
   } catch (error) {
     const status = error instanceof NoAvailableMediaAccountError
       ? 503
@@ -2158,7 +2611,7 @@ export async function runMediaTranscribe(
   env: Env,
   input: { audio: Uint8Array; filename: string; mime: string; model?: string },
   options: { targets?: readonly RealmTarget[] } & MediaExecutionHooks = {},
-): Promise<{ text: string; uid: string; model: string }> {
+): Promise<{ text: string; uid: string; realm: MediaRealm; model: string }> {
   const startedAt = Date.now()
   const modelName = normalizeAudioModelName(input.model, ASR_DEFAULT_MODEL)
   const targets = options.targets ?? buildDualRealmTargets('cn')
@@ -2203,7 +2656,7 @@ export async function runMediaTranscribe(
       logType: options.logType,
       ctx: options.ctx,
     })
-    return { text: value, uid: account.uid, model: modelName }
+    return { text: value, uid: account.uid, realm: account.realm, model: modelName }
   } catch (error) {
     const status = error instanceof NoAvailableMediaAccountError
       ? 503
@@ -2235,11 +2688,45 @@ function audioErrorResponse(error: unknown): Response {
   return mapMediaErrorToResponse(error)
 }
 
+export function filterTargetsByAllowedRealms(
+  targets: readonly RealmTarget[],
+  allowedRealms: ReadonlySet<MediaRealm> | undefined,
+): RealmTarget[] {
+  if (allowedRealms === undefined) return [...targets]
+  const filtered = targets.filter((t) => allowedRealms.has(t.realm))
+  if (filtered.length === 0) {
+    throw new MediaModelForbiddenError(
+      jsonError(403, '该 API Key 无权使用当前请求的线路', 'permission_error'),
+    )
+  }
+  return filtered
+}
+
+async function resolveRealmTargets(
+  env: Env,
+  url: URL,
+  bodyRealm?: unknown,
+  defaultPreferred?: MediaRealm,
+  allowedRealms?: ReadonlySet<MediaRealm>,
+): Promise<RealmTarget[]> {
+  const raw = url.searchParams.get('realm') ?? (typeof bodyRealm === 'string' ? bodyRealm : undefined)
+  const explicit = normalizeExplicitRealm(raw)
+  let targets: RealmTarget[]
+  if (explicit === 'cn') targets = [{ realm: 'cn', providerId: DEFAULT_PROVIDER }]
+  else if (explicit === 'global') targets = [{ realm: 'global', providerId: WORKBUDDY_INTL.id }]
+  else {
+    const preferred = defaultPreferred ?? ((await resolveDefaultMediaRealm(env)) === 'cn' ? 'cn' : 'global')
+    targets = buildDualRealmTargets(preferred)
+  }
+  return filterTargetsByAllowedRealms(targets, allowedRealms)
+}
+
 /** `POST /v1/audio/speech`（OpenAI 兼容 TTS） */
 export async function handleAudioSpeech(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -2261,10 +2748,14 @@ export async function handleAudioSpeech(
   }
 
   const url = new URL(request.url)
-  const preferred = url.searchParams.get('realm') ?? (typeof body.realm === 'string' && body.realm.trim() !== '' ? body.realm.trim() : 'cn')
-  const targets = buildDualRealmTargets(preferred)
+  let targets: RealmTarget[]
   try {
-    const { pcm } = await runMediaSpeech(
+    targets = await resolveRealmTargets(env, url, body.realm, 'cn', options?.allowedRealms)
+  } catch (error) {
+    return audioErrorResponse(error)
+  }
+  try {
+    const { pcm, realm } = await runMediaSpeech(
       env,
       { text, voice, ...(model === undefined ? {} : { model }) },
       { targets, ctx, signal: request.signal },
@@ -2275,6 +2766,7 @@ export async function handleAudioSpeech(
       headers: {
         'content-type': format === 'wav' ? 'audio/wav' : 'audio/pcm',
         'content-length': String(bytes.byteLength),
+        'x-router-realm': realm,
         'cache-control': 'no-store',
       },
     })
@@ -2288,6 +2780,7 @@ export async function handleAudioTranscriptions(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const contentType = request.headers.get('content-type') ?? ''
   if (!contentType.toLowerCase().includes('multipart/form-data')) {
@@ -2312,10 +2805,14 @@ export async function handleAudioTranscriptions(
   }
 
   const url = new URL(request.url)
-  const preferred = url.searchParams.get('realm') ?? part.realm ?? 'cn'
-  const targets = buildDualRealmTargets(preferred)
+  let targets: RealmTarget[]
   try {
-    const { text } = await runMediaTranscribe(
+    targets = await resolveRealmTargets(env, url, part.realm, 'cn', options?.allowedRealms)
+  } catch (error) {
+    return audioErrorResponse(error)
+  }
+  try {
+    const { text, realm } = await runMediaTranscribe(
       env,
       {
         audio: part.data,
@@ -2330,11 +2827,12 @@ export async function handleAudioTranscriptions(
         status: 200,
         headers: {
           'content-type': 'text/plain; charset=utf-8',
+          'x-router-realm': realm,
           'cache-control': 'no-store',
         },
       })
     }
-    return json({ text })
+    return json({ text, realm })
   } catch (error) {
     return audioErrorResponse(error)
   }
@@ -2361,8 +2859,14 @@ async function parseJsonObjectBody(
 }
 
 function mapMediaErrorToResponse(error: unknown, fallbackNoAccountMsg?: string): Response {
+  if (error instanceof MediaModelForbiddenError) {
+    return error.response
+  }
   if (error instanceof ImageRequestError) {
     return jsonError(400, redactThreeDSecrets(error.message), 'invalid_request')
+  }
+  if (error instanceof MediaCircuitError) {
+    return sessionDeadCircuitResponse(error.provider, (error.until - Date.now()) / 1000)
   }
   if (error instanceof NoAvailableMediaAccountError) {
     return jsonError(503, fallbackNoAccountMsg ?? error.message, 'no_available_account')
@@ -2387,9 +2891,12 @@ function mapMediaErrorToResponse(error: unknown, fallbackNoAccountMsg?: string):
 }
 
 const IMAGE_B64_MAX_BYTES = 30 * 1024 * 1024
+/** MCP `return_image: true` 视觉回传单张最大字节（4 MiB，防 Workers 内存与对话上下文膨胀）。 */
+export const MCP_RETURN_IMAGE_MAX_BYTES = 4 * 1024 * 1024
+const MCP_INLINE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
-/** 取回受信任 COS 直链字节（供 response_format=b64_json 转换；失败由调用方保留 url）。 */
-async function fetchAllowedMediaBytes(rawUrl: string): Promise<Uint8Array> {
+/** 取回受信任 COS 直链字节（供 response_format=b64_json 与 MCP return_image 使用）。 */
+export async function fetchAllowedMediaBytes(rawUrl: string, maxBytes = IMAGE_B64_MAX_BYTES): Promise<Uint8Array> {
   if (!isAllowedMediaProxyUrl(rawUrl)) {
     throw new Error('图片直链不在受信任的 COS 域名白名单内')
   }
@@ -2403,12 +2910,13 @@ async function fetchAllowedMediaBytes(rawUrl: string): Promise<Uint8Array> {
   }
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const lenHeader = res.headers.get('content-length')
-  if (lenHeader !== null && Number(lenHeader) > IMAGE_B64_MAX_BYTES) {
-    throw new Error('图片超过 30MB 上限')
+  if (lenHeader !== null && Number(lenHeader) > maxBytes) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`图片超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`)
   }
   if (res.body === null) {
     const buf = new Uint8Array(await res.arrayBuffer())
-    if (buf.byteLength > IMAGE_B64_MAX_BYTES) throw new Error('图片超过 30MB 上限')
+    if (buf.byteLength > maxBytes) throw new Error(`图片超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`)
     return buf
   }
   const reader = res.body.getReader()
@@ -2419,9 +2927,9 @@ async function fetchAllowedMediaBytes(rawUrl: string): Promise<Uint8Array> {
     if (done) break
     if (value !== undefined) {
       total += value.byteLength
-      if (total > IMAGE_B64_MAX_BYTES) {
+      if (total > maxBytes) {
         await reader.cancel().catch(() => {})
-        throw new Error('图片超过 30MB 上限')
+        throw new Error(`图片超过 ${Math.round(maxBytes / (1024 * 1024))}MB 上限`)
       }
       chunks.push(value)
     }
@@ -2433,6 +2941,21 @@ async function fetchAllowedMediaBytes(rawUrl: string): Promise<Uint8Array> {
     offset += chunk.byteLength
   }
   return out
+}
+
+/** 安全下载受信任 COS 图片并按魔数编码为 MCP `image` 块；超限/失败/非支持 MIME 时返回 undefined（由调用方降级为纯文本 URL）。 */
+export async function fetchAllowedImageAsBase64(
+  rawUrl: string,
+  maxBytes = MCP_RETURN_IMAGE_MAX_BYTES,
+): Promise<{ data: string; mimeType: string } | undefined> {
+  try {
+    const bytes = await fetchAllowedMediaBytes(rawUrl, maxBytes)
+    const mimeType = sniffImageMime(bytes)
+    if (mimeType === undefined || !MCP_INLINE_IMAGE_MIMES.has(mimeType)) return undefined
+    return { data: bytesToBase64(bytes), mimeType }
+  } catch {
+    return undefined
+  }
 }
 
 async function buildImageResponseItems(
@@ -2552,6 +3075,7 @@ export async function handleImageGenerations(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { modelGuard?: (realm: MediaRealm, model: string) => Response | undefined },
 ): Promise<Response> {
   const contentType = request.headers.get('content-type') ?? ''
   if (/^multipart\/form-data/i.test(contentType)) {
@@ -2566,15 +3090,23 @@ export async function handleImageGenerations(
   const { params } = common
 
   const url = new URL(request.url)
-  const target = await resolveImageTarget(
-    env,
-    url.searchParams.get('realm') ?? undefined,
-    typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
-    false,
-  )
+  const requestedRealm = url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm.trim() : undefined)
+  let target: ResolvedImageTarget
+  try {
+    target = await resolveImageTarget(
+      env,
+      normalizeExplicitRealm(requestedRealm),
+      typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
+      false,
+    )
+  } catch (error) {
+    return mapMediaErrorToResponse(error)
+  }
+  const guarded = options?.modelGuard?.(target.realm, target.model)
+  if (guarded !== undefined) return guarded
 
   try {
-    const { result: r } = await runMediaImageGeneration(
+    const { result: r, realm } = await runMediaImageGeneration(
       env,
       {
         ...params,
@@ -2594,6 +3126,7 @@ export async function handleImageGenerations(
     }
     return json({
       created: r.created,
+      realm,
       data,
       ...(r.credit === undefined ? {} : { usage: { credit: r.credit } }),
     })
@@ -2607,7 +3140,7 @@ export async function handleImageEdits(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
-  options?: { modelGuard?: (model: string) => Response | undefined },
+  options?: { modelGuard?: (realm: MediaRealm, model: string) => Response | undefined },
 ): Promise<Response> {
   const contentType = request.headers.get('content-type') ?? ''
   let body: Record<string, unknown>
@@ -2650,42 +3183,62 @@ export async function handleImageEdits(
   if (images.length === 0) {
     return jsonError(
       400,
-      'image 必填。**本网关不会替你下载图片** —— 请传公网可访问的 URL 或 `data:` URL，上游要能直接取到它。',
+      'image 必填。支持公网 http(s) 图片 URL（网关自动安全拉取转码）或 `data:image/...;base64,...`。',
       'invalid_request',
     )
   }
   if (images.length > 16) {
     return jsonError(400, '一次最多提交 16 张输入图', 'invalid_request')
   }
+  const localImg = images.find((x) => looksLikeLocalImagePath(x))
+  if (localImg !== undefined) {
+    return jsonError(
+      400,
+      'image 不能是本机文件路径（远端网关无法读取本地盘）。请先压缩（建议长边 ≤ 1536px JPEG）编码为 `data:image/jpeg;base64,...` 再传，或传上一轮 generate_image/edit_image 返回的公网图片 URL。',
+      'invalid_request',
+    )
+  }
   const bad = images.find((x) => !/^(https?:\/\/|data:image\/)/i.test(x))
   if (bad !== undefined) {
     return jsonError(
       400,
-      'image 必须是 http(s) URL 或 `data:image/...;base64,...`。如果是本地图片，前端可以用 FileReader 读成 data URL 再传。',
+      'image 必须是公网 http(s) URL（网关自动安全拉取转码）或 `data:image/...;base64,...`。',
       'invalid_request',
     )
   }
   const mask = typeof body.mask === 'string' && body.mask.trim() !== '' ? body.mask.trim() : undefined
+  if (mask !== undefined && looksLikeLocalImagePath(mask)) {
+    return jsonError(
+      400,
+      'mask 不能是本机文件路径。请编码为 `data:image/png;base64,...` 或传公网图片 URL。',
+      'invalid_request',
+    )
+  }
   if (mask !== undefined && !/^(https?:\/\/|data:image\/)/i.test(mask)) {
-    return jsonError(400, 'mask 必须是 http(s) URL 或 `data:image/...;base64,...`', 'invalid_request')
+    return jsonError(400, 'mask 必须是公网 http(s) URL 或 `data:image/...;base64,...`', 'invalid_request')
   }
   const inputFidelity = typeof body.input_fidelity === 'string' && body.input_fidelity.trim() !== ''
     ? body.input_fidelity.trim()
     : undefined
 
   const url = new URL(request.url)
-  const target = await resolveImageTarget(
-    env,
-    url.searchParams.get('realm') ?? undefined,
-    typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
-    true,
-  )
-  const requestedModel = typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : target.model
-  const guarded = options?.modelGuard?.(requestedModel)
+  const requestedRealm = url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm.trim() : undefined)
+  let target: ResolvedImageTarget
+  try {
+    target = await resolveImageTarget(
+      env,
+      normalizeExplicitRealm(requestedRealm),
+      typeof body.model === 'string' && body.model.trim() !== '' ? body.model.trim() : undefined,
+      true,
+    )
+  } catch (error) {
+    return mapMediaErrorToResponse(error)
+  }
+  const guarded = options?.modelGuard?.(target.realm, target.model)
   if (guarded !== undefined) return guarded
 
   try {
-    const { result: r } = await runMediaImageEdit(
+    const { result: r, realm } = await runMediaImageEdit(
       env,
       {
         ...params,
@@ -2704,6 +3257,7 @@ export async function handleImageEdits(
     if (data.length === 0) return jsonError(502, '上游返回成功但没有图片', 'upstream_error')
     return json({
       created: r.created,
+      realm,
       data,
       ...(r.credit === undefined ? {} : { usage: { credit: r.credit } }),
     })
@@ -2717,16 +3271,16 @@ export async function handleVideoGenerations(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { subkeyId?: string; modelGuard?: (realm: MediaRealm, model: string) => Response | undefined },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
   const { body } = parsed
 
   const url = new URL(request.url)
-  const realm = await resolveMediaRealm(env, url)
-  if (!mediaCapable(realm)) {
-    return jsonError(400, `视频生成目前只有**国际版**账号支持（${realm} 分片实测返回 401）。`, 'unsupported_realm')
-  }
+  const explicitRealm = normalizeExplicitRealm(
+    url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm : undefined),
+  )
 
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
   if (prompt === '') return jsonError(400, 'prompt 必填', 'invalid_request')
@@ -2742,7 +3296,7 @@ export async function handleVideoGenerations(
   }
 
   try {
-    const { submitted, completedTask } = await runMediaVideoSubmit(
+    const { submitted, completedTask, realm } = await runMediaVideoSubmit(
       env,
       {
         prompt,
@@ -2763,7 +3317,13 @@ export async function handleVideoGenerations(
         ...(typeof body.wait === 'boolean' ? { wait: body.wait } : {}),
         ...(typeof body.timeout_seconds === 'number' ? { timeoutSeconds: body.timeout_seconds } : {}),
       },
-      { ctx, signal: request.signal },
+      {
+        explicitRealm,
+        ctx,
+        signal: request.signal,
+        ...(options?.subkeyId ? { subkeyId: options.subkeyId } : {}),
+        ...(options?.modelGuard ? { modelGuard: options.modelGuard } : {}),
+      },
     )
 
     if (completedTask !== undefined) {
@@ -2771,6 +3331,7 @@ export async function handleVideoGenerations(
       return json({
         id: r.taskId,
         object: 'video',
+        realm,
         status: r.status,
         ...(r.urls.length === 0 ? {} : { data: r.urls.map((u) => ({ url: u })) }),
         ...(r.durationSeconds === undefined ? {} : { seconds: r.durationSeconds }),
@@ -2785,14 +3346,15 @@ export async function handleVideoGenerations(
     return json({
       id: submitted.taskId,
       object: 'video',
+      realm,
       status: submitted.status,
       hint:
-        '已提交。用 POST /v1/videos/tasks {"task_id":"…"} 查状态，通常 60–120 秒出片。'
+        '已提交。用 POST /v1/videos/tasks {"task_id":"…"} 或 GET /v1/videos/<task_id> 查状态，通常 60–120 秒出片。'
         + '⚠️ 涉政 / 真实领导人 / 敏感事件等题材会被上游内容审核拒绝（返回 failed 与原因，不扣积分）；'
         + '普通题材（动物 / 静物 / 风景）不受影响。',
     })
   } catch (error) {
-    return mapMediaErrorToResponse(error, '没有可用的国际版账号')
+    return mapMediaErrorToResponse(error, '没有可用的视频生成账号（请先在面板登录国内版或国际版账号）')
   }
 }
 
@@ -2801,6 +3363,7 @@ export async function handleVideoTasks(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { subkeyId?: string },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -2815,16 +3378,23 @@ export async function handleVideoTasks(
   if (taskId === '') return jsonError(400, 'task_id 必填', 'invalid_request')
 
   const url = new URL(request.url)
-  const realm = await resolveMediaRealm(env, url)
-  if (!mediaCapable(realm)) {
-    return jsonError(400, `视频生成目前只有**国际版**账号支持（${realm} 分片实测返回 401）。`, 'unsupported_realm')
-  }
+  const explicitRealm = normalizeExplicitRealm(
+    url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm : undefined),
+  )
+  const preferredRealm = explicitRealm ?? await resolveDefaultMediaRealm(env)
 
   try {
-    const { task: r } = await runMediaVideoQuery(env, taskId, { ctx, signal: request.signal })
+    const { task: r, realm } = await runMediaVideoQuery(env, taskId, {
+      preferredRealm,
+      explicitRealm,
+      ctx,
+      signal: request.signal,
+      ...(options?.subkeyId ? { subkeyId: options.subkeyId } : {}),
+    })
     return json({
       id: r.taskId,
       object: 'video',
+      realm,
       status: r.status,
       ...(r.urls.length === 0 ? {} : { data: r.urls.map((u) => ({ url: u })) }),
       ...(r.durationSeconds === undefined ? {} : { seconds: r.durationSeconds }),
@@ -2835,7 +3405,53 @@ export async function handleVideoTasks(
         : {}),
     })
   } catch (error) {
-    return mapMediaErrorToResponse(error, '没有可用的国际版账号')
+    return mapMediaErrorToResponse(error, '没有可用的视频生成账号（请先在面板登录国内版或国际版账号）')
+  }
+}
+
+/** `GET /v1/videos/:task_id` */
+export async function handleVideoGetById(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext,
+  taskIdOverride?: string,
+  options?: { subkeyId?: string },
+): Promise<Response> {
+  const url = new URL(request.url)
+  const rawFromPath = url.pathname.startsWith('/v1/videos/')
+    ? decodeURIComponent(url.pathname.slice('/v1/videos/'.length))
+    : ''
+  const taskId = (taskIdOverride ?? rawFromPath).trim()
+  if (taskId === '' || taskId === 'generations' || taskId === 'tasks' || taskId.includes('/')) {
+    return jsonError(400, 'task_id 必填且格式必须合法', 'invalid_request')
+  }
+
+  const explicitRealm = normalizeExplicitRealm(url.searchParams.get('realm'))
+  const preferredRealm = explicitRealm ?? await resolveDefaultMediaRealm(env)
+
+  try {
+    const { task: r, realm } = await runMediaVideoQuery(env, taskId, {
+      preferredRealm,
+      explicitRealm,
+      ctx,
+      signal: request.signal,
+      ...(options?.subkeyId ? { subkeyId: options.subkeyId } : {}),
+    })
+    return json({
+      id: r.taskId,
+      object: 'video',
+      realm,
+      status: r.status,
+      ...(r.urls.length === 0 ? {} : { data: r.urls.map((u) => ({ url: u })) }),
+      ...(r.durationSeconds === undefined ? {} : { seconds: r.durationSeconds }),
+      ...(r.credit === undefined ? {} : { usage: { credit: r.credit } }),
+      ...(r.error === undefined ? {} : { error: { message: r.error } }),
+      ...(r.status === 'completed'
+        ? { hint: '视频是签名直链（约 12 小时有效），需要请立即下载。' }
+        : {}),
+    })
+  } catch (error) {
+    return mapMediaErrorToResponse(error, '没有可用的视频生成账号（请先在面板登录国内版或国际版账号）')
   }
 }
 
@@ -2844,6 +3460,7 @@ export async function handleThreeDGenerations(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { subkeyId?: string; allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request, THREE_D_MAX_BODY_BYTES)
   if (!parsed.ok) return parsed.response
@@ -2860,18 +3477,36 @@ export async function handleThreeDGenerations(
   }
 
   const url = new URL(request.url)
-  const explicitRealm = url.searchParams.get('realm')
-  const preferredRealm = await resolveMediaRealm(env, url)
+  const explicitRealm = normalizeExplicitRealm(
+    url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm : undefined),
+  )
+  const preferredRealm = explicitRealm ?? await resolveDefaultMediaRealm(env)
+  let effectiveExplicitRealm: MediaRealm | undefined = explicitRealm
+  if (options?.allowedRealms !== undefined) {
+    if (explicitRealm !== undefined && !options.allowedRealms.has(explicitRealm)) {
+      return jsonError(403, '该 API Key 无权使用当前请求的 3D 线路', 'permission_error')
+    }
+    if (explicitRealm === undefined) {
+      const hasCn = options.allowedRealms.has('cn')
+      const hasGlobal = options.allowedRealms.has('global')
+      if (!hasCn && !hasGlobal) {
+        return jsonError(403, '该 API Key 无权使用任何 3D 线路', 'permission_error')
+      }
+      if (hasCn && !hasGlobal) effectiveExplicitRealm = 'cn'
+      else if (hasGlobal && !hasCn) effectiveExplicitRealm = 'global'
+    }
+  }
 
   try {
-    const { state, model, timedOutWaiting } = await runMediaThreeDSubmit(env, body, {
+    const { state, realm, model, timedOutWaiting } = await runMediaThreeDSubmit(env, body, {
       preferredRealm,
-      explicitRealm,
+      explicitRealm: effectiveExplicitRealm,
       ctx,
       signal: request.signal,
+      ...(options?.subkeyId ? { subkeyId: options.subkeyId } : {}),
     })
     const cachedCredit = state.jobId !== '' ? mediaTaskLedger.cachedCredit('3d', state.jobId) : undefined
-    const payload = formatThreeDTaskPayload(state.jobId, state, model, cachedCredit)
+    const payload = { ...formatThreeDTaskPayload(state.jobId, state, model, cachedCredit), realm }
     return json(payload, timedOutWaiting ? 202 : 200)
   } catch (error) {
     if (request.signal.aborted) {
@@ -2886,6 +3521,7 @@ export async function handleThreeDTasks(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { subkeyId?: string },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request, 64 * 1024)
   if (!parsed.ok) return parsed.response
@@ -2902,15 +3538,20 @@ export async function handleThreeDTasks(
   if (jobId === '') return jsonError(400, 'job_id 必填', 'invalid_request')
 
   const url = new URL(request.url)
-  const preferredRealm = await resolveMediaRealm(env, url)
+  const explicitRealm = normalizeExplicitRealm(
+    url.searchParams.get('realm') ?? (typeof body.realm === 'string' ? body.realm : undefined),
+  )
+  const preferredRealm = explicitRealm ?? await resolveDefaultMediaRealm(env)
 
   try {
-    const { state, model, cachedCredit } = await runMediaThreeDQuery(env, jobId, {
+    const { state, realm, model, cachedCredit } = await runMediaThreeDQuery(env, jobId, {
       preferredRealm,
+      explicitRealm,
       ctx,
       signal: request.signal,
+      ...(options?.subkeyId ? { subkeyId: options.subkeyId } : {}),
     })
-    return json(formatThreeDTaskPayload(jobId, state, model, cachedCredit))
+    return json({ ...formatThreeDTaskPayload(jobId, state, model, cachedCredit), realm })
   } catch (error) {
     return mapMediaErrorToResponse(error)
   }
@@ -2922,6 +3563,7 @@ export async function handleThreeDJobGet(
   env: Env,
   ctx?: ExecutionContext,
   jobIdOverride?: string,
+  options?: { subkeyId?: string },
 ): Promise<Response> {
   const url = new URL(request.url)
   const rawFromPath = url.pathname.startsWith('/v1/3d/')
@@ -2932,14 +3574,17 @@ export async function handleThreeDJobGet(
     return jsonError(400, 'job_id 必填且格式必须合法', 'invalid_request')
   }
 
-  const preferredRealm = await resolveMediaRealm(env, url)
+  const explicitRealm = normalizeExplicitRealm(url.searchParams.get('realm'))
+  const preferredRealm = explicitRealm ?? await resolveDefaultMediaRealm(env)
   try {
-    const { state, model, cachedCredit } = await runMediaThreeDQuery(env, jobId, {
+    const { state, realm, model, cachedCredit } = await runMediaThreeDQuery(env, jobId, {
       preferredRealm,
+      explicitRealm,
       ctx,
       signal: request.signal,
+      ...(options?.subkeyId ? { subkeyId: options.subkeyId } : {}),
     })
-    return json(formatThreeDTaskPayload(jobId, state, model, cachedCredit))
+    return json({ ...formatThreeDTaskPayload(jobId, state, model, cachedCredit), realm })
   } catch (error) {
     return mapMediaErrorToResponse(error)
   }
@@ -2950,6 +3595,7 @@ export async function handleSearch(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -2963,17 +3609,16 @@ export async function handleSearch(
   const rerank = typeof body.rerank === 'boolean' ? body.rerank : true
 
   const url = new URL(request.url)
-  const preferredRealm = await resolveMediaRealm(env, url)
-  const targets = buildDualRealmTargets(preferredRealm)
-
   try {
-    const { result: r } = await runMediaSearch(
+    const targets = await resolveRealmTargets(env, url, body.realm, undefined, options?.allowedRealms)
+    const { result: r, realm } = await runMediaSearch(
       env,
       { query, count: maxResults, rerank },
       { targets, ctx, signal: request.signal },
     )
     return json({
       query: r.query,
+      realm,
       results: r.results,
       ...(r.total === undefined ? {} : { total_results: r.total }),
     })
@@ -2987,6 +3632,7 @@ export async function handleFetch(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -2999,16 +3645,14 @@ export async function handleFetch(
   const prompt = typeof body.prompt === 'string' && body.prompt.trim() !== '' ? body.prompt.trim() : undefined
 
   const url = new URL(request.url)
-  const preferredRealm = await resolveMediaRealm(env, url)
-  const targets = buildDualRealmTargets(preferredRealm)
-
   try {
-    const { result: r } = await runMediaFetch(
+    const targets = await resolveRealmTargets(env, url, body.realm, undefined, options?.allowedRealms)
+    const { result: r, realm } = await runMediaFetch(
       env,
       { url: target, ...(prompt === undefined ? {} : { prompt }) },
       { targets, ctx, signal: request.signal },
     )
-    return json({ url: r.url, title: r.title, content: r.content })
+    return json({ url: r.url, title: r.title, content: r.content, realm })
   } catch (error) {
     return mapMediaErrorToResponse(error, '没有可用的抓取凭据（请先登录国内或国际版账号）')
   }
@@ -3019,6 +3663,7 @@ export async function handleSearchFetch(
   request: Request,
   env: Env,
   ctx?: ExecutionContext,
+  options?: { allowedRealms?: ReadonlySet<MediaRealm> },
 ): Promise<Response> {
   const parsed = await parseJsonObjectBody(request)
   if (!parsed.ok) return parsed.response
@@ -3033,11 +3678,9 @@ export async function handleSearchFetch(
   const prompt = typeof body.prompt === 'string' && body.prompt.trim() !== '' ? body.prompt.trim() : undefined
 
   const url = new URL(request.url)
-  const preferredRealm = await resolveMediaRealm(env, url)
-  const targets = buildDualRealmTargets(preferredRealm)
-
   try {
-    const { result: search } = await runMediaSearch(
+    const targets = await resolveRealmTargets(env, url, body.realm, undefined, options?.allowedRealms)
+    const { result: search, realm } = await runMediaSearch(
       env,
       { query, count: maxResults, rerank: true },
       { targets, ctx, signal: request.signal },
@@ -3062,6 +3705,7 @@ export async function handleSearchFetch(
     }
     return json({
       query: search.query,
+      realm,
       results: search.results,
       pages,
       ...(search.total === undefined ? {} : { total_results: search.total }),

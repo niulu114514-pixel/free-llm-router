@@ -17,6 +17,7 @@
  */
 
 import http from 'node:http'
+import { createHash } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
 import {
@@ -128,12 +129,39 @@ export async function runWarmBalanceSweep(
     if (isStopped()) return { refreshed, failed, skipped, aborted: true }
     const pool = env.ACCOUNT_POOL.get(env.ACCOUNT_POOL.idFromName(realm))
     const snapshotNow = nowFn()
-    const accounts = await pool.listAccounts(realm, snapshotNow)
+    const rawAccounts = await pool.listAccounts(realm, snapshotNow)
+    // Fisher-Yates 随机洗牌副本，避免每次重启按固定账号序齐刷上游
+    const accounts = [...rawAccounts]
+    for (let i = accounts.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1))
+      const tmp = accounts[i]!
+      accounts[i] = accounts[j]!
+      accounts[j] = tmp
+    }
+    const circuitOpenCache = new Map<string, boolean>()
+    let buddyWarmFull = false
 
     for (const account of accounts) {
       if (isStopped()) return { refreshed, failed, skipped, aborted: true }
       const providerId = account.provider ?? 'buddy'
-      if (disabledProviders.has(providerId)) {
+      if (disabledProviders.has(providerId) || (providerId === 'buddy' && buddyWarmFull)) {
+        skipped += 1
+        continue
+      }
+
+      // 跳过处于 12153 短窗止损熔断期的供应商账号，避免预热触碰上游风控
+      let circuitOpen = circuitOpenCache.get(providerId)
+      if (circuitOpen === undefined) {
+        const probe = pool as {
+          sessionDeadCircuitStatus?: (p: string, n: number) => Promise<{ active: boolean }>
+        }
+        circuitOpen =
+          typeof probe.sessionDeadCircuitStatus === 'function'
+            ? await probe.sessionDeadCircuitStatus(providerId, nowFn()).then((s) => Boolean(s?.active)).catch(() => false)
+            : false
+        circuitOpenCache.set(providerId, circuitOpen)
+      }
+      if (circuitOpen) {
         skipped += 1
         continue
       }
@@ -152,13 +180,21 @@ export async function runWarmBalanceSweep(
       }
 
       if (attempted > 0 && gapMs > 0) {
-        const slept = await interruptibleSleep(gapMs, options.signal)
+        const cnJitter = providerId === 'buddy' ? Math.floor(Math.random() * Math.min(gapMs, 3_000)) : 0
+        const slept = await interruptibleSleep(gapMs + cnJitter, options.signal)
         if (!slept || isStopped()) {
           return { refreshed, failed, skipped, aborted: true }
         }
       }
       if (isStopped()) return { refreshed, failed, skipped, aborted: true }
 
+      if (providerId === 'buddy') {
+        if (await pool.buddyPausedUntil?.(nowFn())) {
+          skipped += 1
+          continue
+        }
+        buddyWarmFull = await pool.buddyConservativeMode?.() === true
+      }
       attempted += 1
       const outcome = await executeAccountBalanceRefresh(eligible, nowFn(), {
         signal: options.signal,
@@ -166,7 +202,11 @@ export async function runWarmBalanceSweep(
       })
       if (isStopped()) return { refreshed, failed, skipped, aborted: true }
       if (outcome.ok) refreshed += 1
-      else failed += 1
+      else {
+        failed += 1
+        // 失败后立即失效同轮缓存，确保下一个同渠道账号立刻感知可能新触发的 12153 止损熔断
+        circuitOpenCache.delete(providerId)
+      }
     }
   }
 
@@ -353,6 +393,17 @@ export function startServer(options: ServerOptions = {}) {
   // 只缓存 `/panel/*` 下返回 200 的路径，未知路径是 404，不进缓存。
   const gzipCache = new Map<string, Buffer>()
 
+  // 追踪所有经 ctx.waitUntil 登记的异步收尾任务（停机时有限等待排空，避免丢记账）
+  const pendingWaitUntil = new Set<Promise<unknown>>()
+  const trackWaitUntil = (promise: Promise<unknown>, tag: string): void => {
+    const tracked = Promise.resolve(promise)
+      .catch((err) => console.error(tag, err))
+      .finally(() => {
+        pendingWaitUntil.delete(tracked)
+      })
+    pendingWaitUntil.add(tracked)
+  }
+
   // 2. 创建 HTTP 服务器
   const server = http.createServer(async (req, res) => {
     // 规范化 pathname（消除 `/foo/../v1/chat` 绕过数据面统计与重启期 503 拦截的窗口）
@@ -444,18 +495,30 @@ export function startServer(options: ServerOptions = {}) {
 
     const ctx = {
       waitUntil(promise: Promise<unknown>): void {
-        promise.catch((err) => console.error('[Node waitUntil Error]', err))
+        trackWaitUntil(promise, '[Node waitUntil Error]')
       },
       passThroughOnException(): void {},
     }
 
     try {
       const response = await worker.fetch(webReq, env, ctx as any)
+      // 等待上游期间下游可能已经关闭，此时再监听 close 已经太迟。
+      if (res.destroyed) {
+        void response.body?.cancel().catch(() => undefined)
+        return
+      }
       res.statusCode = response.status
       res.statusMessage = response.statusText
 
       for (const [key, val] of response.headers.entries()) {
         res.setHeader(key, val)
+      }
+
+      if (response.status === 413) {
+        // 上传可能还没结束。丢弃余下字节，等 413 写完由 HTTP 层关连接，避免复用或提前断流。
+        res.shouldKeepAlive = false
+        res.setHeader('connection', 'close')
+        if (!req.destroyed) req.resume()
       }
 
       if (typeof (response.headers as any).getSetCookie === 'function') {
@@ -494,15 +557,31 @@ export function startServer(options: ServerOptions = {}) {
 
       if (response.body) {
         const nodeStream = Readable.fromWeb(response.body as any)
-        nodeStream.pipe(res)
+        // pipe 在下游提前关闭时只解除管道。销毁适配流才能将取消传回仍在等首帧的 Web 流。
+        res.once('close', () => {
+          if (!res.writableFinished) nodeStream.destroy()
+        })
         nodeStream.on('error', (err) => {
+          if (res.destroyed || res.writableEnded) return
           if (!res.headersSent) {
+            // 尚未发出首块，错误正文不能沿用媒体文件的长度、编码或缓存校验信息。
+            for (const name of [
+              'content-length', 'content-encoding', 'content-disposition', 'content-range',
+              'content-location', 'content-md5', 'digest', 'content-digest', 'repr-digest',
+              'accept-ranges', 'etag', 'last-modified', 'transfer-encoding', 'trailer', 'expires',
+            ]) res.removeHeader(name)
+            const body = 'Upstream streaming error'
             res.statusCode = 502
-            res.end('Upstream streaming error')
+            res.statusMessage = 'Bad Gateway'
+            res.setHeader('content-type', 'text/plain; charset=utf-8')
+            res.setHeader('content-length', Buffer.byteLength(body))
+            res.setHeader('cache-control', 'no-store')
+            res.end(body)
           } else {
             res.destroy(err)
           }
         })
+        nodeStream.pipe(res)
       } else {
         res.end()
       }
@@ -612,7 +691,7 @@ export function startServer(options: ServerOptions = {}) {
         )
         const ctx = {
           waitUntil(promise: Promise<unknown>): void {
-            promise.catch((err) => console.error('[Cron waitUntil Error]', err))
+            trackWaitUntil(promise, '[Cron waitUntil Error]')
           },
           passThroughOnException(): void {},
         }
@@ -633,14 +712,15 @@ export function startServer(options: ServerOptions = {}) {
     cronInterval.unref?.()
   }
 
-  // 3b. 周期回收 idle DO 实例（内存治理，与 Cron 是否启用无关）。
+  // 3b. 周期回收 idle TaskRunner DO 实例（内存治理，与 Cron 是否启用无关）。
   // TaskRunner 按 uid 每账号一个实例，若不回收会随账号/任务数无限增长。
-  // pruneIdle 只回收「无未决 alarm 且闲过 5 分钟」的实例，绝不动正在排期的任务。
+  // accountPoolNamespace 固定仅 2 个常驻分片实例（cn / global），绝不回收，
+  // 防止低频流量下内存 recentlyPicked / swapStats 被反复清空导致 roundrobin 永打首号。
   const pruneInterval = setInterval(() => {
     try {
-      const removed = runtime.accountPoolNamespace.pruneIdle() + runtime.taskRunnerNamespace.pruneIdle()
+      const removed = runtime.taskRunnerNamespace.pruneIdle()
       if (removed > 0) {
-        console.log(`🧹 [GC] 回收 ${removed} 个 idle DO 实例（剩余内存实例：池 ${runtime.accountPoolNamespace.size} / 任务 ${runtime.taskRunnerNamespace.size}）`)
+        console.log(`🧹 [GC] 回收 ${removed} 个 idle TaskRunner DO 实例（剩余内存实例：池 ${runtime.accountPoolNamespace.size} / 任务 ${runtime.taskRunnerNamespace.size}）`)
       }
     } catch (err) {
       console.error('⚠️ [GC] 回收 idle DO 实例失败:', err)
@@ -691,6 +771,10 @@ export function startServer(options: ServerOptions = {}) {
         ...(globalPoolRaw !== '' ? { globalPoolRaw } : {}),
         ...(globalPinnedRaw !== '' ? { globalPinnedRaw } : {}),
       })
+      // 只在实际启用了国内代理时分隔熔断状态。地址、用户名和密码不进入存储键。
+      if (installedProxies.cnProxyLabel) {
+        env.BUDDY_CN_EGRESS_ID = createHash('sha256').update(new URL(cnProxyRaw).origin).digest('hex')
+      }
     } catch (error) {
       console.error(
         `⚠️ [Egress Proxy] 代理配置无效，已回退直连：`,
@@ -762,14 +846,33 @@ export function startServer(options: ServerOptions = {}) {
      * 而 SSE / 长连接（推理进行中）**不会自己结束** —— 于是回调永远不执行，
      * `db.close()` 从未跑过（注释宣称的「安全关闭并落盘 SQLite」不成立，WAL 未 checkpoint），
      * 10 秒后被 Docker 的默认 `stop_grace_period` SIGKILL 掉。
-     *
-     * 而且被腰斩的那个 alarm，它的 `system_alarms` 行已在触发时删掉 ——
-     * 叠加「start() 早退不补排」就是一次完整的「任务静默停摆」事故。
      */
     let closed = false
-    const finish = (reason: string) => {
+    let forceCloseTimer: NodeJS.Timeout | undefined
+    let hardFinishTimer: NodeJS.Timeout | undefined
+    // 记录停机总截止时刻（8.5s < Docker 默认 10s SIGKILL），确保排空 waitUntil 不超出总时限
+    const shutdownDeadline = Date.now() + 8_500
+    const finish = async (reason: string) => {
       if (closed) return
       closed = true
+      if (forceCloseTimer !== undefined) clearTimeout(forceCloseTimer)
+      if (hardFinishTimer !== undefined) clearTimeout(hardFinishTimer)
+      const waitBudget = Math.min(2_000, Math.max(0, shutdownDeadline - Date.now()))
+      // 在关闭 SQLite 前按剩余时间预算排空 ctx.waitUntil 中的在途记账/日志任务
+      if (pendingWaitUntil.size > 0 && waitBudget > 0) {
+        await Promise.race([
+          Promise.allSettled([...pendingWaitUntil]),
+          new Promise<void>((resolve) => {
+            const t = setTimeout(resolve, waitBudget)
+            t.unref?.()
+          }),
+        ])
+      }
+      try {
+        db.exec('PRAGMA wal_checkpoint(PASSIVE)')
+      } catch {
+        // `:memory:` 或只读库不支持 checkpoint 时静默忽略
+      }
       try {
         db.close()
         console.log(`💾 SQLite 数据库连接已安全关闭（${reason}）。`)
@@ -779,11 +882,20 @@ export function startServer(options: ServerOptions = {}) {
       process.exit(code)
     }
 
-    // 8 秒兜底：小于 Docker 默认的 10 秒，保证我们**先于** SIGKILL 收尾
-    setTimeout(() => finish('强制超时，已放弃等待长连接结束'), 8_000).unref?.()
-    // 主动断开长连接（SSE），让 close 的回调能及时执行
-    server.closeAllConnections?.()
-    server.close(() => finish('全部连接已结束'))
+    // 8 秒总兜底：小于 Docker 默认的 10 秒，保证我们先于 SIGKILL 收尾
+    hardFinishTimer = setTimeout(() => {
+      void finish('强制超时，已放弃等待长连接结束')
+    }, 8_000)
+    hardFinishTimer.unref?.()
+    // 先仅关闭空闲连接并给在途请求最多 5 秒自然排空；超时后再强制断开剩余长连接
+    server.closeIdleConnections?.()
+    forceCloseTimer = setTimeout(() => {
+      server.closeAllConnections?.()
+    }, 5_000)
+    forceCloseTimer.unref?.()
+    server.close(() => {
+      void finish('全部连接已结束')
+    })
   }
   shutdownFn = shutdown
 

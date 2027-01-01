@@ -25,29 +25,41 @@
  * 直接用它会对国内域发请求 ⇒ 401。国际版必须写死 `www.workbuddy.ai`，
  * 只有需要调试时才允许环境变量覆盖。
  */
-import type { Env } from '../env.js'
+import { resolveUpstream, type Env } from '../env.js'
 import { callUpstream, classify, isChallengePage, UpstreamError } from './client.js'
 import { readTextCapped } from '../gateway/body.js'
-import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders, desktopUserAgent } from './headers.js'
+import { resolveDeviceToken } from './device-token.js'
+import { clientIdentityHeaders, DESKTOP_VERSION, desktopHeaders, desktopUserAgent, randomHex32 } from './headers.js'
 
 /** 国际版 web 域（**固定**，不跟随 `UPSTREAM_WEB_BASE`）。 */
 export const INTl_WEB_BASE = 'https://www.workbuddy.ai'
 
-/** 国内版 agenttool 域（`copilot.tencent.com`，挂载搜索与抓取）。 */
+/** 国内版 web 域默认基址（CN `/v2/videos/*` 默认入口）。 */
+export const CN_WEB_BASE = 'https://www.workbuddy.cn'
+
+/** 国内版 agenttool 域（`copilot.tencent.com`，挂载搜索、抓取与图像兼容入口）。 */
 export const CN_AGENT_TOOL_BASE = 'https://copilot.tencent.com'
 
-/** 媒体生成 / 检索用的模型（国际版 `/v3/config` 实测下发）。 */
+/** 媒体生成 / 检索用的模型（国际版与国内版 `/v3/config` 实测下发）。 */
 export const INTl_IMAGE_MODEL = 'hy-image-3.5'
 export const INTl_VIDEO_MODEL = 'kling-video-v3'
+export const CN_VIDEO_MODEL = 'minimax-video-h3'
 
-/** 国内版图像模型（2026-10 参考实现实测：文生图 hunyuan-image-alpha，改图 hunyuan-image-alpha-edit）。 */
+/** 国内版图像模型（文生图 hunyuan-image-alpha / hunyuan-image-v3.0-art，改图 hunyuan-image-alpha-edit）。 */
 export const CN_IMAGE_MODEL = 'hunyuan-image-alpha'
+export const CN_IMAGE_V3_MODEL = 'hunyuan-image-v3.0-art'
 export const CN_IMAGE_EDIT_MODEL = 'hunyuan-image-alpha-edit'
 
-export type ImageRealm = 'cn' | 'global'
+export type MediaRealm = 'cn' | 'global'
+export type ImageRealm = MediaRealm
 
 export interface ParsedImageModel {
-  realm?: ImageRealm
+  realm?: MediaRealm
+  model: string
+}
+
+export interface ParsedVideoModel {
+  realm?: MediaRealm
   model: string
 }
 
@@ -59,7 +71,7 @@ export function parseImageModelPrefix(raw: string): ParsedImageModel {
   const trimmed = raw.trim()
   const colon = /^(cn|global):(.+)$/i.exec(trimmed)
   if (colon !== null) {
-    return { realm: (colon[1] ?? '').toLowerCase() as ImageRealm, model: (colon[2] ?? '').trim() }
+    return { realm: (colon[1] ?? '').toLowerCase() as MediaRealm, model: (colon[2] ?? '').trim() }
   }
   const slash = /^(buddy|workbuddy)\/(.+)$/i.exec(trimmed)
   if (slash !== null) {
@@ -71,18 +83,63 @@ export function parseImageModelPrefix(raw: string): ParsedImageModel {
   return { model: trimmed }
 }
 
-/** 已知模型 → 实测有路由的域；未知模型返回 undefined（由调用方按前缀/默认域决定）。 */
-export function imageModelRealm(model: string): ImageRealm | undefined {
+/**
+ * 剥离视频模型名上的 realm / provider 前缀。
+ * 支持 `cn:minimax-video-h3`、`global:kling-video-v3`、`buddy/kling-video-v3`、`workbuddy/pixverse-video-v7`。
+ */
+export function parseVideoModelPrefix(raw: string): ParsedVideoModel {
+  return parseImageModelPrefix(raw)
+}
+
+/** 已知图像模型 → 实测有路由的域；未知模型返回 undefined（由调用方按前缀/默认域决定）。 */
+export function imageModelRealm(model: string): MediaRealm | undefined {
   const m = model.trim().toLowerCase()
   if (m === '') return undefined
-  if (m === CN_IMAGE_MODEL || m === CN_IMAGE_EDIT_MODEL || m.startsWith('hunyuan-image')) return 'cn'
-  if (m === INTl_IMAGE_MODEL || m.startsWith('hy-image')) return 'global'
+  if (
+    m === CN_IMAGE_MODEL
+    || m === CN_IMAGE_V3_MODEL
+    || m === CN_IMAGE_EDIT_MODEL
+    || m.startsWith('hunyuan-image')
+  ) {
+    return 'cn'
+  }
+  if (
+    m === INTl_IMAGE_MODEL
+    || m.startsWith('hy-image')
+    || m.startsWith('minimax-image')
+    || m.startsWith('kling-image')
+    || m.startsWith('custom-model-happywan')
+  ) {
+    return 'global'
+  }
   return undefined
 }
 
-export function defaultImageModelForRealm(realm: ImageRealm, edit: boolean): string {
-  if (realm === 'cn') return edit ? CN_IMAGE_EDIT_MODEL : CN_IMAGE_MODEL
+/**
+ * 已知视频模型 → 专属域（`kling-video-v3` 与 `minimax-video-h3` 双域均有，返回 undefined 由调用方选域）。
+ */
+export function videoModelRealm(model: string): MediaRealm | undefined {
+  const m = model.trim().toLowerCase()
+  if (m === '') return undefined
+  if (m === 'kling-video-v3' || m === 'minimax-video-h3') return undefined
+  if (
+    m.startsWith('kling-video-v4')
+    || m.startsWith('pixverse-video-')
+    || m === 'minimax-video-h3-lite'
+    || m === 'minimax-video-h3-highspeed'
+  ) {
+    return 'global'
+  }
+  return undefined
+}
+
+export function defaultImageModelForRealm(realm: MediaRealm, edit: boolean): string {
+  if (realm === 'cn') return edit ? CN_IMAGE_EDIT_MODEL : CN_IMAGE_V3_MODEL
   return INTl_IMAGE_MODEL
+}
+
+export function defaultVideoModelForRealm(realm: MediaRealm): string {
+  return realm === 'cn' ? CN_VIDEO_MODEL : INTl_VIDEO_MODEL
 }
 
 export const IMAGE_DEFAULT_SIZE = '1024x1024'
@@ -140,10 +197,27 @@ export class ImageRequestError extends Error {
 }
 
 /**
- * 媒体能力是否可用（生图、视频等目前只有国际版支持）。
+ * 目标网页抓取失败（非账号故障，例如目标站反爬/Cloudflare 盾/空正文）。
+ * 调用方据此跳过账号惩罚与熔断，避免目标站拦截拖垮健康账号。
+ */
+export class FetchTargetError extends UpstreamError {
+  constructor(input: { httpStatus: number; code?: number; message: string; detail: string }) {
+    super({
+      kind: 'unknown',
+      httpStatus: input.httpStatus,
+      code: input.code,
+      message: input.message,
+      detail: input.detail,
+    })
+    this.name = 'FetchTargetError'
+  }
+}
+
+/**
+ * 媒体能力是否可用（2026-12 实测国内版与国际版均已开放图像与视频生成）。
  */
 export function mediaCapable(realm: string): boolean {
-  return realm === 'global'
+  return realm === 'global' || realm === 'cn'
 }
 
 /**
@@ -220,31 +294,92 @@ export function buildCnAgentToolHeaders(uid: string, accessToken: string, enterp
     headers['X-No-Enterprise-Id'] = '1'
   }
   headers['traceparent'] = agentToolTraceparent()
+  const deviceToken = resolveDeviceToken({ realm: 'cn', uid: cleanUid })
+  if (deviceToken) headers['X-Device-Token'] = deviceToken
   return headers
 }
 
+/** 构造视频接口（`/v2/videos/*`）官方会话头族，保持不附加 `X-Codebuddy-Request` / `X-No-Enterprise-Id`。 */
+function buildVideoHeaders(
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    conversationId?: string
+  },
+  endpointBase: string,
+): Record<string, string> {
+  const realm: MediaRealm = ctx.realm === 'cn' ? 'cn' : 'global'
+  const base = desktopHeaders({
+    uid: ctx.uid.replace(/^buddy:|^workbuddy:/, ''),
+    accessToken: ctx.accessToken,
+    realm,
+  })
+  const convId = ctx.conversationId && ctx.conversationId.trim() !== '' ? ctx.conversationId.trim() : crypto.randomUUID()
+  const reqHex = randomHex32()
+  const msgHex = randomHex32()
+  let domain = realm === 'global' ? 'www.workbuddy.ai' : 'www.workbuddy.cn'
+  try {
+    domain = new URL(endpointBase).hostname
+  } catch {
+    /* 保留默认域 */
+  }
+  return {
+    ...base,
+    'X-Domain': domain,
+    'X-Conversation-ID': convId,
+    'X-Conversation-Request-ID': reqHex,
+    'X-Root-Request-ID': reqHex,
+    'X-Conversation-Message-ID': msgHex,
+    'X-Request-ID': msgHex,
+    'X-Agent-Intent': 'craft',
+    'X-Agent-Type': 'main',
+  }
+}
+
 /**
- * 通用「媒体 / 工具」族请求：支持国际版与国内版（国内版自动补齐桌面端 IDE 头）。
+ * 通用「媒体 / 工具」族请求：支持国际版与国内版。
+ * - CN `/v2/videos/*` 走 `resolveUpstream(env).web`（默认 `https://www.workbuddy.cn`）+ `buildVideoHeaders`
+ *   （严禁附加 `X-Codebuddy-Request` 等多余头，实测会在 CN APISIX 触发 401）；
+ * - 国际 `/v2/videos/*` 走 `INTl_WEB_BASE` + `buildVideoHeaders`；
+ * - CN 图像/搜索/抓取继续走 `CN_AGENT_TOOL_BASE` + `buildCnAgentToolHeaders`。
  */
 async function mediaCall<T = unknown>(
-  ctx: { uid: string; accessToken: string; realm?: string; enterpriseId?: string },
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    enterpriseId?: string
+    conversationId?: string
+    signal?: AbortSignal
+  },
   env: Env,
   path: string,
   body: unknown,
   timeoutMs = 120_000,
 ): Promise<{ data: T; raw: string; credit: number | undefined }> {
   const isCn = ctx.realm === 'cn'
-  const base = INTl_WEB_BASE
-  const endpointBase = isCn ? CN_AGENT_TOOL_BASE : base
-  const headers = isCn
-    ? buildCnAgentToolHeaders(ctx.uid, ctx.accessToken, ctx.enterpriseId)
-    : desktopHeaders({ uid: ctx.uid.replace(/^workbuddy:/, ''), accessToken: ctx.accessToken, realm: 'global' })
+  const isCnVideo = isCn && path.startsWith('/v2/videos/')
+  const isVideo = path.startsWith('/v2/videos/')
+  const endpointBase = isCnVideo
+    ? resolveUpstream(env).web
+    : isVideo
+      ? INTl_WEB_BASE
+      : isCn
+        ? CN_AGENT_TOOL_BASE
+        : INTl_WEB_BASE
+  const headers = isVideo
+    ? buildVideoHeaders(ctx, endpointBase)
+    : isCn
+      ? buildCnAgentToolHeaders(ctx.uid, ctx.accessToken, ctx.enterpriseId)
+      : desktopHeaders({ uid: ctx.uid.replace(/^workbuddy:/, ''), accessToken: ctx.accessToken, realm: 'global' })
   const res = await callUpstream({
     method: 'POST',
     url: `${endpointBase}${path}`,
     headers,
     body: JSON.stringify(body),
     timeoutMs,
+    ...(ctx.signal === undefined ? {} : { signal: ctx.signal }),
   })
 
   if (!res.ok) {
@@ -254,7 +389,7 @@ async function mediaCall<T = unknown>(
       httpStatus: res.httpStatus,
       code: c.code,
       message: `${path} 失败（${c.kind}）：${c.msg || res.raw.slice(0, 200)}`,
-      detail: res.raw.slice(0, 600),
+      detail: res.raw.slice(0, 600), raw: res.raw,
     })
   }
 
@@ -270,7 +405,7 @@ async function mediaCall<T = unknown>(
       httpStatus: res.httpStatus,
       code: c.code ?? (typeof code === 'number' ? code : undefined),
       message: `${path} 业务码 ${String(code)}：${msg}`,
-      detail: res.raw.slice(0, 600),
+      detail: res.raw.slice(0, 600), raw: res.raw,
     })
   }
 
@@ -349,7 +484,7 @@ export interface ImageEditInput extends ImageCommonOptions {
   inputFidelity?: string
 }
 
-type ImageCallCtx = { uid: string; accessToken: string; realm?: string; enterpriseId?: string }
+type ImageCallCtx = { uid: string; accessToken: string; realm?: string; enterpriseId?: string; signal?: AbortSignal }
 
 function buildImageBody(
   model: string,
@@ -365,35 +500,37 @@ function buildImageBody(
     throw new UpstreamError({ kind: 'bad_request', httpStatus: 400, message: countCheck.message, detail: '' })
   }
 
+  const isHunyuan = model.trim().toLowerCase().startsWith('hunyuan-')
   const body: Record<string, unknown> = {
     ...(input.extra ?? {}),
     model,
     prompt: input.prompt,
     size: sizeCheck.size,
   }
-  // hunyuan-* 只额外带 n，不带 response_format（官方 CLI 口径）；其余模型按需透传。
-  if (model.startsWith('hunyuan-')) {
+  // hunyuan-* 对齐官方 ImageService：只额外带 n（revise 布尔包成 { value }），不发 quality/style/background/response_format 等字段。
+  if (isHunyuan) {
     body.n = 1
+    if (typeof body.revise === 'boolean') {
+      body.revise = { value: body.revise }
+    }
   } else if (input.n !== undefined) {
     body.n = countCheck.n
   }
-  if (
-    input.responseFormat !== undefined
-    && input.responseFormat !== ''
-    && !model.startsWith('hunyuan-')
-  ) {
-    body.response_format = input.responseFormat
+  if (!isHunyuan) {
+    if (input.responseFormat !== undefined && input.responseFormat !== '') {
+      body.response_format = input.responseFormat
+    }
+    if (input.quality !== undefined && input.quality !== '') body.quality = input.quality
+    if (input.style !== undefined && input.style !== '') body.style = input.style
+    if (input.background !== undefined && input.background !== '') body.background = input.background
+    if (input.outputFormat !== undefined && input.outputFormat !== '') body.output_format = input.outputFormat
+    if (input.outputCompression !== undefined && Number.isFinite(input.outputCompression)) {
+      body.output_compression = input.outputCompression
+    }
+    if (input.moderation !== undefined && input.moderation !== '') body.moderation = input.moderation
   }
-  if (input.quality !== undefined && input.quality !== '') body.quality = input.quality
-  if (input.style !== undefined && input.style !== '') body.style = input.style
-  if (input.background !== undefined && input.background !== '') body.background = input.background
   if (input.seed !== undefined && Number.isFinite(input.seed)) body.seed = input.seed
   if (input.negativePrompt !== undefined && input.negativePrompt !== '') body.negative_prompt = input.negativePrompt
-  if (input.outputFormat !== undefined && input.outputFormat !== '') body.output_format = input.outputFormat
-  if (input.outputCompression !== undefined && Number.isFinite(input.outputCompression)) {
-    body.output_compression = input.outputCompression
-  }
-  if (input.moderation !== undefined && input.moderation !== '') body.moderation = input.moderation
 
   if (edit !== undefined) {
     // 上游 edits 的 image 必须是数组（单张字符串会被拒）。
@@ -404,7 +541,7 @@ function buildImageBody(
   return body
 }
 
-function parseImageItems(raw: unknown): GeneratedImageItem[] {
+function parseImageItems(raw: unknown, fallbackSize?: string): GeneratedImageItem[] {
   const images: GeneratedImageItem[] = []
   if (!Array.isArray(raw)) return images
   for (const item of raw) {
@@ -413,10 +550,13 @@ function parseImageItems(raw: unknown): GeneratedImageItem[] {
     const url = typeof rec.url === 'string' ? rec.url : ''
     const b64 = typeof rec.b64_json === 'string' ? rec.b64_json : ''
     if (url === '' && b64 === '') continue
+    const size = typeof rec.size === 'string' && rec.size.trim() !== ''
+      ? rec.size
+      : fallbackSize
     images.push({
       url,
       ...(b64 !== '' ? { b64_json: b64 } : {}),
-      ...(typeof rec.size === 'string' ? { size: rec.size } : {}),
+      ...(size !== undefined && size !== '' ? { size } : {}),
       ...(typeof rec.revised_prompt === 'string' ? { revised_prompt: rec.revised_prompt } : {}),
     })
   }
@@ -445,22 +585,290 @@ export async function generateImage(
 
   return {
     created: typeof data.created === 'number' ? data.created : Math.floor(Date.now() / 1000),
-    images: parseImageItems(data.data),
+    images: parseImageItems(data.data, typeof body.size === 'string' ? body.size : undefined),
     credit: creditFromImageData(data, credit),
   }
 }
 
-/** 改图（`POST /v2/images/edits`）。`image` 传公网 URL 或 `data:` URL。 */
+/** 改图输入图单张字节上限（10 MiB）与单请求总解码字节上限（20 MiB，防 Workers 128 MiB OOM）。 */
+export const EDIT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+export const EDIT_MAX_TOTAL_IMAGE_BYTES = 20 * 1024 * 1024
+
+/** 识别常见本机文件路径（Windows 盘符、POSIX 绝对路径、家目录、file://）。 */
+export function looksLikeLocalImagePath(raw: string): boolean {
+  const s = raw.trim()
+  return /^(?:[a-zA-Z]:[\\/]|\\\\|\/|~\/|file:\/\/)/i.test(s)
+}
+
+export const TRUSTED_COS_SUFFIXES = ['.myqcloud.com', '.tencentcos.cn'] as const
+
+/** 校验 URL 是否属于受信任的腾讯云 COS 产物域名（仅允许 https 默认 443 端口、无 userinfo）。 */
+export function isTrustedCosHttpsUrl(rawOrParsed: string | URL): boolean {
+  try {
+    const parsed = typeof rawOrParsed === 'string' ? new URL(rawOrParsed) : rawOrParsed
+    if (parsed.protocol !== 'https:' || parsed.username !== '' || parsed.password !== '') return false
+    if (parsed.port !== '' && parsed.port !== '443') return false
+    const host = parsed.hostname.toLowerCase()
+    return host !== '' && TRUSTED_COS_SUFFIXES.some((suffix) => host.endsWith(suffix))
+  } catch {
+    return false
+  }
+}
+
+export function estimateBase64DecodedBytes(b64: string): number {
+  const clean = b64.replace(/\s+/g, '')
+  const pad = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - pad)
+}
+
+/** 严格解码 base64（可选剥离空白）为字节数组，拒绝非法字符。 */
+export function decodeBase64Strict(raw: string): Uint8Array | undefined {
+  const clean = raw.replace(/\s+/g, '')
+  if (clean === '' || clean.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(clean)) {
+    return undefined
+  }
+  let bin: string
+  try {
+    bin = atob(clean)
+  } catch {
+    return undefined
+  }
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i += 1) {
+    out[i] = bin.charCodeAt(i)
+  }
+  return out
+}
+
+/** 校验并归一化内联图片 base64（供 MCP `return_image: true` 复用，防超限/错标 MIME/非 canonical）。 */
+export function normalizeInlineImageBase64(
+  raw: string,
+  maxBytes: number,
+  allowedMimes: ReadonlySet<string>,
+): { data: string; mimeType: string } | undefined {
+  let payload = raw.trim()
+  if (/^data:/i.test(payload)) {
+    const comma = payload.indexOf(',')
+    if (comma === -1 || !/^data:image\/[a-z0-9.+-]+;base64$/i.test(payload.slice(0, comma))) {
+      return undefined
+    }
+    payload = payload.slice(comma + 1)
+  }
+  const cleanLen = payload.length
+  // 快速预拒极大字符串（宽松估算，避免把巨型 payload 全量解码进内存）
+  if (cleanLen === 0 || cleanLen > Math.ceil((maxBytes * 4) / 3) + 1024) {
+    // 仍可能是带大量换行的合法串，仅当去空白后仍超限才拒
+    const stripped = payload.replace(/\s+/g, '')
+    if (stripped.length === 0 || estimateBase64DecodedBytes(stripped) > maxBytes) return undefined
+    payload = stripped
+  } else if (estimateBase64DecodedBytes(payload) > maxBytes) {
+    return undefined
+  }
+  const bytes = decodeBase64Strict(payload)
+  if (bytes === undefined || bytes.byteLength === 0 || bytes.byteLength > maxBytes) return undefined
+  const mimeType = sniffImageMime(bytes)
+  if (mimeType === undefined || !allowedMimes.has(mimeType)) return undefined
+  return { data: bytesToBase64(bytes), mimeType }
+}
+
+async function readBytesWithCap(res: Response, maxBytes: number, label: string): Promise<Uint8Array> {
+  const lenHeader = res.headers.get('content-length')
+  if (lenHeader !== null && Number.isFinite(Number(lenHeader)) && Number(lenHeader) > maxBytes) {
+    await res.body?.cancel().catch(() => {})
+    throw new ImageRequestError(`${label}超过大小上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`)
+  }
+  if (res.body === null) {
+    const buf = new Uint8Array(await res.arrayBuffer())
+    if (buf.byteLength > maxBytes) {
+      throw new ImageRequestError(`${label}超过大小上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`)
+    }
+    return buf
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (value !== undefined) {
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new ImageRequestError(`${label}超过大小上限（最大 ${Math.round(maxBytes / (1024 * 1024))} MiB）`)
+      }
+      chunks.push(value)
+    }
+  }
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+/**
+ * 将改图输入的 `image` / `mask` 归一化为上游 `HY-Image-3.5` / `TokenHub` 稳定接受的 `data:image/<真实MIME>;base64,...`。
+ *
+ * 根因（2026-12-31 实测确认）：直接把 COS 签名 URL 传给 `/v2/images/edits` 会触发上游 visual adapter
+ * `cannot identify image file <_io.BytesIO object>` HTTP 500（包装为 400），转为带真实魔数 MIME 的 data URL 后 100% 通过。
+ */
+export async function normalizeEditImageSource(
+  raw: string,
+  signal?: AbortSignal,
+  label = 'image',
+  remainingTotalBytes = EDIT_MAX_TOTAL_IMAGE_BYTES,
+): Promise<{ dataUrl: string; decodedBytes: number }> {
+  const src = raw.trim()
+  const maxForThis = Math.min(EDIT_MAX_IMAGE_BYTES, Math.max(0, remainingTotalBytes))
+  if (maxForThis <= 0) {
+    throw new ImageRequestError(`改图输入图片总大小超过上限（最大 ${Math.round(EDIT_MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))} MiB）`)
+  }
+  if (src === '') throw new ImageRequestError(`${label} 不能为空`)
+  if (looksLikeLocalImagePath(src)) {
+    throw new ImageRequestError(
+      `${label} 不能是本机文件路径（远端网关无法读取本地盘）。请先压缩（建议长边 ≤ 1536px JPEG）并编码为 data:image/jpeg;base64,... 再传，或直接传上一轮 generate_image/edit_image 返回的公网图片 URL。`,
+    )
+  }
+  if (/^data:image\//i.test(src)) {
+    const comma = src.indexOf(',')
+    const header = comma === -1 ? '' : src.slice(0, comma)
+    if (comma === -1 || !/^data:image\/(png|jpeg|jpg|webp|gif|bmp);base64$/i.test(header)) {
+      throw new ImageRequestError(`${label} 的 data URL 仅支持 png/jpeg/webp/gif/bmp 的 base64 格式`)
+    }
+    const payload = src.slice(comma + 1)
+    if (payload.trim() === '') throw new ImageRequestError(`${label} 的 base64 内容不能为空`)
+    const decodedBytes = estimateBase64DecodedBytes(payload)
+    if (decodedBytes > EDIT_MAX_IMAGE_BYTES) {
+      throw new ImageRequestError(`${label} 解码后超过大小上限（最大 10 MiB）`)
+    }
+    if (decodedBytes > maxForThis) {
+      throw new ImageRequestError(`改图输入图片总大小超过上限（最大 ${Math.round(EDIT_MAX_TOTAL_IMAGE_BYTES / (1024 * 1024))} MiB）`)
+    }
+    // 已通过 10 MiB 解码上限预检，内存有界；剥离空白后校验合法 base64 字母表与 4 字节对齐
+    const compact = payload.replace(/\s+/g, '')
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(compact) || compact.length % 4 !== 0) {
+      throw new ImageRequestError(`${label} 的 base64 编码格式不合法`)
+    }
+    return { dataUrl: src, decodedBytes }
+  }
+  if (!/^https?:\/\//i.test(src)) {
+    throw new ImageRequestError(
+      `${label} 必须是公网 http(s) URL（网关自动安全拉取转码）或 data:image/...;base64,...`,
+    )
+  }
+
+  let currentUrl = src
+  let res: Response | undefined
+  const MAX_REDIRECTS = 3
+  const timeoutSignal = AbortSignal.timeout(25_000)
+  const combinedSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
+    let parsed: URL
+    try {
+      parsed = new URL(currentUrl)
+    } catch {
+      throw new ImageRequestError(`${label} URL 格式不合法`)
+    }
+    // 受信任 COS 产物域（仅 https 默认 443 端口、拒绝 3xx）跳过 assertSafeFetchTarget 以兼容本地 fake-ip 代理，
+    // 其 DNS 由腾讯云托管；其余公网域必须经过 assertSafeFetchTarget 校验。
+    const trustedCos = isTrustedCosHttpsUrl(parsed)
+    if (!trustedCos) {
+      try {
+        parsed = await assertSafeFetchTarget(currentUrl)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        throw new ImageRequestError(`${label} URL 被安全策略拒绝：${msg}`)
+      }
+    }
+    currentUrl = parsed.toString()
+    try {
+      res = await fetch(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: combinedSignal,
+      })
+    } catch (err) {
+      if (signal?.aborted) throw err
+      const msg = err instanceof Error ? err.message : String(err)
+      throw new ImageRequestError(`拉取 ${label} 图片失败：${msg}`)
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get('location')
+      await res.body?.cancel().catch(() => {})
+      if (trustedCos) {
+        throw new ImageRequestError(`${label} 拒绝跟随受信任 COS 域名的重定向（HTTP ${res.status}）`)
+      }
+      if (location === null || location.trim() === '') {
+        throw new ImageRequestError(`拉取 ${label} 图片失败：重定向缺少 Location（HTTP ${res.status}）`)
+      }
+      if (hop === MAX_REDIRECTS) {
+        throw new ImageRequestError(`拉取 ${label} 图片失败：重定向次数超过上限（${MAX_REDIRECTS} 次）`)
+      }
+      try {
+        currentUrl = new URL(location, currentUrl).toString()
+      } catch {
+        throw new ImageRequestError(`拉取 ${label} 图片失败：重定向 Location 格式不合法`)
+      }
+      continue
+    }
+    break
+  }
+
+  if (res === undefined) {
+    throw new ImageRequestError(`拉取 ${label} 图片失败：未收到响应`)
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
+    throw new ImageRequestError(`拉取 ${label} 图片失败：HTTP ${res.status}`)
+  }
+
+  const bytes = await readBytesWithCap(res, maxForThis, `${label} 图片`)
+  const mime = sniffImageMime(bytes)
+  if (mime === undefined) {
+    throw new ImageRequestError(
+      `拉取的 ${label} 不是有效图片（仅支持 PNG/JPEG/WebP/GIF/BMP，可能返回了网页、鉴权错误页或签名已过期）`,
+    )
+  }
+  return { dataUrl: `data:${mime};base64,${bytesToBase64(bytes)}`, decodedBytes: bytes.byteLength }
+}
+
+/** 串行归一化改图输入（image[] + 可选 mask），强制单请求总解码字节上限（20 MiB），防止并发 OOM。 */
+export async function normalizeEditImageInputs(
+  rawImages: readonly string[],
+  rawMask?: string,
+  signal?: AbortSignal,
+): Promise<{ images: string[]; mask?: string }> {
+  let remaining = EDIT_MAX_TOTAL_IMAGE_BYTES
+  const images: string[] = []
+  for (const img of rawImages) {
+    const { dataUrl, decodedBytes } = await normalizeEditImageSource(img, signal, 'image', remaining)
+    remaining -= decodedBytes
+    images.push(dataUrl)
+  }
+  let mask: string | undefined
+  if (rawMask !== undefined && rawMask !== '') {
+    const res = await normalizeEditImageSource(rawMask, signal, 'mask', remaining)
+    mask = res.dataUrl
+  }
+  return { images, ...(mask === undefined ? {} : { mask }) }
+}
+
+/** 改图（`POST /v2/images/edits`）。自动将公网 http(s) URL 安全拉取并按魔数嗅探转码为 data URL。 */
 export async function editImage(
   ctx: ImageCallCtx,
   env: Env,
   input: ImageEditInput,
 ): Promise<ImageGenResult> {
   const model = parseImageModelPrefix(input.model ?? '').model || INTl_IMAGE_MODEL
-  const images = Array.isArray(input.image) ? input.image : [input.image]
+  const rawImages = Array.isArray(input.image) ? input.image : [input.image]
+  const normalized = await normalizeEditImageInputs(rawImages, input.mask, ctx.signal)
   const body = buildImageBody(model, input, {
-    image: images,
-    mask: input.mask,
+    image: normalized.images,
+    mask: normalized.mask,
     inputFidelity: input.inputFidelity,
   })
 
@@ -472,7 +880,7 @@ export async function editImage(
 
   return {
     created: typeof data.created === 'number' ? data.created : Math.floor(Date.now() / 1000),
-    images: parseImageItems(data.data),
+    images: parseImageItems(data.data, typeof body.size === 'string' ? body.size : undefined),
     credit: creditFromImageData(data, credit),
   }
 }
@@ -513,7 +921,7 @@ function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, from: number): n
   return -1
 }
 
-function sniffImageMime(data: Uint8Array): string | undefined {
+export function sniffImageMime(data: Uint8Array): string | undefined {
   if (data.length >= 4 && data[0] === 0x89 && data[1] === 0x50 && data[2] === 0x4e && data[3] === 0x47) return 'image/png'
   if (data.length >= 3 && data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
   if (data.length >= 4 && data[0] === 0x47 && data[1] === 0x49 && data[2] === 0x46 && data[3] === 0x38) return 'image/gif'
@@ -915,6 +1323,27 @@ export async function webFetch(
     }
     console.warn(`[webfetch] 上游 webfetch 疑似被盾拦截或正文为空（${input.url}），回退直连抓取`)
   } catch (upstreamError) {
+    // 账号/鉴权/限流/额度/渠道/请求非法等明确上游错误禁止吞进 directFetch，
+    // 否则既不触发凭据续期，又会在目标站反爬时把健康账号连环误熔断。
+    if (
+      upstreamError instanceof UpstreamError
+      && (
+        upstreamError.httpStatus === 401
+        || upstreamError.httpStatus === 402
+        || upstreamError.httpStatus === 403
+        || upstreamError.httpStatus === 429
+        || upstreamError.kind === 'auth_error'
+        || upstreamError.kind === 'session_dead'
+        || upstreamError.kind === 'rate_limited'
+        || upstreamError.kind === 'credit_exhausted'
+        || upstreamError.kind === 'request_illegal'
+        || upstreamError.kind === 'channel_blocked'
+        || upstreamError.kind === 'waf_blocked'
+        || upstreamError.kind === 'bad_request'
+      )
+    ) {
+      throw upstreamError
+    }
     /**
      * 🔴 **上游 webfetch 本身失败也要回退直连**（2026-11-07 实测）。
      *
@@ -940,8 +1369,7 @@ export async function webFetch(
       const upstreamMsg = upstreamError instanceof Error ? upstreamError.message : String(upstreamError)
       const directMsg = directError instanceof Error ? directError.message : String(directError)
       const upstreamCode = upstreamError instanceof UpstreamError ? upstreamError.code : undefined
-      throw new UpstreamError({
-        kind: 'unknown',
+      throw new FetchTargetError({
         httpStatus: 502,
         ...(upstreamCode === undefined ? {} : { code: upstreamCode }),
         message: `抓取失败：上游接口与直连抓取均不可用`,
@@ -954,13 +1382,21 @@ export async function webFetch(
   try {
     return await directFetch(input.url)
   } catch (directError) {
-    // 直连也失败：如实报错，附带上游原文片段以便排查
+    if (directError instanceof UpstreamError && directError.kind === 'bad_request') throw directError
+    // 直连也失败：如实报错，不计入账号故障
     if (rawContent) {
-      throw new UpstreamError({
-        kind: 'unknown',
+      throw new FetchTargetError({
         httpStatus: 502,
         message: '目标站点有反爬保护（Cloudflare 盾 / 人机验证），上游与直连抓取均被拦截',
         detail: `直连错误：${directError instanceof Error ? directError.message : String(directError)}；上游正文：${rawContent.slice(0, 300)}`,
+      })
+    }
+    if (directError instanceof UpstreamError) {
+      throw new FetchTargetError({
+        httpStatus: directError.httpStatus || 502,
+        code: directError.code,
+        message: directError.message,
+        detail: directError.detail,
       })
     }
     throw directError
@@ -1433,8 +1869,87 @@ export function normalizeVideoReferences(
   return out.length > 0 ? out : undefined
 }
 
+const MINIMAX_H3_ASPECTS = new Set(['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'])
+const KLING_ASPECTS = new Set(['16:9', '9:16', '1:1'])
+
+/** 按目标视频模型能力归一化时长、比例、分辨率与音轨开关，避免跨模型/自动路由触发参数互斥拒单。 */
+export function normalizeVideoInputForModel(
+  model: string,
+  input: { seconds?: number; aspectRatio?: string; resolution?: string; enableAudio?: boolean },
+): { seconds: number; aspectRatio: string; resolution?: string; enableAudio?: boolean } {
+  const lower = model.trim().toLowerCase()
+  const rawSeconds = typeof input.seconds === 'number' && Number.isFinite(input.seconds) && input.seconds > 0
+    ? Math.round(input.seconds)
+    : 5
+  const rawAspect = (input.aspectRatio ?? '').trim() || '16:9'
+  const rawRes = (input.resolution ?? '').trim().toUpperCase()
+
+  if (lower.startsWith('minimax-video-h3')) {
+    let resolution: string | undefined
+    if (rawRes !== '') {
+      if (rawRes === '720P') resolution = '768P'
+      else if (rawRes === '1080P' || rawRes === '4K') resolution = '2K'
+      else if (rawRes === '768P' || rawRes === '2K') resolution = rawRes
+      else resolution = '768P'
+    }
+    return {
+      seconds: Math.min(Math.max(rawSeconds, 4), 15),
+      aspectRatio: MINIMAX_H3_ASPECTS.has(rawAspect) ? rawAspect : '16:9',
+      resolution,
+      // minimax-video-h3 为 always-on 音轨，不显式传 enable_audio: false
+      enableAudio: undefined,
+    }
+  }
+
+  if (lower.startsWith('kling-video-')) {
+    let resolution: string | undefined
+    if (rawRes !== '') {
+      if (rawRes === '768P') resolution = '720P'
+      else if (rawRes === '2K') resolution = '1080P'
+      else if (rawRes === '720P' || rawRes === '1080P' || rawRes === '4K') resolution = rawRes
+      else resolution = '720P'
+    }
+    return {
+      seconds: Math.min(Math.max(rawSeconds, 3), 15),
+      aspectRatio: KLING_ASPECTS.has(rawAspect) ? rawAspect : '16:9',
+      resolution,
+      enableAudio: input.enableAudio,
+    }
+  }
+
+  if (lower.startsWith('pixverse-video-')) {
+    let resolution: string | undefined
+    if (rawRes !== '') {
+      if (rawRes === '768P') resolution = '720P'
+      else if (rawRes === '2K' || rawRes === '4K') resolution = '1080P'
+      else if (rawRes === '720P' || rawRes === '1080P') resolution = rawRes
+      else resolution = '720P'
+    }
+    return {
+      seconds: Math.min(Math.max(rawSeconds, 4), 10),
+      aspectRatio: KLING_ASPECTS.has(rawAspect) ? rawAspect : '16:9',
+      resolution,
+      enableAudio: input.enableAudio,
+    }
+  }
+
+  return {
+    seconds: Math.min(Math.max(rawSeconds, 1), 15),
+    aspectRatio: rawAspect,
+    resolution: rawRes === '' ? undefined : rawRes,
+    enableAudio: input.enableAudio,
+  }
+}
+
 export async function submitVideo(
-  ctx: { uid: string; accessToken: string },
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    enterpriseId?: string
+    conversationId?: string
+    signal?: AbortSignal
+  },
   env: Env,
   input: {
     prompt: string
@@ -1464,27 +1979,21 @@ export async function submitVideo(
     referenceAudios?: unknown
   },
 ): Promise<VideoSubmitResult> {
-  const model = (input.model ?? '').trim() || INTl_VIDEO_MODEL
-  const seconds = typeof input.seconds === 'number' && input.seconds > 0
-    ? Math.min(Math.max(Math.round(input.seconds), 1), 15) // 实测支持 4–15
-    : 5
-  const aspect = (input.aspectRatio ?? '').trim() || '16:9'
+  const realm: MediaRealm = ctx.realm === 'cn' ? 'cn' : 'global'
+  const parsedModel = parseVideoModelPrefix(input.model ?? '')
+  const model = parsedModel.model || defaultVideoModelForRealm(realm)
+  const norm = normalizeVideoInputForModel(model, input)
+  const seconds = norm.seconds
+  const aspect = norm.aspectRatio
   const hasImage = input.image !== undefined && input.image !== ''
   const refImages = normalizeVideoReferences(input.referenceImages, 'image_url')
   const refVideos = normalizeVideoReferences(input.referenceVideos, 'video_url')
   const refAudios = normalizeVideoReferences(input.referenceAudios, 'audio_url')
 
-  /**
-   * `extra_parameters` 里放什么。
-   *
-   * ⚠️ `aspect_ratio` **仅文生视频有效**（社区协议文档明确）——
-   *    图生视频时比例跟着输入图走，传了也会被忽略。
-   *    这里图生图时不传，避免制造「我设了 9:16 却没生效」的误解。
-   */
   const extra: Record<string, unknown> = {}
   if (!hasImage) extra.aspect_ratio = aspect
-  if (input.resolution !== undefined && input.resolution !== '') extra.resolution = input.resolution
-  if (input.enableAudio !== undefined) extra.enable_audio = input.enableAudio
+  if (norm.resolution !== undefined && norm.resolution !== '') extra.resolution = norm.resolution
+  if (norm.enableAudio !== undefined) extra.enable_audio = norm.enableAudio
 
   let data: { id?: unknown; task_id?: unknown; status?: unknown }
   try {
@@ -1554,7 +2063,14 @@ export async function submitVideo(
  * 看起来像「视频一直卡在排队」。
  */
 export async function getVideoTask(
-  ctx: { uid: string; accessToken: string },
+  ctx: {
+    uid: string
+    accessToken: string
+    realm?: string
+    enterpriseId?: string
+    conversationId?: string
+    signal?: AbortSignal
+  },
   env: Env,
   taskId: string,
 ): Promise<VideoTaskResult> {
