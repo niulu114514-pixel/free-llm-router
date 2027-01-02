@@ -20,6 +20,8 @@ export interface Account {
   realm: Realm
   provider: string
   nickname: string
+  /** 持久化备注（按分片+UID 独立保存，删号重登自动保留）。 */
+  note?: string
   disabled: boolean
   reason: string
   credits: number
@@ -282,6 +284,7 @@ export interface AccountPin {
   uid: string
   mode: PinMode
   nickname: string
+  note?: string
 }
 
 export interface ExpiryScheduleAccount {
@@ -289,6 +292,7 @@ export interface ExpiryScheduleAccount {
   provider: string
   realm: Realm
   nickname: string
+  note?: string
   amount: number
 }
 

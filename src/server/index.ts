@@ -32,6 +32,7 @@ import { createNodeRuntime } from './env.js'
 import { installNodeDeviceTokenRuntime, type NodeDeviceTokenRuntime } from './device-token-node.js'
 import { installNodeSelfUpdateRuntime, type NodeSelfUpdateRuntime } from './self-update-node.js'
 import { installUpstreamProxies, redactProxyUrl, type InstalledUpstreamProxies } from './cn-proxy.js'
+import { isIpAllowedByLanAcl, parseLanAllowCidr } from './lan-acl.js'
 import worker, { checkWarmBalanceEligibility, executeAccountBalanceRefresh } from '../index.js'
 
 export interface ServerOptions {
@@ -49,6 +50,8 @@ export interface ServerOptions {
   trustProxy?: boolean
   /** 本地桌面模式（精简 VPS 横幅并启用控制台友好退出）。 */
   localMode?: boolean
+  /** 可选来源 IP/网段白名单（覆盖 `LAN_ALLOW_CIDR` 环境变量）。 */
+  lanAllowCidr?: string
 }
 
 export interface WarmBalanceSweepOptions {
@@ -365,6 +368,13 @@ export function startServer(options: ServerOptions = {}) {
 
   const runtime = createNodeRuntime(options.databasePath)
   const { env, db, taskRunnerNamespace } = runtime
+  const lanAcl = parseLanAllowCidr(options.lanAllowCidr ?? env.LAN_ALLOW_CIDR)
+  if (lanAcl.invalidEntries.length > 0) {
+    console.warn(
+      `⚠️ [LAN ACL] LAN_ALLOW_CIDR 含无效条目（已忽略）：${lanAcl.invalidEntries.join(', ')}` +
+        (lanAcl.mode === 'deny_non_loopback' ? '；已启用 fail-closed，仅允许本机回环访问。' : ''),
+    )
+  }
 
   // 0. 启动前准备：装配国内版 Buddy 设备令牌运行时（文件热读 / Windows 本机自动探测 / Wine）
   let deviceTokenRuntime: NodeDeviceTokenRuntime | undefined = installNodeDeviceTokenRuntime(env)
@@ -406,6 +416,20 @@ export function startServer(options: ServerOptions = {}) {
 
   // 2. 创建 HTTP 服务器
   const server = http.createServer(async (req, res) => {
+    // 基于真实 TCP 对端地址做来源网段校验（绝不采纳客户端可伪造的 X-Forwarded-For）
+    if (!isIpAllowedByLanAcl(req.socket?.remoteAddress, lanAcl)) {
+      res.writeHead(403, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+      })
+      res.end(
+        JSON.stringify({
+          error: 'forbidden_lan_ip',
+          message: '来源 IP 不在允许的局域网网段（LAN_ALLOW_CIDR）内',
+        }),
+      )
+      return
+    }
     // 规范化 pathname（消除 `/foo/../v1/chat` 绕过数据面统计与重启期 503 拦截的窗口）
     let rawPathname = '/'
     try {
@@ -813,7 +837,7 @@ export function startServer(options: ServerOptions = {}) {
   ▸ 鉴权密钥: ${env.API_KEY ? '已配置 (Bearer ****)' : '未设置 (所有请求都会返回 401)'}
   ▸ 自动任务: ${autoCron ? '已启用 (每小时巡检与自动签到)' : '已禁用'}
   ▸ 设备令牌: ${deviceTokenRuntime?.label ?? '未配置'}
-  ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (仅分流国内 Buddy 域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
+  ▸ 在线更新: ${selfUpdateRuntime?.label ?? '关闭'}${installedProxies?.cnProxyLabel ? `\n  ▸ 国内出口: ${installedProxies.cnProxyLabel} (分流国内 Buddy / 小浣熊 / 豆包域)` : ''}${globalSummary ? `\n  ▸ 国际出口: ${globalSummary}` : ''}
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 `)
   })

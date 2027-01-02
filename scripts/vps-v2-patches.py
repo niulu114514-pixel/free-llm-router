@@ -220,9 +220,9 @@ apply('web/src/lib/queries.ts',
       label='日志取数')
 
 apply('web/src/pages/LogsPage.tsx',
-"""  }, [logs.data, f, query])
+"""  }, [logs.data, f, query, accountSearchMap])
 """,
-"""  }, [logs.data, f, query])
+"""  }, [logs.data, f, query, accountSearchMap])
 
   /**
    * 一页先渲染多少条。
@@ -238,6 +238,8 @@ apply('web/src/pages/LogsPage.tsx',
   }
   const visible = rows.slice(0, shown)
 """, label='日志页状态')
+
+apply('web/src/pages/LogsPage.tsx', "显示 {fmtInt(rows.length)} / {fmtInt(logs.data.length)} 条记录", "显示 {fmtInt(visible.length)} / {fmtInt(logs.data.length)} 条记录", label='日志页计数')
 
 apply('web/src/pages/LogsPage.tsx', "{rows.map((l, i) => (", "{visible.map((l, i) => (", label='日志页渲染')
 
