@@ -241,6 +241,22 @@ apply('web/src/pages/LogsPage.tsx',
 
 apply('web/src/pages/LogsPage.tsx', "显示 {fmtInt(rows.length)} / {fmtInt(logs.data.length)} 条记录", "显示 {fmtInt(visible.length)} / {fmtInt(logs.data.length)} 条记录", label='日志页计数')
 
+apply('web/src/pages/LogsPage.tsx',
+"""            <span>点击任意日志行可展开完整诊断抽屉</span>""",
+"""            <span className="flex items-center gap-2">
+              <span>点击任意日志行可展开完整诊断抽屉</span>
+              {rows.length > shown && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => setShown((s) => s + 500)}
+                >
+                  加载更多（剩余 {fmtInt(rows.length - shown)} 条）
+                </Button>
+              )}
+            </span>""", label='日志页加载更多', optional=True)
+
 apply('web/src/pages/LogsPage.tsx', "{rows.map((l, i) => (", "{visible.map((l, i) => (", label='日志页渲染')
 
 print()

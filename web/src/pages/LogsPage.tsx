@@ -263,7 +263,19 @@ export function LogsPage() {
             <span className="tabular font-sans tabular-nums">
               显示 {fmtInt(visible.length)} / {fmtInt(logs.data.length)} 条记录
             </span>
-            <span>点击任意日志行可展开完整诊断抽屉</span>
+            <span className="flex items-center gap-2">
+              <span>点击任意日志行可展开完整诊断抽屉</span>
+              {rows.length > shown && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  onClick={() => setShown((s) => s + 500)}
+                >
+                  加载更多（剩余 {fmtInt(rows.length - shown)} 条）
+                </Button>
+              )}
+            </span>
           </div>
         )}
       </Card>
